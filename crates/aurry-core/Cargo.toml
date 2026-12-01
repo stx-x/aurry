@@ -1,0 +1,14 @@
+[package]
+name = "aurry-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aurry-proto.workspace = true
+aurry-storage.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"

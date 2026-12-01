@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aurry-proto",
+    "crates/aurry-storage",
+    "crates/aurry-core",
+    "crates/aurry-app",
+]
+
+[workspace.package]
+version = "4.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+aurry-proto = { path = "crates/aurry-proto" }
+aurry-storage = { path = "crates/aurry-storage" }
+aurry-core = { path = "crates/aurry-core" }
+
+gpui-kit = "0.12.0"
+duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rfd = "0.15"
+dirs = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+regex = "1.11"
+parking_lot = "0.12"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+# 让 GPUI 与 DuckDB 等重型底层库在开发期也保持优化编译（确保 120 FPS 丝滑体验，业务 crate 仍秒级增量编译）
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

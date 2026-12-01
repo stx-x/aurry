@@ -1,0 +1,293 @@
+use std::path::{Path, PathBuf};
+use anyhow::{Context, Result};
+use aurry_proto::{
+    AppSettings, FontScale, LedgerCategory, LedgerEntry, RecentUserDb, SecurityPosture,
+    TableRef, ThemePreference,
+};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+/// 内务与合规审计副核（独立 SQLite，绝不触碰或生成默认业务 DuckDB 库）
+pub struct MetaStore {
+    conn: Connection,
+}
+
+impl MetaStore {
+    pub fn open(path: Option<&Path>) -> Result<Self> {
+        let conn = match path {
+            Some(p) => {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Connection::open(p).with_context(|| format!("无法打开内务库: {}", p.display()))?
+            }
+            None => Connection::open_in_memory()?,
+        };
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+
+             CREATE TABLE IF NOT EXISTS kv_settings (
+                 key TEXT PRIMARY KEY,
+                 val TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS recent_user_dbs (
+                 path TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 last_opened_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS table_provenance (
+                 db_key TEXT NOT NULL,
+                 schema_name TEXT NOT NULL,
+                 table_name TEXT NOT NULL,
+                 note TEXT NOT NULL,
+                 updated_ts INTEGER NOT NULL,
+                 PRIMARY KEY (db_key, schema_name, table_name)
+             );
+
+             CREATE TABLE IF NOT EXISTS ledger_logs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 category TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 detail TEXT,
+                 sha256_chain TEXT NOT NULL
+             );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT val FROM kv_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let json = serde_json::to_string(settings)?;
+        self.conn.execute(
+            "INSERT INTO kv_settings (key, val) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn patch_theme(&self, theme: ThemePreference) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.theme = theme;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_font_scale(&self, scale: FontScale) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.font_scale = scale;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_security_posture(&self, posture: SecurityPosture) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.security_posture = posture;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn record_session_target(
+        &self,
+        user_db: Option<&Path>,
+        focused_table: Option<&TableRef>,
+    ) -> Result<()> {
+        let mut s = self.load_settings()?;
+        s.last_user_db = user_db.map(Path::to_path_buf);
+        s.last_focused_table = if user_db.is_some() {
+            focused_table.cloned()
+        } else {
+            None
+        };
+        self.save_settings(&s)?;
+
+        if let Some(p) = user_db {
+            let name = p
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("用户库")
+                .to_string();
+            let now = Utc::now().timestamp();
+            self.conn.execute(
+                "INSERT INTO recent_user_dbs (path, name, last_opened_ts)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET name = excluded.name, last_opened_ts = excluded.last_opened_ts",
+                params![p.to_string_lossy().as_ref(), name, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_recent_user_dbs(&self, limit: usize) -> Result<Vec<RecentUserDb>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, name, last_opened_ts
+             FROM recent_user_dbs
+             ORDER BY last_opened_ts DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let p: String = r.get(0)?;
+            Ok(RecentUserDb {
+                path: PathBuf::from(p),
+                name: r.get(1)?,
+                last_opened_ts: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_provenance(
+        &self,
+        db_key: &str,
+        schema: &str,
+        table: &str,
+        note: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO table_provenance (db_key, schema_name, table_name, note, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(db_key, schema_name, table_name)
+             DO UPDATE SET note = excluded.note, updated_ts = excluded.updated_ts",
+            params![db_key, schema, table, note, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_provenance(&self, db_key: &str, schema: &str, table: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT note FROM table_provenance
+                 WHERE db_key = ?1 AND schema_name = ?2 AND table_name = ?3",
+                params![db_key, schema, table],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// 写入带 SHA-256 防篡改哈希链的运行账本条目（铁闸四）
+    pub fn append_ledger(
+        &self,
+        category: LedgerCategory,
+        actor: &str,
+        summary: &str,
+        detail: Option<&str>,
+    ) -> Result<LedgerEntry> {
+        let prev_hash: String = self
+            .conn
+            .query_row(
+                "SELECT sha256_chain FROM ledger_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "GENESIS_AURRY_V4".to_string());
+
+        let ts = Utc::now().timestamp();
+        let cat_str = serde_json::to_string(&category)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(ts.to_string().as_bytes());
+        hasher.update(cat_str.as_bytes());
+        hasher.update(actor.as_bytes());
+        hasher.update(summary.as_bytes());
+        if let Some(d) = detail {
+            hasher.update(d.as_bytes());
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let short_chain = digest[..16].to_string();
+
+        self.conn.execute(
+            "INSERT INTO ledger_logs (ts, category, actor, summary, detail, sha256_chain)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts, cat_str, actor, summary, detail, short_chain],
+        )?;
+        let id = self.conn.last_insert_rowid();
+
+        Ok(LedgerEntry {
+            id,
+            ts,
+            category,
+            actor: actor.to_string(),
+            summary: summary.to_string(),
+            detail: detail.map(str::to_string),
+            sha256_chain: short_chain,
+        })
+    }
+
+    pub fn list_ledger(
+        &self,
+        category_filter: Option<LedgerCategory>,
+        limit: usize,
+    ) -> Result<Vec<LedgerEntry>> {
+        let mut out = Vec::new();
+        if let Some(cat) = category_filter {
+            let cat_str = serde_json::to_string(&cat)?;
+            let mut stmt = self.conn.prepare(
+                "SELECT id, ts, category, actor, summary, detail, sha256_chain
+                 FROM ledger_logs
+                 WHERE category = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cat_str, limit as i64], Self::map_ledger_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, ts, category, actor, summary, detail, sha256_chain
+                 FROM ledger_logs
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], Self::map_ledger_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_ledger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
+        let cat_raw: String = r.get(2)?;
+        let category: LedgerCategory =
+            serde_json::from_str(&cat_raw).unwrap_or(LedgerCategory::DataChange);
+        Ok(LedgerEntry {
+            id: r.get(0)?,
+            ts: r.get(1)?,
+            category,
+            actor: r.get(3)?,
+            summary: r.get(4)?,
+            detail: r.get(5)?,
+            sha256_chain: r.get(6)?,
+        })
+    }
+}

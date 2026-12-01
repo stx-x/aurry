@@ -1,0 +1,3 @@
+# Windows 零外部 VC++ 运行库依赖（静态链接 libcmt，彻底剥离 vcruntime140.dll）
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

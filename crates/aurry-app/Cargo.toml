@@ -1,0 +1,18 @@
+[package]
+name = "aurry-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aurry"
+path = "src/main.rs"
+
+[dependencies]
+aurry-proto.workspace = true
+aurry-storage.workspace = true
+aurry-core.workspace = true
+gpui-kit.workspace = true
+rfd.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
