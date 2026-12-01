@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
     AppSettings, FontScale, LedgerCategory, LedgerEntry, RecentUserDb, SecurityPosture,
-    TableRef, ThemePreference,
+    SensitivityLevel, TableRef, ThemePreference,
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -46,6 +46,16 @@ impl MetaStore {
                  note TEXT NOT NULL,
                  updated_ts INTEGER NOT NULL,
                  PRIMARY KEY (db_key, schema_name, table_name)
+             );
+
+             CREATE TABLE IF NOT EXISTS column_sensitivity_overrides (
+                 db_key TEXT NOT NULL,
+                 schema_name TEXT NOT NULL,
+                 table_name TEXT NOT NULL,
+                 column_name TEXT NOT NULL,
+                 level TEXT NOT NULL,
+                 updated_ts INTEGER NOT NULL,
+                 PRIMARY KEY (db_key, schema_name, table_name, column_name)
              );
 
              CREATE TABLE IF NOT EXISTS ledger_logs (
@@ -189,6 +199,60 @@ impl MetaStore {
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn set_column_sensitivity(
+        &self,
+        db_key: &str,
+        schema: &str,
+        table: &str,
+        column: &str,
+        level: SensitivityLevel,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let raw = serde_json::to_string(&level)?;
+        self.conn.execute(
+            "INSERT INTO column_sensitivity_overrides (db_key, schema_name, table_name, column_name, level, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(db_key, schema_name, table_name, column_name)
+             DO UPDATE SET level = excluded.level, updated_ts = excluded.updated_ts",
+            params![db_key, schema, table, column, raw, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_column_sensitivity(
+        &self,
+        db_key: &str,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Option<SensitivityLevel> {
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT level FROM column_sensitivity_overrides
+                 WHERE db_key = ?1 AND schema_name = ?2 AND table_name = ?3 AND column_name = ?4",
+                params![db_key, schema, table, column],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// 清理纯内存工作台退出时的临时内务标记（确保关闭后零残留）
+    pub fn clear_memory_ephemeral_marks(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM table_provenance WHERE db_key = ':memory:'",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM column_sensitivity_overrides WHERE db_key = ':memory:'",
+            [],
+        )?;
+        Ok(())
     }
 
     /// 写入带 SHA-256 防篡改哈希链的运行账本条目（铁闸四）

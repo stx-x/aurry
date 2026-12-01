@@ -16,3 +16,6 @@ sha2.workspace = true
 zeroize.workspace = true
 regex.workspace = true
 uuid.workspace = true
+pinyin.workspace = true
+icu_collator.workspace = true
+icu_locale_core.workspace = true
