@@ -8,7 +8,7 @@ use aurry_proto::{
 };
 use aurry_storage::{DuckStore, MetaStore};
 
-pub const DEFAULT_SHEET_WINDOW: u64 = 500;
+pub const DEFAULT_SHEET_WINDOW: u64 = 2_000;
 
 /// 工作台实时态势快照（同时投影给 GPUI 界面渲染与 AI Agent 动态眼睛）
 #[derive(Debug, Clone)]
@@ -518,6 +518,19 @@ impl WorkbenchKernel {
                     self.dispatch(WorkbenchAction::FocusTable { table: tbl }, actor)?;
                 }
             }
+            WorkbenchAction::ExportQueryResult { sql, target_path } => {
+                self.duck.export_query_to_file(&sql, &target_path)?;
+                let fname = target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("导出文件");
+                self.meta.append_ledger(
+                    LedgerCategory::SecurityAirlock,
+                    actor,
+                    &format!("导出当前视图结果至《{}》", fname),
+                    Some(&target_path.to_string_lossy()),
+                )?;
+            }
             WorkbenchAction::SeedSampleAuditWorkspace => {
                 let notes = self.duck.seed_sample_audit_workspace()?;
                 let db_key = self.duck.db_key();
@@ -592,8 +605,35 @@ impl WorkbenchKernel {
         })
     }
 
+    /// 百万行虚拟列表专用极速分块取数（纯内存/DuckDB 切片，零 snapshot 重建、零 SQLite 开销）
+    pub fn fetch_sheet_block(
+        &self,
+        sql: &str,
+        col_len: usize,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        self.duck.fetch_sheet_window(sql, col_len, offset, limit)
+    }
+
     pub fn list_ledger(&self, filter: Option<LedgerCategory>) -> Result<Vec<LedgerEntry>> {
-        self.meta.list_ledger(filter, 200)
+        self.meta.list_ledger(filter, 300)
+    }
+
+    pub fn search_ledger(
+        &self,
+        filter: Option<LedgerCategory>,
+        keyword: &str,
+    ) -> Result<Vec<LedgerEntry>> {
+        self.meta.search_ledger(filter, keyword, 500)
+    }
+
+    pub fn verify_ledger_integrity(&self) -> Result<(bool, usize)> {
+        self.meta.verify_ledger_integrity()
+    }
+
+    pub fn export_ledger_json(&self, path: &Path) -> Result<usize> {
+        self.meta.export_ledger_json(path)
     }
 
     /// 判断关闭窗口时是否需要弹出“内存工作台非空信笺确认”
@@ -775,7 +815,7 @@ mod tests {
             "系统",
         )?;
         let paged = kernel.snapshot()?.sheet_page.unwrap();
-        assert_eq!(paged.total_rows, 1280);
+        assert_eq!(paged.total_rows, 12800);
         assert_eq!(paged.offset, 600);
         assert_eq!(paged.rows.len(), 120);
         // 第 601 行流水号应为 100601
@@ -833,11 +873,35 @@ mod tests {
             10
         );
         kernel.dispatch(WorkbenchAction::CommitPendingMutation, "用户")?;
-        assert_eq!(kernel.snapshot()?.sheet_page.unwrap().total_rows, 1270);
+        assert_eq!(kernel.snapshot()?.sheet_page.unwrap().total_rows, 12790);
         assert!(kernel.snapshot()?.can_undo_mutation);
 
         kernel.dispatch(WorkbenchAction::UndoLastMutation, "用户")?;
-        assert_eq!(kernel.snapshot()?.sheet_page.unwrap().total_rows, 1280);
+        assert_eq!(kernel.snapshot()?.sheet_page.unwrap().total_rows, 12800);
+
+        // 7. 验证极速 2,000 行分块读取、CSV 导出与 SHA-256 审计哈希链完整性验真
+        let page_sql = kernel.snapshot()?.sheet_page.unwrap().sql;
+        let blk3 = kernel.fetch_sheet_block(&page_sql, 8, 6000, 2000)?;
+        assert_eq!(blk3.len(), 2000);
+        assert_eq!(blk3[0][0].as_deref(), Some("106001"));
+
+        let tmp = tempdir()?;
+        let csv_out = tmp.path().join("export_test.csv");
+        kernel.dispatch(
+            WorkbenchAction::ExportQueryResult {
+                sql: "SELECT 流水号, 姓名, 实发金额 FROM 原始底册.民生补贴发放明细 LIMIT 10".into(),
+                target_path: csv_out.clone(),
+            },
+            "用户",
+        )?;
+        assert!(csv_out.exists());
+
+        let audit_json = tmp.path().join("audit.json");
+        let (chain_ok, total_logs) = kernel.verify_ledger_integrity()?;
+        assert!(chain_ok);
+        assert!(total_logs >= 6);
+        let exported = kernel.export_ledger_json(&audit_json)?;
+        assert_eq!(exported, total_logs);
 
         Ok(())
     }

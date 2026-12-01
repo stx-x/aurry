@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
 use aurry_proto::{
-    FontScale, LedgerCategory, SpatialStage, ThemePreference, WorkbenchAction,
+    FontScale, LedgerCategory, SchemaCompletionItem, SpatialStage, ThemePreference,
+    WorkbenchAction,
 };
 use aurry_storage::cn_format::format_cn_rows;
 use aurry_storage::quote_ident;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,6 +16,10 @@ use gpui_kit::*;
 use parking_lot::Mutex;
 
 use crate::palette::{InkPalette, TypeScale};
+use crate::sql_lsp::{
+    SqlLspCompletionProvider, apply_duckdb_diagnostic, clear_duckdb_diagnostics,
+};
+use crate::ui_kit::mono_font_family;
 use crate::{
     CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, RunActiveSql, ToggleSqlChamber,
 };
@@ -32,33 +38,47 @@ pub struct AurryWorkspace {
 
     /// 全屏画卷当前选中的 Schema 索引（`None` 表示「全部分区」）
     pub(crate) selected_schema_filter: Option<(String, String)>,
-    /// 是否展开左上角数据库切换书签单
+    /// 左上角数据库书签单开关 & 右上角安全境界浮窗开关
     pub(crate) db_menu_open: bool,
+    pub(crate) security_menu_open: bool,
+    /// 底部对话工作坞是否收起为极薄底栏
+    pub(crate) dock_collapsed: bool,
 
-    /// 单表账册下是否掀开顶部 SQL 代码舱
+    /// 单表账册 SQL 工作舱状态
     pub(crate) sql_pane_open: bool,
+    pub(crate) sql_history: Vec<String>,
+    pub(crate) sql_history_open: bool,
     pub(crate) last_sql_error: Option<String>,
-    /// 单表账册当前聚焦的列名（用于隐式视线指代与情境灵光胶囊）
+    pub(crate) completion_items_shared: Arc<Mutex<Vec<SchemaCompletionItem>>>,
+
+    /// 单表账册当前聚焦的列名 & 右侧停靠详阅抽屉
     pub(crate) focused_column: Option<String>,
-    /// 双击超长单元格展开的阅读便签
     pub(crate) inspected_cell: Option<(String, String)>,
 
-    /// 百万行虚拟表格状态：自定义列宽、列宽拖拽中状态、矩形选区、滚动句柄
+    /// 百万行虚拟表格状态：列宽、矩形选区、双轴滚动句柄、2000行分块缓存
     pub(crate) col_widths: HashMap<String, f32>,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) selection_anchor: Option<(usize, usize)>,
     pub(crate) selection_focus: Option<(usize, usize)>,
     pub(crate) sheet_scroll_handle: UniformListScrollHandle,
+    pub(crate) sheet_h_scroll_handle: ScrollHandle,
+    pub(crate) diff_scroll_handle: UniformListScrollHandle,
+    pub(crate) diff_h_scroll_handle: ScrollHandle,
+    pub(crate) sheet_block_cache: HashMap<u64, Arc<Vec<Vec<Option<String>>>>>,
+    pub(crate) loading_blocks: HashSet<u64>,
+    pub(crate) sheet_epoch: u64,
 
-    /// 总控扉页当前子栏
+    /// 总控与审计账本状态
     pub(crate) control_tab: ControlTab,
     pub(crate) ledger_filter: Option<LedgerCategory>,
+    pub(crate) ledger_search_input: Entity<InputState>,
+    pub(crate) expanded_ledger_ids: HashSet<i64>,
 
     /// 内存工作台非空关闭时的信笺确认卡开关
     pub(crate) close_confirm_open: bool,
     pub(crate) allow_immediate_close: Arc<Mutex<bool>>,
 
-    /// 底部悬浮对话镇纸输入状态与温润回执
+    /// 底部对话输入与 SQL 编辑器实体
     pub(crate) omni_input: Entity<InputState>,
     pub(crate) sql_editor: Entity<EditorState>,
     pub(crate) partner_whisper: Option<String>,
@@ -76,11 +96,17 @@ impl AurryWorkspace {
             .snapshot()
             .expect("加载工作台初始快照失败");
 
-        Self::sync_gpui_theme(snapshot.settings.theme, cx);
+        Self::sync_gpui_theme(snapshot.settings.theme, snapshot.settings.font_scale, cx);
+
+        let completion_items_shared = Arc::new(Mutex::new(snapshot.completions.clone()));
 
         let omni_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("说句话办任何事，输入 @ 拼音引表/列，或直接写 SQL…")
+                .placeholder("说句话办任何事，敲 @ 加拼音引表/列，或直接写 SQL…")
+        });
+
+        let ledger_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索操作摘要、SQL 明细、执行人或哈希…")
         });
 
         let initial_sql = snapshot
@@ -88,15 +114,21 @@ impl AurryWorkspace {
             .as_ref()
             .map(|p| p.sql.clone())
             .unwrap_or_default();
+        let comp_for_editor = completion_items_shared.clone();
         let sql_editor = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx).language("sql");
+            let mut st = EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .auto_close(true)
+                .smart_indent(true)
+                .searchable(true);
+            SqlLspCompletionProvider::attach(&mut st, comp_for_editor);
             if !initial_sql.is_empty() {
                 st.set_value(initial_sql, window, cx);
             }
             st
         });
 
-        // 监听底部对话镇纸回车提交与输入变更刷新（用于 `@` 拼音实时弹窗）
         cx.subscribe_in(
             &omni_input,
             window,
@@ -109,10 +141,19 @@ impl AurryWorkspace {
                         this.handle_omni_submit(&trimmed, window, cx);
                     }
                 }
-                InputEvent::Change => {
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &ledger_search_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-                _ => {}
             },
         )
         .detach();
@@ -121,7 +162,6 @@ impl AurryWorkspace {
             omni_input.update(cx, |s, cx| s.focus(window, cx));
         }
 
-        // 注册窗口关闭守门钩子：用户库零弹窗秒关；非空内存库浮现温润信笺确认卡
         let kernel_for_close = kernel.clone();
         let allow_flag = allow_immediate_close.clone();
         let entity_weak = cx.entity().downgrade();
@@ -144,6 +184,11 @@ impl AurryWorkspace {
             false
         });
 
+        let mut sheet_block_cache = HashMap::new();
+        if let Some(ref page) = snapshot.sheet_page {
+            sheet_block_cache.insert(0, Arc::new(page.rows.clone()));
+        }
+
         let partner_whisper = snapshot
             .resume_fallback_notice
             .as_ref()
@@ -155,8 +200,13 @@ impl AurryWorkspace {
             focus_handle: cx.focus_handle(),
             selected_schema_filter: None,
             db_menu_open: false,
+            security_menu_open: false,
+            dock_collapsed: false,
             sql_pane_open: false,
+            sql_history: Vec::new(),
+            sql_history_open: false,
             last_sql_error: None,
+            completion_items_shared,
             focused_column: None,
             inspected_cell: None,
             col_widths: HashMap::new(),
@@ -164,8 +214,16 @@ impl AurryWorkspace {
             selection_anchor: None,
             selection_focus: None,
             sheet_scroll_handle: UniformListScrollHandle::new(),
-            control_tab: ControlTab::Security,
+            sheet_h_scroll_handle: ScrollHandle::new(),
+            diff_scroll_handle: UniformListScrollHandle::new(),
+            diff_h_scroll_handle: ScrollHandle::new(),
+            sheet_block_cache,
+            loading_blocks: HashSet::new(),
+            sheet_epoch: 1,
+            control_tab: ControlTab::Ledger,
             ledger_filter: None,
+            ledger_search_input,
+            expanded_ledger_ids: HashSet::new(),
             close_confirm_open: false,
             allow_immediate_close,
             omni_input,
@@ -174,12 +232,64 @@ impl AurryWorkspace {
         }
     }
 
-    pub(crate) fn sync_gpui_theme(pref: ThemePreference, cx: &mut App) {
+    /// 将 Aurry 宣纸/曜石色系与字号完整投影至 `gpui-component` 底层（确保 Editor、滚动条、右键菜单、分隔条视觉完全统一）
+    pub(crate) fn sync_gpui_theme(pref: ThemePreference, scale: FontScale, cx: &mut App) {
         let mode = match pref {
             ThemePreference::PaperLight => ThemeMode::Light,
             ThemePreference::ObsidianDark => ThemeMode::Dark,
         };
+        let pal = InkPalette::for_theme(pref);
+        let ts = TypeScale::for_scale(scale);
+
         Theme::change(mode, None, cx);
+        Theme::update(cx, |theme| {
+            theme.font_size = ts.body;
+            theme.mono_font_size = ts.cell;
+            theme.mono_font_family = mono_font_family().into();
+            theme.radius = px(8.0);
+            theme.radius_lg = px(12.0);
+            theme.focus_ring = false;
+
+            theme.colors.title_bar = pal.surface;
+            theme.colors.title_bar_border = pal.border;
+            theme.colors.background = pal.surface;
+            theme.colors.foreground = pal.ink_primary;
+            theme.colors.muted = pal.surface_subtle;
+            theme.colors.muted_foreground = pal.ink_muted;
+            theme.colors.border = pal.border;
+            theme.colors.input = pal.border_strong;
+            theme.colors.ring = pal.accent;
+            theme.colors.caret = pal.accent;
+
+            theme.colors.primary = pal.accent;
+            theme.colors.primary_hover = pal.accent;
+            theme.colors.primary_active = pal.accent;
+            theme.colors.primary_foreground = gpui_kit::white();
+
+            theme.colors.secondary = pal.surface_subtle;
+            theme.colors.secondary_hover = pal.surface_hover;
+            theme.colors.secondary_foreground = pal.ink_primary;
+
+            theme.colors.accent = pal.accent_soft;
+            theme.colors.accent_foreground = pal.accent;
+
+            theme.colors.popover = pal.surface_elevated;
+            theme.colors.popover_foreground = pal.ink_primary;
+
+            theme.colors.list = pal.surface_elevated;
+            theme.colors.list_hover = pal.accent_soft;
+            theme.colors.list_active = pal.accent_soft;
+            theme.colors.list_active_border = pal.accent_border;
+
+            theme.colors.scrollbar = pal.surface_subtle;
+            theme.colors.scrollbar_thumb = pal.ink_faint;
+            theme.colors.scrollbar_thumb_hover = pal.ink_muted;
+
+            theme.colors.danger = pal.cinnabar_danger;
+            theme.colors.danger_foreground = gpui_kit::white();
+            theme.colors.warning = pal.amber_warn;
+            theme.colors.success = pal.jade_ok;
+        });
     }
 
     pub(crate) fn apply_action(
@@ -189,31 +299,64 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_window_slide = matches!(action, WorkbenchAction::LoadSheetWindow { .. });
+        let resets_scroll = matches!(
+            action,
+            WorkbenchAction::FocusTable { .. }
+                | WorkbenchAction::ExecuteSheetSql { .. }
+                | WorkbenchAction::SortByColumn { .. }
+                | WorkbenchAction::ResetSheetToBaseTable
+                | WorkbenchAction::CommitPendingMutation
+                | WorkbenchAction::MaterializePendingMutationAsTable { .. }
+                | WorkbenchAction::UndoLastMutation
+        );
+
         let res = {
             let mut k = self.kernel.lock();
             k.dispatch(action, actor).and_then(|_| k.snapshot())
         };
         match res {
             Ok(next_snap) => {
-                let prev_theme = self.snapshot.settings.theme;
-                if next_snap.settings.theme != prev_theme {
-                    Self::sync_gpui_theme(next_snap.settings.theme, cx);
+                if next_snap.settings.theme != self.snapshot.settings.theme
+                    || next_snap.settings.font_scale != self.snapshot.settings.font_scale
+                {
+                    Self::sync_gpui_theme(
+                        next_snap.settings.theme,
+                        next_snap.settings.font_scale,
+                        cx,
+                    );
                 }
-                if !is_window_slide {
-                    if let Some(ref preview) = next_snap.pending_mutation {
-                        let sql_copy = preview.sql.clone();
-                        self.sql_editor.update(cx, |ed, cx| {
-                            ed.set_value(sql_copy, window, cx);
-                        });
-                    } else if let Some(ref page) = next_snap.sheet_page {
-                        let sql_copy = page.sql.clone();
-                        self.sql_editor.update(cx, |ed, cx| {
-                            ed.set_value(sql_copy, window, cx);
-                        });
+
+                *self.completion_items_shared.lock() = next_snap.completions.clone();
+
+                if resets_scroll {
+                    self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
+                    self.sheet_block_cache.clear();
+                    self.loading_blocks.clear();
+                    if let Some(ref page) = next_snap.sheet_page {
+                        self.sheet_block_cache
+                            .insert(0, Arc::new(page.rows.clone()));
                     }
-                    self.last_sql_error = None;
+                    self.sheet_scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                 }
+
+                if let Some(ref preview) = next_snap.pending_mutation {
+                    let sql_copy = preview.sql.clone();
+                    self.sql_editor.update(cx, |ed, cx| {
+                        ed.set_value(sql_copy, window, cx);
+                        clear_duckdb_diagnostics(ed, cx);
+                    });
+                } else if resets_scroll
+                    && let Some(ref page) = next_snap.sheet_page
+                {
+                    let sql_copy = page.sql.clone();
+                    self.sql_editor.update(cx, |ed, cx| {
+                        ed.set_value(sql_copy, window, cx);
+                        clear_duckdb_diagnostics(ed, cx);
+                    });
+                }
+
+                self.last_sql_error = None;
                 self.snapshot = next_snap;
                 self.db_menu_open = false;
                 cx.notify();
@@ -222,6 +365,10 @@ impl AurryWorkspace {
                 let msg = format!("{}", err);
                 if self.sql_pane_open {
                     self.last_sql_error = Some(msg.clone());
+                    let err_for_diag = msg.clone();
+                    self.sql_editor.update(cx, |ed, cx| {
+                        apply_duckdb_diagnostic(ed, &err_for_diag, cx);
+                    });
                 }
                 self.partner_whisper = Some(format!("执行受阻：{}", msg));
                 cx.notify();
@@ -230,14 +377,34 @@ impl AurryWorkspace {
     }
 
     pub(crate) fn run_sql_editor_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.sql_editor.read(cx).value().to_string();
-        if sql.trim().is_empty() {
+        let (target_sql, is_partial) = {
+            let ed = self.sql_editor.read(cx);
+            let sel = ed.selected_text().to_string();
+            if !sel.trim().is_empty() {
+                (sel, true)
+            } else {
+                (ed.value().to_string(), false)
+            }
+        };
+        let trimmed = target_sql.trim().to_string();
+        if trimmed.is_empty() {
             return;
         }
+        if self.sql_history.last() != Some(&trimmed) {
+            self.sql_history.push(trimmed.clone());
+            if self.sql_history.len() > 30 {
+                self.sql_history.remove(0);
+            }
+        }
+        let tag = if is_partial {
+            "SQL 选中片段结果"
+        } else {
+            "SQL 查询结果"
+        };
         self.apply_action(
             WorkbenchAction::ExecuteSheetSql {
-                sql,
-                summary_tag: Some("SQL 查询视图".into()),
+                sql: trimmed,
+                summary_tag: Some(tag.into()),
             },
             "用户",
             window,
@@ -245,7 +412,40 @@ impl AurryWorkspace {
         );
     }
 
-    /// 处理底部对话镇纸输入（打通 SQL 直跑、预演确认/撤回、`@` 引表引列与自然语言快路；M4 挂载完整 LLM Harness）
+    pub(crate) fn pick_and_export_current_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref page) = self.snapshot.sheet_page else {
+            return;
+        };
+        let default_stem = self
+            .snapshot
+            .focused_table
+            .as_ref()
+            .map(|t| t.name.as_str())
+            .unwrap_or("查询结果");
+        let picked = rfd::FileDialog::new()
+            .set_title("导出当前账册视图数据")
+            .set_file_name(format!("{}.csv", default_stem))
+            .add_filter("CSV 表格 (.csv)", &["csv"])
+            .add_filter("Parquet 列式归档 (.parquet)", &["parquet"])
+            .add_filter("JSON 数据 (.json)", &["json"])
+            .save_file();
+        if let Some(target_path) = picked {
+            let sql = page.sql.clone();
+            let display = target_path.display().to_string();
+            self.apply_action(
+                WorkbenchAction::ExportQueryResult { sql, target_path },
+                "用户",
+                window,
+                cx,
+            );
+            self.partner_whisper = Some(format!("已极速导出当前视图数据至 {}", display));
+        }
+    }
+
     pub(crate) fn handle_omni_submit(
         &mut self,
         input: &str,
@@ -254,7 +454,6 @@ impl AurryWorkspace {
     ) {
         let lower = input.to_ascii_lowercase();
 
-        // 1. 外观、示例与预演确认口令快路
         if input.contains("示例") || input.contains("演示") || input == "/demo" {
             self.apply_action(
                 WorkbenchAction::SeedSampleAuditWorkspace,
@@ -263,7 +462,7 @@ impl AurryWorkspace {
                 cx,
             );
             self.partner_whisper =
-                Some("已为你铺好 3 张中文审计示例表（纯内存无痕运行）。".into());
+                Some("已铺好 3 张中文审计示例表（主表 1.3 万行，纯内存无痕运行）。".into());
             return;
         }
         if self.snapshot.pending_mutation.is_some()
@@ -273,7 +472,10 @@ impl AurryWorkspace {
             self.partner_whisper = Some("预演变更已正式生效，并已生成会话撤回点。".into());
             return;
         }
-        if input.contains("深色") || input.contains("暗色") || input.contains("曜石") || lower == "/dark"
+        if input.contains("深色")
+            || input.contains("暗色")
+            || input.contains("曜石")
+            || lower == "/dark"
         {
             self.apply_action(
                 WorkbenchAction::SetTheme(ThemePreference::ObsidianDark),
@@ -281,7 +483,7 @@ impl AurryWorkspace {
                 window,
                 cx,
             );
-            self.partner_whisper = Some("已为你切换至曜石深色模式。".into());
+            self.partner_whisper = Some("已切换至曜石深色模式。".into());
             return;
         }
         if input.contains("浅色") || input.contains("宣纸") || lower == "/light" {
@@ -291,7 +493,7 @@ impl AurryWorkspace {
                 window,
                 cx,
             );
-            self.partner_whisper = Some("已为你切换至宣纸浅色模式。".into());
+            self.partner_whisper = Some("已切换至宣纸浅色模式。".into());
             return;
         }
         if input.contains("大字") || input.contains("舒展") {
@@ -373,7 +575,6 @@ impl AurryWorkspace {
             }
         }
 
-        // 2. 若输入以常见 SQL 关键字起始，直接交由 DuckDB 执行（UPDATE/DELETE 自动进入原地对比预演）
         let is_sql = [
             "select ",
             "with ",
@@ -392,6 +593,9 @@ impl AurryWorkspace {
         .any(|kw| lower.starts_with(kw));
 
         if is_sql {
+            if self.sql_history.last().map(|s| s.as_str()) != Some(input) {
+                self.sql_history.push(input.to_string());
+            }
             self.apply_action(
                 WorkbenchAction::ExecuteSheetSql {
                     sql: input.to_string(),
@@ -403,7 +607,7 @@ impl AurryWorkspace {
             );
             if let Some(ref mut_prev) = self.snapshot.pending_mutation {
                 self.partner_whisper = Some(format!(
-                    "已拦截修改并在表中标出 {} 行差异，请核对上方绿/红对比后点击「确认生效」或「另存为新表」。",
+                    "已拦截修改并标出 {} 行差异，请核对对比后点击「确认生效」或「另存为新表」。",
                     mut_prev.affected_rows
                 ));
             } else if let Some(ref p) = self.snapshot.sheet_page {
@@ -416,7 +620,6 @@ impl AurryWorkspace {
             return;
         }
 
-        // 3. 匹配直接点名打开某张表（例如 `@` 插入「民生补贴发放明细」后回车）
         if let Some(card) = self
             .snapshot
             .folio_cards
@@ -436,11 +639,10 @@ impl AurryWorkspace {
                 window,
                 cx,
             );
-            self.partner_whisper = Some(format!("已为你展开《{}》。", tname));
+            self.partner_whisper = Some(format!("已展开《{}》。", tname));
             return;
         }
 
-        // 4. 单表下按列排序 / 去重 / 画像快路（支持隐式聚焦列或句子中直接提及列名）
         if let Some(tbl) = self.snapshot.focused_table.clone() {
             if input.contains("画像") || input.contains("统计摘要") {
                 let sql = format!("SUMMARIZE SELECT * FROM {}", tbl.qualified_sql());
@@ -500,7 +702,8 @@ impl AurryWorkspace {
                         window,
                         cx,
                     );
-                    self.partner_whisper = Some(format!("已按「{}」正序（含汉语拼音序）排好。", col));
+                    self.partner_whisper =
+                        Some(format!("已按「{}」正序（含汉语拼音序）排好。", col));
                     return;
                 }
                 if input.contains("去重") || input.contains("唯一") {
@@ -522,7 +725,7 @@ impl AurryWorkspace {
         }
 
         self.partner_whisper = Some(
-            "当前支持直接运行任意 SQL（含 UPDATE/DELETE 安全预演）、输入 @ 拼音引表引列、排序/画像/撤回与外观指令；完整多模型 AI Agent 将在 M4 阶段挂载。".into(),
+            "支持直接运行任意 SQL（含 UPDATE/DELETE 安全预演）、输入 @ 拼音引表引列、排序/画像/撤回与外观指令；完整多模型 AI Agent 将在 M4 阶段挂载。".into(),
         );
         cx.notify();
     }
@@ -601,6 +804,30 @@ impl AurryWorkspace {
             self.partner_whisper = Some("已以只读保护模式挂载参考库。".into());
         }
     }
+
+    /// 渲染跨平台原生一体化 44px 顶栏（红绿灯与导航/工具簇同处于一条精工水平线，支持空白处拖拽与双击缩放）
+    fn render_integrated_title_bar(
+        &self,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let inner: AnyElement = match self.snapshot.stage {
+            SpatialStage::Folio => self.render_folio_titlebar_row(pal, ts, cx).into_any_element(),
+            SpatialStage::Sheet => self.render_sheet_titlebar_row(pal, ts, cx).into_any_element(),
+            SpatialStage::Control => self
+                .render_control_titlebar_row(pal, ts, cx)
+                .into_any_element(),
+        };
+
+        TitleBar::new()
+            .h(px(44.0))
+            .pr(px(14.0))
+            .bg(pal.surface)
+            .border_b_1()
+            .border_color(pal.border)
+            .child(div().size_full().flex().items_center().child(inner))
+    }
 }
 
 impl Render for AurryWorkspace {
@@ -608,6 +835,9 @@ impl Render for AurryWorkspace {
         let pal = InkPalette::for_theme(self.snapshot.settings.theme);
         let ts = TypeScale::for_scale(self.snapshot.settings.font_scale);
 
+        let title_bar = self
+            .render_integrated_title_bar(pal, ts, cx)
+            .into_any_element();
         let stage_body: AnyElement = match self.snapshot.stage {
             SpatialStage::Folio => self
                 .render_folio_stage(pal, ts, window, cx)
@@ -631,27 +861,33 @@ impl Render for AurryWorkspace {
             .bg(pal.canvas)
             .text_color(pal.ink_primary)
             .text_size(ts.body)
-            // 全局快捷键响应
             .on_action(cx.listener(|this, _: &FocusOmniInput, window, cx| {
+                this.dock_collapsed = false;
                 this.omni_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleSqlChamber, _window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleSqlChamber, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet {
                     this.sql_pane_open = !this.sql_pane_open;
+                    if this.sql_pane_open {
+                        this.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                    }
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenControlStage, window, cx| {
-                let target = if this.snapshot.stage == SpatialStage::Control {
-                    if this.snapshot.focused_table.is_some() {
-                        SpatialStage::Sheet
-                    } else {
-                        SpatialStage::Folio
-                    }
+                if this.snapshot.stage == SpatialStage::Control {
+                    let back = this.return_stage_from_control();
+                    this.apply_action(WorkbenchAction::SwitchStage(back), "用户", window, cx);
                 } else {
-                    SpatialStage::Control
-                };
-                this.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
+                    this.control_tab = ControlTab::Preferences;
+                    this.apply_action(
+                        WorkbenchAction::SwitchStage(SpatialStage::Control),
+                        "用户",
+                        window,
+                        cx,
+                    );
+                }
             }))
             .on_action(cx.listener(|this, _: &RunActiveSql, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet && this.sql_pane_open {
@@ -667,6 +903,9 @@ impl Render for AurryWorkspace {
                 if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
+                } else if this.security_menu_open {
+                    this.security_menu_open = false;
+                    cx.notify();
                 } else if this.db_menu_open {
                     this.db_menu_open = false;
                     cx.notify();
@@ -680,7 +919,10 @@ impl Render for AurryWorkspace {
                         window,
                         cx,
                     );
-                } else if this.snapshot.stage != SpatialStage::Folio {
+                } else if this.snapshot.stage == SpatialStage::Control {
+                    let back = this.return_stage_from_control();
+                    this.apply_action(WorkbenchAction::SwitchStage(back), "用户", window, cx);
+                } else if this.snapshot.stage == SpatialStage::Sheet {
                     this.apply_action(
                         WorkbenchAction::SwitchStage(SpatialStage::Folio),
                         "用户",
@@ -689,7 +931,6 @@ impl Render for AurryWorkspace {
                     );
                 }
             }))
-            // 列宽无级拖拽全局跟踪
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((ref col_name, start_x, start_w)) = this.resizing_col {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -698,7 +939,7 @@ impl Render for AurryWorkspace {
                     }
                     let delta = f32::from(ev.position.x) - start_x;
                     this.col_widths
-                        .insert(col_name.clone(), (start_w + delta).clamp(84.0, 560.0));
+                        .insert(col_name.clone(), (start_w + delta).clamp(84.0, 580.0));
                     cx.notify();
                 }
             }))
@@ -710,8 +951,9 @@ impl Render for AurryWorkspace {
                     }
                 }),
             )
-            // macOS 沉浸式标题栏红绿灯留白带
-            .child(div().h(px(34.0)).w_full().flex_shrink_0())
+            // 1. 一体化 44px 原生顶栏（消除多余空白额头，原生窗口拖拽与双击缩放）
+            .child(title_bar)
+            // 2. 主空间视图（与底部对话坞上下物理分离，零遮挡）
             .child(
                 div()
                     .flex_1()
@@ -720,19 +962,16 @@ impl Render for AurryWorkspace {
                     .overflow_hidden()
                     .child(stage_body),
             )
-            // 底部常驻悬浮「对话镇纸」（总控扉页时自动隐退保持清净）
+            // 3. 架构式零遮挡底部对话工作坞
             .when(self.snapshot.stage != SpatialStage::Control, |el| {
-                el.child(self.render_floating_omni_dock(pal, ts, window, cx))
+                el.child(self.render_bottom_command_dock(pal, ts, window, cx))
             })
-            // 左上角数据库书签单浮层
             .when(self.db_menu_open, |el| {
                 el.child(self.render_db_switcher_sheet(pal, ts, window, cx))
             })
-            // 双击长单元格展开的阅读便签
-            .when_some(self.inspected_cell.clone(), |el, (col_name, full_val)| {
-                el.child(self.render_cell_note_overlay(pal, ts, col_name, full_val, cx))
+            .when(self.security_menu_open, |el| {
+                el.child(self.render_security_airlock_popover(pal, ts, cx))
             })
-            // 内存工作台非空退出时的温润信笺道别确认卡
             .when(self.close_confirm_open, |el| {
                 el.child(self.render_memory_close_stationery(pal, ts, window, cx))
             })

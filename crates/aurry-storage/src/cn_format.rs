@@ -159,6 +159,23 @@ pub fn format_warm_time(ts_secs: i64) -> String {
     }
 }
 
+/// 审计账本专用双轨时间戳：返回 `(精确时分秒 "17:24:09", 日期分组 "今天 · 12月01日")`
+pub fn format_audit_timestamp(ts_secs: i64) -> (String, String) {
+    let now = Local::now();
+    let Some(dt) = Local.timestamp_opt(ts_secs, 0).single() else {
+        return ("--:--:--".to_string(), "未知日期".to_string());
+    };
+    let clock = dt.format("%H:%M:%S").to_string();
+    let day_label = if dt.date_naive() == now.date_naive() {
+        format!("今天 · {}", dt.format("%m月%d日"))
+    } else if (now.date_naive() - dt.date_naive()).num_days() == 1 {
+        format!("昨天 · {}", dt.format("%m月%d日"))
+    } else {
+        dt.format("%Y-%m-%d").to_string()
+    };
+    (clock, day_label)
+}
+
 /// 自动判定列敏感级别（结合中文高敏列名特征与样本形态）
 pub fn classify_column_sensitivity(col_name: &str, samples: &[String]) -> SensitivityLevel {
     if RE_SECRET_COL.is_match(col_name) {

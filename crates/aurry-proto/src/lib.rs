@@ -370,6 +370,9 @@ pub enum WorkbenchAction {
     UndoLastMutation,
     ResetSheetToBaseTable,
 
+    /// 将当前账册查询或全表结果零损极速导出为本地 CSV / Parquet / JSON 文件
+    ExportQueryResult { sql: String, target_path: PathBuf },
+
     /// 在空白内存工作台一键铺设真实感中文审计示例数据（纯内存，关机即清零）
     SeedSampleAuditWorkspace,
 

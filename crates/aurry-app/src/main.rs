@@ -5,6 +5,7 @@ mod folio_view;
 mod omni_dock;
 mod palette;
 mod sheet_view;
+mod sql_lsp;
 mod ui_kit;
 mod workspace;
 
@@ -13,6 +14,8 @@ use std::sync::Arc;
 
 use aurry_core::WorkbenchKernel;
 use gpui_kit::assets::AllAssets;
+use gpui_kit::base::Root;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use parking_lot::Mutex;
 use workspace::AurryWorkspace;
@@ -66,22 +69,24 @@ fn main() {
                 }
             });
 
-            let bounds = Bounds::centered(None, size(px(1320.0), px(840.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Aurry".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(18.0), px(14.0))),
+                    traffic_light_position: Some(point(px(15.0), px(14.0))),
                 }),
-                window_min_size: Some(size(px(920.0), px(620.0))),
-                ..Default::default()
+                window_min_size: Some(size(px(980.0), px(640.0))),
+                ..TitleBar::window_options()
             };
 
             let kernel_win = kernel.clone();
             let allow_win = allow_immediate_close.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| AurryWorkspace::new(kernel_win, allow_win, window, cx))
+                let workspace =
+                    cx.new(|cx| AurryWorkspace::new(kernel_win, allow_win, window, cx));
+                cx.new(|cx| Root::new(workspace, window, cx))
             })
             .expect("无法创建 Aurry 主窗口");
 

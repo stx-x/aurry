@@ -1128,7 +1128,7 @@ impl DuckStore {
                 round(1800.0 + ((i * 173) % 14500) + (CASE WHEN i % 29 = 0 THEN 8600.0 ELSE 0.0 END), 2) AS 实发金额,
                 (DATE '2026-01-05' + INTERVAL (i % 85) DAY)::DATE AS 发放日期,
                 (CASE WHEN i % 29 = 0 THEN '待复核' WHEN i % 7 = 0 THEN '已抽检' ELSE '已入账' END) AS 核验状态
-            FROM range(1, 1281) t(i);
+            FROM range(1, 12801) t(i);
 
             CREATE TABLE 原始底册.政务采购合同台账 AS
             SELECT
@@ -1180,6 +1180,53 @@ impl DuckStore {
 
     pub fn execute_raw(&self, sql: &str) -> Result<()> {
         self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+
+    /// 将任意查询结果通过 DuckDB 原生向量化引擎导出为 CSV / Parquet / JSON
+    pub fn export_query_to_file(&self, sql: &str, target_path: &Path) -> Result<()> {
+        let statements = split_sql_statements(sql.trim().trim_end_matches(';'));
+        let Some(last_raw) = statements.last() else {
+            bail!("未识别到可导出的查询语句");
+        };
+        let core_sql = strip_leading_sql_comments(last_raw.trim().trim_end_matches(';'));
+        if !is_select_like_sql(core_sql) {
+            bail!("仅支持导出查询视图结果");
+        }
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let escaped = target_path.to_string_lossy().replace('\'', "''");
+        let ext = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("csv")
+            .to_ascii_lowercase();
+
+        let copy_opts = match ext.as_str() {
+            "parquet" => "(FORMAT PARQUET)",
+            "json" => "(FORMAT JSON, ARRAY true)",
+            _ => "(FORMAT CSV, HEADER true)",
+        };
+
+        // 若是 SUMMARIZE 等非标准子查询语句，先物化到临时表再导出
+        let upper = core_sql.trim_start().to_ascii_uppercase();
+        if upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("VALUES") {
+            self.conn.execute_batch(&format!(
+                "COPY ({}) TO '{}' {};",
+                core_sql, escaped, copy_opts
+            ))?;
+        } else {
+            self.conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS temp.__aurry_export_tmp;
+                 CREATE TEMP TABLE __aurry_export_tmp AS {};
+                 COPY temp.__aurry_export_tmp TO '{}' {};
+                 DROP TABLE IF EXISTS temp.__aurry_export_tmp;",
+                core_sql, escaped, copy_opts
+            ))?;
+        }
         Ok(())
     }
 

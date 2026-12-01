@@ -17,7 +17,9 @@ aurry-proto = { path = "crates/aurry-proto" }
 aurry-storage = { path = "crates/aurry-storage" }
 aurry-core = { path = "crates/aurry-core" }
 
-gpui-kit = "0.12.0"
+gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql", "tree-sitter-python"] }
+lsp-types = "0.97"
+sqlformat = "0.3"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rfd = "0.15"

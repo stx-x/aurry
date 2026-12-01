@@ -311,21 +311,51 @@ impl MetaStore {
         category_filter: Option<LedgerCategory>,
         limit: usize,
     ) -> Result<Vec<LedgerEntry>> {
+        self.search_ledger(category_filter, "", limit)
+    }
+
+    pub fn search_ledger(
+        &self,
+        category_filter: Option<LedgerCategory>,
+        keyword: &str,
+        limit: usize,
+    ) -> Result<Vec<LedgerEntry>> {
+        let kw = keyword.trim();
+        let like_pat = format!("%{}%", kw);
         let mut out = Vec::new();
+
         if let Some(cat) = category_filter {
             let cat_str = serde_json::to_string(&cat)?;
-            let mut stmt = self.conn.prepare(
-                "SELECT id, ts, category, actor, summary, detail, sha256_chain
-                 FROM ledger_logs
-                 WHERE category = ?1
-                 ORDER BY id DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![cat_str, limit as i64], Self::map_ledger_row)?;
-            for r in rows {
-                out.push(r?);
+            if kw.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, ts, category, actor, summary, detail, sha256_chain
+                     FROM ledger_logs
+                     WHERE category = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cat_str, limit as i64], Self::map_ledger_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, ts, category, actor, summary, detail, sha256_chain
+                     FROM ledger_logs
+                     WHERE category = ?1
+                       AND (summary LIKE ?2 OR COALESCE(detail, '') LIKE ?2 OR actor LIKE ?2 OR sha256_chain LIKE ?2)
+                     ORDER BY id DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![cat_str, like_pat, limit as i64],
+                    Self::map_ledger_row,
+                )?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
+        } else if kw.is_empty() {
             let mut stmt = self.conn.prepare(
                 "SELECT id, ts, category, actor, summary, detail, sha256_chain
                  FROM ledger_logs
@@ -336,8 +366,82 @@ impl MetaStore {
             for r in rows {
                 out.push(r?);
             }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, ts, category, actor, summary, detail, sha256_chain
+                 FROM ledger_logs
+                 WHERE summary LIKE ?1 OR COALESCE(detail, '') LIKE ?1 OR actor LIKE ?1 OR sha256_chain LIKE ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![like_pat, limit as i64], Self::map_ledger_row)?;
+            for r in rows {
+                out.push(r?);
+            }
         }
         Ok(out)
+    }
+
+    /// 逐条重算校验 SHA-256 审计哈希链完整性，返回 `(是否完整无篡改, 总记录数)`
+    pub fn verify_ledger_integrity(&self) -> Result<(bool, usize)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts, category, actor, summary, detail, sha256_chain
+             FROM ledger_logs
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+
+        let mut prev_hash = "GENESIS_AURRY_V4".to_string();
+        let mut total = 0usize;
+        for row in rows {
+            let (ts, cat_str, actor, summary, detail, stored_chain) = row?;
+            let mut hasher = Sha256::new();
+            hasher.update(prev_hash.as_bytes());
+            hasher.update(ts.to_string().as_bytes());
+            hasher.update(cat_str.as_bytes());
+            hasher.update(actor.as_bytes());
+            hasher.update(summary.as_bytes());
+            if let Some(ref d) = detail {
+                hasher.update(d.as_bytes());
+            }
+            let digest = format!("{:x}", hasher.finalize());
+            let expected = &digest[..16];
+            if expected != stored_chain {
+                return Ok((false, total));
+            }
+            prev_hash = stored_chain;
+            total += 1;
+        }
+        Ok((true, total))
+    }
+
+    /// 导出完整带防篡改哈希链的审计报告 JSON
+    pub fn export_ledger_json(&self, target_path: &Path) -> Result<usize> {
+        let entries = self.search_ledger(None, "", 10_000)?;
+        let (chain_valid, total_count) = self.verify_ledger_integrity()?;
+        let payload = serde_json::json!({
+            "product": "Aurry v4 Sovereign Audit Report",
+            "exported_at_utc": Utc::now().to_rfc3339(),
+            "sha256_chain_intact": chain_valid,
+            "total_records": total_count,
+            "entries": entries,
+        });
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target_path, serde_json::to_string_pretty(&payload)?)?;
+        Ok(entries.len())
     }
 
     fn map_ledger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {

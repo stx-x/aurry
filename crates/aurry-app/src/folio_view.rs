@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use aurry_proto::{FolioTableCard, ThemePreference, WorkbenchAction};
 use aurry_storage::cn_format::{format_cn_rows, format_warm_time, greeting_for_now};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,11 +13,11 @@ use crate::ui_kit::{mono_font_family, render_aurry_emblem, tabular_nums, vec_ico
 use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
-    pub(crate) fn render_folio_stage(
-        &mut self,
+    /// 全屏画卷态的一体化顶栏内容（紧邻 macOS 红绿灯右侧展开）
+    pub(crate) fn render_folio_titlebar_row(
+        &self,
         pal: InkPalette,
         ts: TypeScale,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_mem = self.snapshot.workspace_kind.is_in_memory();
@@ -26,9 +27,9 @@ impl AurryWorkspace {
         let status_pill_text = if is_mem { "无痕内存" } else { "本地落盘" };
         let subtitle = if is_mem {
             if total_tables == 0 {
-                "不驻留隐藏默认库 · 关闭软件即 100% 物理清零".to_string()
+                "零隐藏默认库 · 关闭即 100% 物理清零".to_string()
             } else {
-                format!("共 {} 张表 · 纯内存运行 · 离开即清零", total_tables)
+                format!("{} 张表 · 纯内存运行 · 离开即清零", total_tables)
             }
         } else {
             let size_mb = self
@@ -36,9 +37,158 @@ impl AurryWorkspace {
                 .file_size_bytes
                 .map(|b| format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)))
                 .unwrap_or_else(|| "已同步".into());
-            format!("共 {} 张表 · {} · 自动安全落盘", total_tables, size_mb)
+            format!("{} 张表 · {} · 自动安全落盘", total_tables, size_mb)
         };
 
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("folio-db-plaque")
+                            .cursor_pointer()
+                            .px(px(10.5))
+                            .py(px(4.5))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(pal.border)
+                            .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.db_menu_open = !this.db_menu_open;
+                                this.security_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(7.5))
+                                    .rounded_full()
+                                    .when(is_mem, |d| d.border_2().border_color(pal.amber_warn))
+                                    .when(!is_mem, |d| d.bg(pal.jade_ok)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ts.body)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child(db_title),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.5))
+                                    .bg(if is_mem {
+                                        pal.amber_soft
+                                    } else {
+                                        pal.jade_soft
+                                    })
+                                    .text_size(ts.micro)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_mem {
+                                        pal.amber_warn
+                                    } else {
+                                        pal.jade_ok
+                                    })
+                                    .child(status_pill_text),
+                            )
+                            .child(vec_icon(IconName::ChevronDown, 12.0, pal.ink_muted)),
+                    )
+                    .child(
+                        div()
+                            .font_features(tabular_nums())
+                            .text_size(ts.caption)
+                            .text_color(pal.ink_muted)
+                            .child(subtitle),
+                    )
+                    .when(self.snapshot.can_restore_deleted, |el| {
+                        el.child(
+                            div()
+                                .id("folio-restore-deleted-btn")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(7.0))
+                                .bg(pal.accent_soft)
+                                .border_1()
+                                .border_color(pal.accent_border)
+                                .hover(|s| s.bg(pal.surface_hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(ts.caption)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent)
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.apply_action(
+                                        WorkbenchAction::RestoreLastDeletedTable,
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                    this.partner_whisper =
+                                        Some("已无损找回刚才移除的数据表。".into());
+                                }))
+                                .child(vec_icon(IconName::Undo2, 12.0, pal.accent))
+                                .child("找回刚移除的表"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .when(total_tables > 0 && is_mem, |el| {
+                        el.child(
+                            div()
+                                .id("folio-quick-save-db")
+                                .cursor_pointer()
+                                .px(px(9.5))
+                                .py(px(4.5))
+                                .rounded(px(7.5))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border)
+                                .hover(|s| s.border_color(pal.accent_border).text_color(pal.accent))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(ts.caption)
+                                .text_color(pal.ink_secondary)
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.pick_and_save_memory_db(false, win, cx);
+                                }))
+                                .child(vec_icon(IconName::Save, 12.5, pal.ink_secondary))
+                                .child("存为用户库"),
+                        )
+                    })
+                    .child(self.render_top_utility_cluster(pal, ts, cx)),
+            )
+    }
+
+    pub(crate) fn render_folio_stage(
+        &mut self,
+        pal: InkPalette,
+        ts: TypeScale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let total_tables = self.snapshot.folio_cards.len();
         let show_schema_bar = self.snapshot.schemas.len() > 1
             || self
                 .snapshot
@@ -60,150 +210,11 @@ impl AurryWorkspace {
         div()
             .size_full()
             .overflow_y_scrollbar()
-            .px(px(56.0))
-            .pt(px(8.0))
-            .pb(px(148.0))
+            .px(px(52.0))
+            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(26.0))
-            // 1. 顶部天际抬头带（左：器物级工作空间切换铭牌；右：撤回/外观/安全印章）
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .id("folio-db-plaque")
-                                    .cursor_pointer()
-                                    .px(px(14.0))
-                                    .py(px(7.5))
-                                    .rounded(px(11.0))
-                                    .bg(pal.surface)
-                                    .shadow(pal.card_shadow())
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_elevated))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.db_menu_open = !this.db_menu_open;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(8.5))
-                                            .rounded_full()
-                                            .when(is_mem, |d| {
-                                                d.border_2().border_color(pal.amber_warn)
-                                            })
-                                            .when(!is_mem, |d| d.bg(pal.jade_ok)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ts.title_md)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .child(db_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.5))
-                                            .py(px(1.5))
-                                            .rounded(px(5.0))
-                                            .bg(if is_mem { pal.amber_soft } else { pal.jade_soft })
-                                            .text_size(ts.micro)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if is_mem {
-                                                pal.amber_warn
-                                            } else {
-                                                pal.jade_ok
-                                            })
-                                            .child(status_pill_text),
-                                    )
-                                    .child(vec_icon(IconName::ChevronDown, 14.0, pal.ink_muted)),
-                            )
-                            .child(
-                                div()
-                                    .font_features(tabular_nums())
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_muted)
-                                    .child(subtitle),
-                            )
-                            .when(self.snapshot.can_restore_deleted, |el| {
-                                el.child(
-                                    div()
-                                        .id("folio-restore-deleted-btn")
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(8.0))
-                                        .bg(pal.accent_soft)
-                                        .border_1()
-                                        .border_color(pal.accent_border)
-                                        .hover(|s| s.bg(pal.surface_hover))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(ts.caption)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.accent)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::RestoreLastDeletedTable,
-                                                "用户",
-                                                win,
-                                                cx,
-                                            );
-                                            this.partner_whisper =
-                                                Some("已为你无损找回刚才移除的数据表。".into());
-                                        }))
-                                        .child(vec_icon(IconName::Undo2, 13.0, pal.accent))
-                                        .child("找回刚移除的表"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(total_tables > 0 && is_mem, |el| {
-                                el.child(
-                                    div()
-                                        .id("folio-quick-save-db")
-                                        .cursor_pointer()
-                                        .px(px(11.0))
-                                        .py(px(6.0))
-                                        .rounded(px(9.0))
-                                        .bg(pal.surface)
-                                        .border_1()
-                                        .border_color(pal.border)
-                                        .hover(|s| s.border_color(pal.accent_border).text_color(pal.accent))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(ts.caption)
-                                        .text_color(pal.ink_secondary)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.pick_and_save_memory_db(false, win, cx);
-                                        }))
-                                        .child(vec_icon(IconName::Save, 13.5, pal.ink_secondary))
-                                        .child("存为用户库"),
-                                )
-                            })
-                            .child(self.render_theme_toggle_btn(pal, cx))
-                            .child(self.render_security_seal(pal, ts, cx)),
-                    ),
-            )
-            // 2. 无框墨迹 Schema 分区索引带（多分区或有挂载参考库时自然显形）
+            .gap(px(24.0))
             .when(show_schema_bar, |el| {
                 let all_active = self.selected_schema_filter.is_none();
                 let schema_tabs: Vec<AnyElement> = self
@@ -220,7 +231,7 @@ impl AurryWorkspace {
                         div()
                             .id(("schema-tab", idx))
                             .cursor_pointer()
-                            .pb(px(7.0))
+                            .pb(px(8.0))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -254,7 +265,11 @@ impl AurryWorkspace {
                                     })
                                     .font_features(tabular_nums())
                                     .text_size(ts.micro)
-                                    .text_color(if active { pal.accent } else { pal.ink_muted })
+                                    .text_color(if active {
+                                        pal.accent
+                                    } else {
+                                        pal.ink_muted
+                                    })
                                     .child(count.to_string()),
                             )
                             .into_any_element()
@@ -274,7 +289,7 @@ impl AurryWorkspace {
                             div()
                                 .id("schema-tab-all")
                                 .cursor_pointer()
-                                .pb(px(7.0))
+                                .pb(px(8.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -316,7 +331,6 @@ impl AurryWorkspace {
                         .children(schema_tabs),
                 )
             })
-            // 3. 主体：空库殿堂级迎宾案台 vs 微缩真表剪影卡片矩阵
             .child(if total_tables == 0 {
                 self.render_empty_welcome(pal, ts, window, cx)
                     .into_any_element()
@@ -330,7 +344,6 @@ impl AurryWorkspace {
                     })
                     .collect();
                 div()
-                    .pt(px(4.0))
                     .flex()
                     .flex_wrap()
                     .gap(px(22.0))
@@ -350,18 +363,17 @@ impl AurryWorkspace {
 
         div()
             .w_full()
-            .pt(px(34.0))
+            .pt(px(28.0))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(28.0))
-            // 1. 品牌器物印记 + 时段问候语
+            .gap(px(26.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .child(render_aurry_emblem(pal))
                     .child(
                         div()
@@ -378,10 +390,9 @@ impl AurryWorkspace {
                             .child("纯内存无痕起笔，或开启本地持久化用户库 · 所见皆可对话与 SQL 直达"),
                     ),
             )
-            // 2. 雕琢感主起笔案台卡片（584px）
             .child(
                 div()
-                    .w(px(584.0))
+                    .w(px(596.0))
                     .p(px(18.0))
                     .rounded(px(16.0))
                     .bg(pal.surface)
@@ -391,7 +402,6 @@ impl AurryWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    // 上层：文件拖入温润凹槽
                     .child(
                         div()
                             .w_full()
@@ -452,7 +462,6 @@ impl AurryWorkspace {
                                     ),
                             ),
                     )
-                    // 下层：三枚等宽器物动作砖块
                     .child(
                         div()
                             .w_full()
@@ -484,7 +493,7 @@ impl AurryWorkspace {
                                 "welcome-seed-sample",
                                 IconName::Sparkles,
                                 "载入示例审计账册",
-                                "1,280 行真表即刻体验",
+                                "1.3 万行真表丝滑体验",
                                 true,
                                 pal,
                                 ts,
@@ -497,17 +506,16 @@ impl AurryWorkspace {
                                         cx,
                                     );
                                     this.partner_whisper = Some(
-                                        "已铺好 3 张中文审计示例表（纯内存运行，关闭即清零）。点开任意表卡片即可体验拼音排序、百万行滚动与修改预演。".into(),
+                                        "已铺好 3 张中文审计真表（主表 1.3 万行，纯内存运行，关闭即清零）。支持右键表卡片或点开体验双向滚动与 Tree-sitter SQL 舱。".into(),
                                     );
                                 },
                             )),
                     ),
             )
-            // 3. 最近使用过的用户库温润书签带
             .when(!recents.is_empty(), |el| {
                 el.child(
                     div()
-                        .w(px(584.0))
+                        .w(px(596.0))
                         .flex()
                         .flex_col()
                         .gap(px(9.0))
@@ -594,7 +602,11 @@ impl AurryWorkspace {
             .flex_1()
             .p(px(12.0))
             .rounded(px(11.0))
-            .bg(if accented { pal.accent_soft } else { pal.surface })
+            .bg(if accented {
+                pal.accent_soft
+            } else {
+                pal.surface
+            })
             .border_1()
             .border_color(if accented {
                 pal.accent_border
@@ -602,8 +614,11 @@ impl AurryWorkspace {
                 pal.border
             })
             .hover(|s| {
-                s.border_color(pal.accent)
-                    .bg(if accented { pal.accent_soft } else { pal.surface_subtle })
+                s.border_color(pal.accent).bg(if accented {
+                    pal.accent_soft
+                } else {
+                    pal.surface_subtle
+                })
             })
             .flex()
             .flex_col()
@@ -617,7 +632,11 @@ impl AurryWorkspace {
                     .child(vec_icon(
                         icon,
                         16.0,
-                        if accented { pal.accent } else { pal.ink_secondary },
+                        if accented {
+                            pal.accent
+                        } else {
+                            pal.ink_secondary
+                        },
                     ))
                     .child(vec_icon(
                         IconName::ArrowRight,
@@ -630,7 +649,11 @@ impl AurryWorkspace {
                     .pt(px(2.0))
                     .text_size(ts.caption)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if accented { pal.accent } else { pal.ink_primary })
+                    .text_color(if accented {
+                        pal.accent
+                    } else {
+                        pal.ink_primary
+                    })
                     .child(title),
             )
             .child(
@@ -641,7 +664,6 @@ impl AurryWorkspace {
             )
     }
 
-    /// 册页表卡片：「上层 61% 精工账册缩略剪影 + 下层 39% 双行素雅铭牌」
     fn render_folio_card(
         &self,
         idx: usize,
@@ -652,8 +674,10 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let target_ref = card.table_ref.clone();
         let delete_ref = card.table_ref.clone();
+        let ctx_ref = card.table_ref.clone();
         let is_view = card.table_ref.is_view;
         let is_ext = card.table_ref.is_external;
+        let view_entity = cx.entity();
 
         let schema_note = if is_ext {
             format!("参考库 · {}", card.table_ref.catalog)
@@ -669,8 +693,8 @@ impl AurryWorkspace {
         div()
             .id(("folio-card", idx))
             .cursor_pointer()
-            .w(px(308.0))
-            .h(px(208.0))
+            .w(px(312.0))
+            .h(px(210.0))
             .rounded(px(13.0))
             .bg(pal.surface)
             .shadow(pal.card_shadow())
@@ -696,7 +720,114 @@ impl AurryWorkspace {
                     cx,
                 );
             }))
-            // 上半部：微缩真表精工肌理窗（带列分隔尺线、行号与涉密柔化琥珀签）
+            .context_menu(move |menu, _win, _cx| {
+                let v1 = view_entity.clone();
+                let r1 = ctx_ref.clone();
+                let v2 = view_entity.clone();
+                let r2 = ctx_ref.clone();
+                let v3 = view_entity.clone();
+                let r3 = ctx_ref.clone();
+                let v4 = view_entity.clone();
+                let r4 = ctx_ref.clone();
+                let v5 = view_entity.clone();
+                let r5 = ctx_ref.clone();
+
+                let m = menu
+                    .item(
+                        PopupMenuItem::new("打开数据账册")
+                            .icon(IconName::Table2)
+                            .on_click(move |_, win, cx| {
+                                let tbl = r1.clone();
+                                v1.update(cx, |this, cx| {
+                                    this.apply_action(
+                                        WorkbenchAction::FocusTable { table: tbl },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("查看全表统计画像 (SUMMARIZE)")
+                            .icon(IconName::Activity)
+                            .on_click(move |_, win, cx| {
+                                let tbl = r2.clone();
+                                v2.update(cx, |this, cx| {
+                                    let sql = format!("SUMMARIZE SELECT * FROM {}", tbl.qualified_sql());
+                                    this.apply_action(
+                                        WorkbenchAction::FocusTable { table: tbl.clone() },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                    this.apply_action(
+                                        WorkbenchAction::ExecuteSheetSql {
+                                            sql,
+                                            summary_tag: Some(format!("《{}》统计画像", tbl.name)),
+                                        },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("打开并展开 SQL 代码舱")
+                            .icon(IconName::CodeXml)
+                            .on_click(move |_, win, cx| {
+                                let tbl = r3.clone();
+                                v3.update(cx, |this, cx| {
+                                    this.sql_pane_open = true;
+                                    this.apply_action(
+                                        WorkbenchAction::FocusTable { table: tbl },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("复制表名")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                let name = r4.name.clone();
+                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                                v4.update(cx, |this, cx| {
+                                    this.partner_whisper = Some(format!("已复制表名「{}」。", name));
+                                    cx.notify();
+                                });
+                            }),
+                    );
+
+                if !is_ext {
+                    m.separator().item(
+                        PopupMenuItem::new("移除此表（本会话可随时找回）")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .on_click(move |_, win, cx| {
+                                let tbl = r5.clone();
+                                v5.update(cx, |this, cx| {
+                                    let tname = tbl.name.clone();
+                                    this.apply_action(
+                                        WorkbenchAction::SoftDeleteTable { table: tbl },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                    this.partner_whisper = Some(format!(
+                                        "已移除《{}》；本会话内随时可点顶栏「找回」还原。",
+                                        tname
+                                    ));
+                                });
+                            }),
+                    )
+                } else {
+                    m
+                }
+            })
             .child(
                 div()
                     .h(px(124.0))
@@ -706,7 +837,6 @@ impl AurryWorkspace {
                     .border_color(pal.border)
                     .flex()
                     .flex_col()
-                    // 微缩表头
                     .child(
                         div()
                             .h(px(28.0))
@@ -756,7 +886,6 @@ impl AurryWorkspace {
                                     .child(h.clone())
                             })),
                     )
-                    // 微缩数据行（最多 3 行）
                     .children(card.preview_rows.iter().enumerate().map(|(r_i, r)| {
                         div()
                             .h(px(28.0))
@@ -821,7 +950,6 @@ impl AurryWorkspace {
                             }))
                     })),
             )
-            // 下半部：两行素净底签 + 涉密锁印 + 软移除操作
             .child(
                 div()
                     .flex_1()
@@ -914,7 +1042,7 @@ impl AurryWorkspace {
                                                         cx,
                                                     );
                                                     this.partner_whisper = Some(format!(
-                                                        "已移除《{}》；本会话内随时可点顶部「找回」或对我说「恢复」无损还原。",
+                                                        "已移除《{}》；本会话内随时可点顶栏「找回」无损还原。",
                                                         tname
                                                     ));
                                                 }))
@@ -974,18 +1102,19 @@ impl AurryWorkspace {
         div()
             .id("quick-theme-toggle")
             .cursor_pointer()
-            .size(px(30.0))
-            .rounded(px(8.5))
+            .size(px(28.0))
+            .rounded(px(7.5))
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
             .on_click(cx.listener(move |this, _, win, cx| {
                 this.apply_action(WorkbenchAction::SetTheme(next_theme), "用户", win, cx);
             }))
-            .child(vec_icon(icon, 14.0, pal.ink_secondary))
+            .child(vec_icon(icon, 13.5, pal.ink_secondary))
     }
 }
