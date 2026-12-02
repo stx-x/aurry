@@ -1000,3 +1000,73 @@ where
         airlock_diff: None,
     })
 }
+
+#[cfg(test)]
+mod airlock_diff_tests {
+    use super::*;
+    use crate::airlock::StreamingAirlockDecoder;
+
+    #[test]
+    fn focused_airlock_diff_captures_late_tool_secret_rows_and_never_matches_plaintext() {
+        let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+        airlock.register_entities(&[
+            ("姓名".into(), "王建国".into()),
+            ("住址".into(), "杭州市西湖区文三路199号".into()),
+        ]);
+
+        // 模拟真实对话：系统提示词超长（>1000 字符），涉密数据位于尾部 tool 返回消息中
+        let long_system = "你是 Aurry 本地数据工作台的智能数据分析助手。".repeat(45);
+        let tool_plain = "{\"table\":\"涉密补贴台账\",\"rows\":[\n  [\"王建国\", \"33010619850612341X\", \"13812345678\", \"杭州市西湖区文三路199号\", \"6222021202001234567\"]\n]}".to_string();
+        let raw_msgs = vec![
+            ChatMessage::system(long_system),
+            ChatMessage::user("核对涉密补贴台账中的异常记录"),
+            ChatMessage {
+                role: "tool".into(),
+                content: tool_plain,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+                name: Some("execute_sql".into()),
+            },
+        ];
+
+        let mut masked_msgs = Vec::with_capacity(raw_msgs.len());
+        let mut stats = AirlockMaskStats::default();
+        for m in &raw_msgs {
+            let mc = airlock.mask_outbound(&m.content, &mut stats);
+            let mut m2 = m.clone();
+            m2.content = mc;
+            masked_msgs.push(m2);
+        }
+
+        assert!(
+            stats.fpe_count + stats.entity_count >= 5,
+            "应当命中姓名、身份证、手机、住址、银行卡: {stats:?}"
+        );
+        let (before, after) = build_focused_airlock_diff_pair(&raw_msgs, &masked_msgs);
+        assert_ne!(before, after, "本地明文与出境密文绝不能完全一致");
+        assert!(before.contains("王建国"));
+        assert!(before.contains("33010619850612341X"));
+        assert!(before.contains("13812345678"));
+        assert!(!after.contains("王建国"), "出境密文不得泄漏姓名: {after}");
+        assert!(
+            !after.contains("33010619850612341X"),
+            "出境密文不得泄漏身份证: {after}"
+        );
+        assert!(!after.contains("13812345678"), "出境密文不得泄漏手机号: {after}");
+        assert!(
+            !after.contains("杭州市西湖区文三路199号"),
+            "出境密文不得泄漏住址: {after}"
+        );
+
+        // 流式还原 100% 精确一致
+        let mut dec = StreamingAirlockDecoder::new();
+        let mut restored = String::new();
+        for ch in after.chars() {
+            let mut buf = [0u8; 4];
+            restored.push_str(&dec.push_chunk(ch.encode_utf8(&mut buf), &airlock));
+        }
+        restored.push_str(&dec.flush(&airlock));
+        assert_eq!(restored, before);
+    }
+}

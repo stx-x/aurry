@@ -7,6 +7,7 @@ members = [
     "crates/aurry-agent",
     "crates/aurry-app",
 ]
+exclude = ["patches/rustpython-host_env"]
 
 [workspace.package]
 version = "4.0.0"
@@ -69,3 +70,7 @@ debug = false
 opt-level = 3
 lto = "thin"
 strip = "symbols"
+
+# 修复 rustpython-host_env 0.6.0 在 Windows 下禁用 host_env/ctypes 时 wmi.rs 引用被门控 crate::ctypes 的上游编译缺陷
+[patch.crates-io]
+rustpython-host_env = { path = "patches/rustpython-host_env" }

@@ -452,3 +452,67 @@ fn module_f6_v2_simulator_chart_lens_radar_and_pro_config() -> Result<()> {
     assert!(!snap2.settings.llm_config.auto_ai_suggestions);
     Ok(())
 }
+
+/// ============================================================================
+/// 模块 F7：真实工具执行涉密表 -> Airlock 动态实体注册 -> 出境密文绝不与本地明文一致
+/// ============================================================================
+#[test]
+fn module_f7_tool_secret_rows_register_and_mask_reversibly() -> Result<()> {
+    use std::sync::Arc;
+    use aurry_proto::{FocusContext, SensitivityLevel, WorkbenchAction};
+    use parking_lot::Mutex;
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    kernel.dispatch(WorkbenchAction::SeedSampleAuditWorkspace, "测试")?;
+
+    let radar = kernel.scan_asset_classification()?;
+    let secret_table = radar
+        .iter()
+        .find(|c| c.sensitivity == SensitivityLevel::Secret)
+        .expect("示例库应含涉密列")
+        .table_ref
+        .qualified_sql();
+
+    let shared_kernel = Arc::new(Mutex::new(kernel));
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+    let sql = format!("SELECT * FROM {secret_table} LIMIT 5");
+    let args_json = serde_json::json!({ "sql": sql }).to_string();
+
+    let out = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &args_json,
+        SecurityPosture::PublicAirlock,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+
+    assert!(out.ok, "SQL 工具应执行成功: {}", out.llm_result_text);
+    // 工具本地输出保留完整真值（不再提前破坏成不可逆星号）
+    assert!(
+        !out.llm_result_text.contains("****"),
+        "本地阶段不应提前用不可逆星号破坏真值: {}",
+        out.llm_result_text
+    );
+
+    // 经由 Airlock 出境加密后，明文与密文必须存在真实差异，且可 100% 逆向还原
+    let mut stats = AirlockMaskStats::default();
+    let masked = airlock.mask_outbound(&out.llm_result_text, &mut stats);
+    assert!(
+        stats.fpe_count + stats.entity_count > 0,
+        "涉密表查询结果出境必须命中脱敏规则，当前统计: {:?}",
+        stats
+    );
+    assert_ne!(
+        out.llm_result_text, masked,
+        "出境密文不得与本地明文完全一致"
+    );
+    assert_eq!(
+        airlock.unmask_inbound(&masked),
+        out.llm_result_text,
+        "密文必须支持 100% 无损逆向还原"
+    );
+    Ok(())
+}
