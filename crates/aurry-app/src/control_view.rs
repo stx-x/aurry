@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent_view::render_airlock_diff_view;
-use crate::ascii_pond::render_ambient_pond_layer;
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{
     local_font_families, mono_font_family, render_precision_search_box,
@@ -165,12 +165,13 @@ impl AurryWorkspace {
             .relative()
             .bg(pal.canvas)
             .overflow_hidden()
-            // 全屏活体 ASCII 锦鲤池塘（柔和流淌于悬浮毛玻璃模块之后，点击留白水面可投喂激起涟漪）
+            // 全屏活体 ASCII 锦鲤池塘（独立实体渲染，点击留白水面可投喂激起涟漪）
             .when(pond_on, |el| {
-                el.child(render_ambient_pond_layer(
-                    self.pond.clone(),
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
                     pal.is_dark,
                     0.40,
+                    cx,
                 ))
             })
             .on_mouse_down(
@@ -180,7 +181,7 @@ impl AurryWorkspace {
                         let x = f32::from(ev.position.x);
                         let y = (f32::from(ev.position.y) - 42.0).max(0.0);
                         this.pond.lock().feed_at(x, y);
-                        cx.notify();
+                        this.pond_view.update(cx, |_, cx| cx.notify());
                     }
                 }),
             )
@@ -470,6 +471,7 @@ impl AurryWorkspace {
         let cur_view = settings.folio_view_mode;
         let pond_on = settings.ambient_pond_enabled;
         let ui_sz = settings.ui_font_size;
+        let chat_sz = settings.chat_font_size;
         let ed_sz = settings.editor_font_size;
         let ed_font_resolved = resolve_editor_font_family(&settings.editor_font_family);
         let ed_font_display = settings.editor_font_family.clone();
@@ -641,6 +643,109 @@ impl AurryWorkspace {
                                             .text_size(ts.micro)
                                             .text_color(pal.ink_faint)
                                             .child("17"),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(pal.hairline))
+                    // 沉浸对话与 Markdown 独立字号
+                    .child(
+                        div()
+                            .px(px(24.0))
+                            .py(px(18.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.5))
+                                            .child(
+                                                div()
+                                                    .text_size(ts.body)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.ink_primary)
+                                                    .child("对话与 Markdown 正文字号"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(ts.micro)
+                                                    .text_color(pal.ink_muted)
+                                                    .child("独立调控沉浸星轨对话与悬浮答复中的 Markdown 标题、正文与表格字号"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .when((chat_sz - 14.5).abs() > 0.1, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("reset-chat-font-sz")
+                                                        .cursor_pointer()
+                                                        .text_size(ts.micro)
+                                                        .text_color(pal.ink_muted)
+                                                        .hover(|s| s.text_color(pal.pulse))
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.chat_font_slider.update(
+                                                                cx,
+                                                                |s, cx| s.set_value(14.5, win, cx),
+                                                            );
+                                                            this.apply_action(
+                                                                WorkbenchAction::SetChatFontSize(
+                                                                    14.5,
+                                                                ),
+                                                                "用户",
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("恢复 14.5px"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .px(px(9.5))
+                                                    .py(px(3.0))
+                                                    .rounded_full()
+                                                    .bg(pal.pulse_soft)
+                                                    .border_1()
+                                                    .border_color(pal.pulse_border)
+                                                    .font_family(mono_font_family())
+                                                    .font_features(tabular_nums())
+                                                    .text_size(ts.micro)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.pulse)
+                                                    .child(format!("{:.1} px", chat_sz)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .font_features(tabular_nums())
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_faint)
+                                            .child("12"),
+                                    )
+                                    .child(div().flex_1().child(Slider::new(&self.chat_font_slider)))
+                                    .child(
+                                        div()
+                                            .font_features(tabular_nums())
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_faint)
+                                            .child("20"),
                                     ),
                             ),
                     )
@@ -3541,7 +3646,7 @@ impl AurryWorkspace {
                     .gap(px(12.0))
                     .child(Self::pane_header(
                         "大模型推理引擎",
-                        "内置 11 款国产、海外及本机/政务内网兼容协议端点",
+                        "内置 11 款国产、海外及本机/政务内网兼容协议端点 · 各供应商独立记忆自定义端点与模型",
                         pal.pulse,
                         pal,
                         ts,
@@ -3644,10 +3749,29 @@ impl AurryWorkspace {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(ts.micro)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.ink_secondary)
-                                    .child("模型名称 (Model)"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.ink_secondary)
+                                            .child("模型名称 (Model)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("llm-reset-preset-default")
+                                            .cursor_pointer()
+                                            .text_size(px(10.0))
+                                            .text_color(pal.ink_faint)
+                                            .hover(|s| s.text_color(pal.pulse))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.reset_current_llm_preset_defaults(win, cx);
+                                            }))
+                                            .child("恢复预设默认"),
+                                    ),
                             )
                             .child(
                                 Self::glass_field(pal)

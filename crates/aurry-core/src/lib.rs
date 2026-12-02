@@ -1445,6 +1445,9 @@ impl WorkbenchKernel {
             WorkbenchAction::SetEditorFontSize(size) => {
                 self.meta.patch_editor_font_size(size)?;
             }
+            WorkbenchAction::SetChatFontSize(size) => {
+                self.meta.patch_chat_font_size(size)?;
+            }
             WorkbenchAction::SetAmbientPondEnabled(enabled) => {
                 self.meta.patch_ambient_pond_enabled(enabled)?;
             }
@@ -1965,6 +1968,7 @@ impl WorkbenchKernel {
 
     /// 彻底安全收尾退出：若在内存库则抹除会话续接点并物理清空；若在用户库则强制 CHECKPOINT
     pub fn shutdown(&mut self) -> Result<()> {
+        let was_user_file = matches!(self.duck.kind(), WorkspaceKind::UserFile(_));
         match self.duck.kind().clone() {
             WorkspaceKind::InMemory => {
                 let _ = self.meta.clear_memory_ephemeral_marks();
@@ -1976,6 +1980,12 @@ impl WorkbenchKernel {
             }
         }
         self.duck.graceful_shutdown();
+        // 立即释放用户 `.duckdb` 文件句柄，避免 Windows 强制文件锁阻断紧随其后的重开/备份
+        if was_user_file
+            && let Ok(empty_mem) = DuckStore::open_in_memory()
+        {
+            self.duck = empty_mem;
+        }
         Ok(())
     }
 

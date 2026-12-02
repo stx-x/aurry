@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use aurry_proto::{ExportFormat, FolioTableCard, FolioViewMode, WorkbenchAction};
 use aurry_storage::cn_format::{
-    cn_date_weekday_label, format_cn_rows, format_warm_time, greeting_for_now,
+    cn_date_weekday_label, format_cn_rows, format_warm_time, greeting_for_now, matches_pinyin_text,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -13,7 +13,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::ascii_pond::render_ambient_pond_layer;
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{render_precision_search_box, tabular_nums, vec_icon};
 use crate::workspace::AurryWorkspace;
@@ -266,8 +266,11 @@ impl AurryWorkspace {
                 })
                 .filter(|c| {
                     search_kw.is_empty()
-                        || c.table_ref.name.to_lowercase().contains(&search_kw)
-                        || c.table_ref.schema.to_lowercase().contains(&search_kw)
+                        || matches_pinyin_text(&c.table_ref.name, &search_kw)
+                        || matches_pinyin_text(&c.table_ref.schema, &search_kw)
+                        || c.provenance
+                            .as_deref()
+                            .is_some_and(|n| matches_pinyin_text(n, &search_kw))
                 })
                 .cloned()
                 .collect(),
@@ -393,12 +396,13 @@ impl AurryWorkspace {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // 留白背景：柔和的动态 ASCII 锦鲤池塘（>16 张表时自动休眠以保证百表 120 FPS）
+            // 留白背景：实体隔离的动态 ASCII 锦鲤池塘（独立 30 FPS 刷新，零外层重排）
             .when(pond_on, |el| {
-                el.child(render_ambient_pond_layer(
-                    self.pond.clone(),
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
                     pal.is_dark,
                     0.28,
+                    cx,
                 ))
             })
             .on_mouse_down(
@@ -1865,12 +1869,13 @@ impl AurryWorkspace {
             .size_full()
             .relative()
             .overflow_hidden()
-            // 全屏活水动态 ASCII 锦鲤池塘背景
+            // 全屏活水动态 ASCII 锦鲤池塘背景（独立实体零外层重绘）
             .when(pond_on, |el| {
-                el.child(render_ambient_pond_layer(
-                    self.pond.clone(),
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
                     pal.is_dark,
                     0.56,
+                    cx,
                 ))
             })
             // 点击空白水面泛起波纹并撒下饵料颗粒

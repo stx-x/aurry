@@ -112,6 +112,7 @@ fn module_a_120_tables_scale_and_cache_perf() -> Result<()> {
         "用户",
     )?;
     kernel.shutdown()?;
+    drop(kernel);
 
     let t_reopen = Instant::now();
     let reopened = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), Some(user_db))?;

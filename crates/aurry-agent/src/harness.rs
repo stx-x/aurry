@@ -23,6 +23,7 @@ pub enum AgentEvent {
         name: String,
         risk: ToolRiskLevel,
         label: String,
+        input_code: Option<String>,
     },
     ToolFinished {
         name: String,
@@ -32,6 +33,7 @@ pub enum AgentEvent {
         detail: String,
         elapsed_ms: u64,
         snapshot_mutated: bool,
+        input_code: Option<String>,
     },
     ArtifactReady(AgentArtifactPayload),
     ChartReady(AgentChartSpec),
@@ -430,10 +432,12 @@ async fn run_agent_loop(
                 let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
                 return;
             }
+            let input_code = extract_reproducible_tool_input(&tc.name, &tc.arguments);
             let _ = tx.send(AgentEvent::ToolStarted {
                 name: tc.name.clone(),
                 risk: ToolRiskLevel::L0ReadOnly,
                 label: friendly_tool_label(&tc.name).into(),
+                input_code: input_code.clone(),
             });
 
             // 按用户设定的工具审批策略（ReadOnly / Strict / Standard）拦截越权写入工具
@@ -476,6 +480,7 @@ async fn run_agent_loop(
                 detail: outcome.detail_cn.clone(),
                 elapsed_ms: outcome.elapsed_ms,
                 snapshot_mutated: outcome.snapshot_mutated,
+                input_code,
             });
 
             if let Some(art) = outcome.artifact {
@@ -561,6 +566,25 @@ async fn run_agent_loop(
             final_text
         },
     });
+}
+
+fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_args).ok()?;
+    match tool_name {
+        "execute_sql" => v
+            .get("sql")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        "run_python_cleaning" => v
+            .get("script")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => serde_json::to_string_pretty(&v)
+            .ok()
+            .filter(|s| s != "{}" && !s.trim().is_empty()),
+    }
 }
 
 fn friendly_tool_label(name: &str) -> &'static str {

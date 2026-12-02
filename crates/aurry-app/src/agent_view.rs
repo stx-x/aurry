@@ -9,16 +9,17 @@ use aurry_proto::{
 use aurry_storage::cn_format::{format_cn_rows, matches_pinyin_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::chart::{BarChart, LineChart};
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use similar::{ChangeTag, TextDiff};
 
-use crate::ascii_pond::render_ambient_pond_layer;
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{
     mono_font_family, render_precision_search_box, resolve_editor_font_family,
@@ -138,6 +139,22 @@ pub(crate) enum AgentArtifact {
     },
 }
 
+/// 单步可复刻执行轨迹节点（完整保留多步工具调用的每一步输入脚本、结果集预览与图表，永不丢失中间过程）
+#[derive(Debug, Clone)]
+pub(crate) struct AgentExecutionStep {
+    pub(crate) step_no: usize,
+    pub(crate) tool_name: String,
+    pub(crate) label: String,
+    pub(crate) risk: ToolRiskLevel,
+    pub(crate) ok: bool,
+    pub(crate) is_running: bool,
+    pub(crate) detail: String,
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) input_code: Option<String>,
+    pub(crate) artifact: Option<AgentArtifact>,
+    pub(crate) chart: Option<AgentChartSpec>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AgentTurnRecord {
     pub(crate) id: usize,
@@ -149,6 +166,7 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) is_streaming: bool,
     pub(crate) error: Option<String>,
     pub(crate) traces: Vec<AgentStepTrace>,
+    pub(crate) execution_steps: Vec<AgentExecutionStep>,
     pub(crate) artifact: Option<AgentArtifact>,
     pub(crate) chart: Option<AgentChartSpec>,
     pub(crate) context_lens: Option<AgentContextLensSnapshot>,
@@ -156,6 +174,365 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) tweaks: Vec<InlineTweakSpan>,
     pub(crate) pending_l2: Option<(String, String, u64)>,
     pub(crate) airlock_badge: Option<(usize, usize, SecurityPosture)>,
+}
+
+/// 标准化流式/成品 Markdown 文本：
+/// 1. 统一换行符与清理异常零宽控制符，防止中文标点与标题折行异常
+/// 2. 流式输出遇到尚未闭合的代码围栏（奇数个 ``` 行）时自动补全临时闭环，杜绝流式渲染错乱
+pub(crate) fn normalize_markdown_for_display(raw: &str, is_streaming: bool) -> String {
+    let mut cleaned = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if cleaned.contains('\u{200B}') || cleaned.contains('\u{FEFF}') {
+        cleaned = cleaned.replace(['\u{200B}', '\u{FEFF}'], "");
+    }
+    if is_streaming {
+        let fence_count = cleaned
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+            .count();
+        if fence_count % 2 == 1 {
+            if !cleaned.ends_with('\n') {
+                cleaned.push('\n');
+            }
+            cleaned.push_str("```");
+        }
+    }
+    cleaned
+}
+
+/// 构建博物馆级编辑感 GFM Markdown 排版样式（双主题原生代码高亮 + 独立对话字号 + 自适应横向滚动表格）
+pub(crate) fn build_editorial_markdown_style(
+    chat_px: f32,
+    pal: InkPalette,
+    code_font: SharedString,
+) -> TextViewStyle {
+    let base_px = chat_px.clamp(12.0, 20.0);
+    let code_px = (base_px - 1.5).clamp(11.0, 17.5);
+
+    let mut code_block = StyleRefinement::default()
+        .bg(pal.glass_panel_soft)
+        .border_1()
+        .border_color(pal.glass_border)
+        .rounded(px(11.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .font_family(code_font.clone())
+        .text_size(px(code_px))
+        .line_height(relative(1.62));
+    code_block.overflow.x = Some(Overflow::Scroll);
+
+    let mut table = StyleRefinement::default()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(pal.glass_border)
+        .bg(pal.glass_panel_soft);
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let table_head = StyleRefinement::default()
+        .bg(pal.surface_subtle)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.ink_primary);
+
+    let table_cell = StyleRefinement::default()
+        .px(px(11.0))
+        .py(px(6.5))
+        .text_size(px((base_px - 1.0).max(11.5)));
+
+    let inline_code = HighlightStyle {
+        color: Some(if pal.is_dark {
+            rgba(0x93C5FDFF).into()
+        } else {
+            pal.accent
+        }),
+        background_color: Some(pal.accent_soft),
+        ..Default::default()
+    };
+
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(rems(0.76))
+        .heading_font_size(move |level, _base| {
+            let mult = match level {
+                1 => 1.42,
+                2 => 1.24,
+                3 => 1.12,
+                4 => 1.04,
+                _ => 1.0,
+            };
+            px((base_px * mult).round())
+        })
+        .code_block(code_block)
+        .inline_code(inline_code)
+        .table(table)
+        .table_head(table_head)
+        .table_cell(table_cell);
+
+    style.heading_base_font_size = px(base_px);
+    style.is_dark = pal.is_dark;
+    style.highlight_theme = if pal.is_dark {
+        HighlightTheme::default_dark()
+    } else {
+        HighlightTheme::default_light()
+    };
+    style
+}
+
+/// 构建具备顶级质感、全选复制、代码块一键复制与表格 TSV 一键复制的富文本 Markdown 视图
+pub(crate) fn render_editorial_markdown(
+    id: impl Into<ElementId>,
+    raw_md: &str,
+    is_streaming: bool,
+    chat_px: f32,
+    pal: InkPalette,
+    code_font: SharedString,
+    workspace_entity: Entity<AurryWorkspace>,
+) -> impl IntoElement {
+    let base_px = chat_px.clamp(12.0, 20.0);
+    let md_clean = normalize_markdown_for_display(raw_md, is_streaming);
+    let tv_style = build_editorial_markdown_style(base_px, pal, code_font.clone());
+
+    let inline_code_ref = StyleRefinement::default()
+        .font_family(code_font)
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .bg(pal.accent_soft)
+        .border_1()
+        .border_color(pal.accent_border.opacity(0.45));
+
+    let blockquote_ref = StyleRefinement::default()
+        .pl(px(14.0))
+        .pr(px(12.0))
+        .py(px(8.0))
+        .rounded_r(px(9.0))
+        .bg(pal.glass_panel_soft)
+        .border_l_3()
+        .border_color(pal.pulse.opacity(0.68))
+        .text_color(pal.ink_secondary);
+
+    let list_ref = StyleRefinement::default().text_color(pal.accent);
+
+    let ws_code = workspace_entity.clone();
+    let ws_tbl = workspace_entity;
+
+    div()
+        .w_full()
+        .text_size(px(base_px))
+        .line_height(relative(1.74))
+        .text_color(pal.ink_primary)
+        .child(
+            TextView::markdown(id, md_clean)
+                .style(tv_style)
+                .inline_code_style(inline_code_ref)
+                .blockquote_style(blockquote_ref)
+                .list_style(list_ref)
+                .selectable(true)
+                .stream_fade(is_streaming)
+                .code_block_actions(move |block, _window, _cx| {
+                    let lang_raw = block.lang().map(|s| s.to_string()).unwrap_or_default();
+                    let lang_label = if lang_raw.trim().is_empty() {
+                        "CODE".to_string()
+                    } else {
+                        lang_raw.trim().to_ascii_uppercase()
+                    };
+                    let is_sql = matches!(
+                        lang_raw.trim().to_ascii_lowercase().as_str(),
+                        "sql" | "duckdb" | "sqlite" | "postgresql" | "postgres"
+                    );
+                    let code_for_copy = block.code().to_string();
+                    let code_for_sql = code_for_copy.clone();
+                    let ws_copy = ws_code.clone();
+                    let ws_run = ws_code.clone();
+
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(pal.glass_pill)
+                                .border_1()
+                                .border_color(pal.glass_border)
+                                .font_family(mono_font_family())
+                                .text_size(px(9.5))
+                                .text_color(pal.ink_faint)
+                                .child(lang_label),
+                        )
+                        .when(is_sql, |row| {
+                            row.child(
+                                div()
+                                    .id("md-code-load-sql")
+                                    .cursor_pointer()
+                                    .px(px(7.5))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .hover(|s| s.opacity(0.88))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent)
+                                    .on_click(move |_, win, cx| {
+                                        let sql = code_for_sql.clone();
+                                        ws_run.update(cx, |this, cx| {
+                                            this.load_sql_into_editor_and_open(sql, win, cx);
+                                        });
+                                    })
+                                    .child(vec_icon(IconName::Play, 9.5, pal.accent))
+                                    .child("载入 SQL"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("md-code-copy")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(pal.glass_pill)
+                                .border_1()
+                                .border_color(pal.glass_border)
+                                .hover(|s| {
+                                    s.border_color(pal.accent_border)
+                                        .text_color(pal.ink_primary)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_secondary)
+                                .on_click(move |_, _win, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        code_for_copy.clone(),
+                                    ));
+                                    ws_copy.update(cx, |this, cx| {
+                                        this.show_ephemeral_toast("已复制代码块", cx);
+                                    });
+                                })
+                                .child(vec_icon(IconName::Copy, 10.0, pal.ink_muted))
+                                .child("复制代码"),
+                        )
+                })
+                .table_actions(move |tbl, _window, _cx| {
+                    let tsv = format_table_tsv(&tbl.headers, &tbl.rows);
+                    let ws_copy = ws_tbl.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("md-table-copy-tsv")
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(pal.glass_pill)
+                                .border_1()
+                                .border_color(pal.glass_border)
+                                .hover(|s| {
+                                    s.border_color(pal.accent_border)
+                                        .text_color(pal.ink_primary)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_secondary)
+                                .on_click(move |_, _win, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(tsv.clone()));
+                                    ws_copy.update(cx, |this, cx| {
+                                        this.show_ephemeral_toast("已复制表格 (可直接粘贴至 Excel)", cx);
+                                    });
+                                })
+                                .child(vec_icon(IconName::Copy, 10.0, pal.ink_muted))
+                                .child("复制表格"),
+                        )
+                }),
+        )
+}
+
+pub(crate) fn format_table_tsv(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    if !headers.is_empty() {
+        out.push_str(&headers.join("\t"));
+        out.push('\n');
+    }
+    for row in rows {
+        out.push_str(&row.join("\t"));
+        out.push('\n');
+    }
+    out
+}
+
+/// 将某轮所有工具执行步骤拼接为完整可复刻脚本（按步骤编号有序输出 SQL / Python / 参数）
+fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
+    let mut out = format!("-- Aurry 星轨复刻脚本 · 对话 #{:02}\n-- 提问：{}\n\n", turn.id, turn.prompt.replace('\n', " "));
+    if turn.execution_steps.is_empty() {
+        if let Some(ref art) = turn.artifact {
+            match art {
+                AgentArtifact::SqlResult { sql, .. } => {
+                    out.push_str("-- SQL 产物\n");
+                    out.push_str(sql.trim());
+                    out.push_str(";\n");
+                }
+                AgentArtifact::PythonCleanResult {
+                    table_name, script, ..
+                } => {
+                    out.push_str(&format!("# Python 清洗脚本 -> {}\n", table_name));
+                    out.push_str(script.trim());
+                    out.push('\n');
+                }
+            }
+        }
+        return out;
+    }
+
+    for step in &turn.execution_steps {
+        let elapsed_str = step
+            .elapsed_ms
+            .map(|ms| format!(" ({}ms)", ms))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "-- ══════════════════════════════════════════════\n-- 步骤 {} · {} [{}]{}\n-- 说明：{}\n",
+            step.step_no,
+            step.label,
+            step.tool_name,
+            elapsed_str,
+            step.detail.replace('\n', " ")
+        ));
+        if let Some(ref art) = step.artifact {
+            match art {
+                AgentArtifact::SqlResult { sql, .. } => {
+                    out.push_str(sql.trim());
+                    if !sql.trim().ends_with(';') {
+                        out.push(';');
+                    }
+                    out.push_str("\n\n");
+                }
+                AgentArtifact::PythonCleanResult {
+                    table_name, script, ..
+                } => {
+                    out.push_str(&format!("# 目标产物表：{}\n{}\n\n", table_name, script.trim()));
+                }
+            }
+        } else if let Some(ref code) = step.input_code {
+            out.push_str(code.trim());
+            out.push_str("\n\n");
+        } else {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// 轻量悬浮多会话星轨线程记录（按需呼出切换，不占任何常驻侧边栏空间）
@@ -844,6 +1221,72 @@ impl AurryWorkspace {
                             )
                             .child(model_badge),
                     )
+                    // 对话正文字号即时微调胶囊（A- / 当前字号 / A+，与设置项双向持久化同步）
+                    .child({
+                        let chat_sz = self.snapshot.settings.chat_font_size;
+                        div()
+                            .h(px(26.0))
+                            .px(px(4.0))
+                            .rounded_full()
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("agent-chat-font-dec")
+                                    .cursor_pointer()
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_muted)
+                                    .tooltip(|window, cx| Tooltip::new("减小对话与 Markdown 字号").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        let next = (this.snapshot.settings.chat_font_size - 0.5).clamp(12.0, 20.0);
+                                        this.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
+                                    }))
+                                    .child("A-"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(3.5))
+                                    .font_family(mono_font_family())
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.0))
+                                    .text_color(pal.ink_secondary)
+                                    .child(format!("{:.1}", chat_sz)),
+                            )
+                            .child(
+                                div()
+                                    .id("agent-chat-font-inc")
+                                    .cursor_pointer()
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_muted)
+                                    .tooltip(|window, cx| Tooltip::new("增大对话与 Markdown 字号").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        let next = (this.snapshot.settings.chat_font_size + 0.5).clamp(12.0, 20.0);
+                                        this.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
+                                    }))
+                                    .child("A+"),
+                            )
+                    })
                     // 右侧全息视界舱开关
                     .child(
                         div()
@@ -921,12 +1364,80 @@ impl AurryWorkspace {
                 .into_any_element()
         } else {
             let active_i = active_idx.unwrap_or(0);
+            let show_bottom_pill = self.agent_scroll_show_bottom_pill;
+            let is_streaming_now = self.agent_streaming_cancel.is_some();
             div()
                 .size_full()
                 .relative()
                 .child(self.render_editorial_stream(turns.clone(), active_i, pal, ts, cx))
-                // DeepSeek 风格无框浮游微刻导航点（纯负空间悬浮：零背景、零边框、零竖线）
+                // DeepSeek 风格无框浮游微刻导航点（点击精准直达任意历史对话章节）
                 .child(self.render_deepseek_floating_scrubber(&turns, active_i, pal, cx))
+                // 向上翻阅历史时浮现的毛玻璃「回到最新对话」智能吸底胶囊
+                .when(show_bottom_pill, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(114.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("agent-jump-bottom-pill")
+                                    .occlude()
+                                    .cursor_pointer()
+                                    .px(px(13.0))
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .bg(pal.glass_panel)
+                                    .border_1()
+                                    .border_color(if is_streaming_now {
+                                        pal.pulse_border
+                                    } else {
+                                        pal.glass_border
+                                    })
+                                    .shadow(pal.glass_panel_shadow(if is_streaming_now {
+                                        Some(pal.pulse)
+                                    } else {
+                                        Some(pal.accent)
+                                    }))
+                                    .hover(|s| {
+                                        s.border_color(pal.accent_border)
+                                            .bg(pal.surface_hover)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.ink_primary)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_agent_to_bottom(cx);
+                                    }))
+                                    .when(is_streaming_now, |d| {
+                                        d.child(div().size(px(6.0)).rounded_full().bg(pal.pulse))
+                                    })
+                                    .child(vec_icon(
+                                        IconName::ArrowDown,
+                                        12.0,
+                                        if is_streaming_now {
+                                            pal.pulse
+                                        } else {
+                                            pal.accent
+                                        },
+                                    ))
+                                    .child(if is_streaming_now {
+                                        "正在生成 · 跟随最新输出"
+                                    } else {
+                                        "回到最新对话"
+                                    }),
+                            ),
+                    )
+                })
                 .into_any_element()
         };
 
@@ -940,10 +1451,11 @@ impl AurryWorkspace {
             .overflow_hidden()
             .flex()
             .when(pond_on, |el| {
-                el.child(render_ambient_pond_layer(
-                    self.pond.clone(),
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
                     pal.is_dark,
                     if turns.is_empty() { 0.42 } else { 0.16 },
+                    cx,
                 ))
             })
             .child(
@@ -1220,7 +1732,7 @@ impl AurryWorkspace {
             )
     }
 
-    /// DeepSeek 风格无框浮游微刻导航点（彻底无底框、无竖线、无编号，纯负空间呼吸感）
+    /// DeepSeek 风格无框浮游微刻导航点（点击精准直达任意对话章节，上下微键快速切换）
     fn render_deepseek_floating_scrubber(
         &self,
         turns: &[AgentTurnRecord],
@@ -1229,43 +1741,80 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let dim_tick: Hsla = if pal.is_dark {
-            rgba(0xFFFFFF2E).into()
+            rgba(0xFFFFFF36).into()
         } else {
-            rgba(0x0F172A24).into()
+            rgba(0x0F172A2B).into()
         };
         let hover_tick: Hsla = if pal.is_dark {
-            rgba(0xFFFFFF78).into()
+            rgba(0xFFFFFF94).into()
         } else {
-            rgba(0x0F172A66).into()
+            rgba(0x0F172A78).into()
         };
+        let total = turns.len();
 
         div()
             .absolute()
-            .left(px(16.0))
-            .top(px(64.0))
-            .bottom(px(136.0))
-            .w(px(20.0))
+            .left(px(14.0))
+            .top(px(56.0))
+            .bottom(px(132.0))
+            .w(px(26.0))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(8.5))
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(total > 1, |col| {
+                let can_prev = active_idx > 0;
+                col.child(
+                    div()
+                        .id("ds-tick-prev")
+                        .cursor(if can_prev {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::Arrow
+                        })
+                        .size(px(20.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_prev, |d| {
+                            d.hover(|s| s.bg(pal.glass_pill))
+                                .tooltip(|window, cx| Tooltip::new("跳至上一轮对话").build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_agent_to_turn(active_idx.saturating_sub(1), cx);
+                                }))
+                        })
+                        .child(vec_icon(
+                            IconName::ChevronUp,
+                            11.5,
+                            if can_prev { pal.ink_muted } else { dim_tick },
+                        )),
+                )
+            })
             .children(turns.iter().enumerate().map(|(i, t)| {
                 let is_active = i == active_idx;
-                let is_rich = t.artifact.is_some()
+                let step_n = t.execution_steps.len();
+                let is_rich = step_n > 0
+                    || t.artifact.is_some()
                     || t.chart.is_some()
                     || t.response.chars().count() >= 180;
-                let preview: String = t.prompt.chars().take(32).collect();
-                let ellipsis = if t.prompt.chars().count() > 32 {
+                let preview: String = t.prompt.chars().take(34).collect();
+                let ellipsis = if t.prompt.chars().count() > 34 {
                     "…"
                 } else {
                     ""
                 };
-                let tip_text = format!("#{:02}  {}{}", t.id, preview, ellipsis);
+                let tip_text = if step_n > 0 {
+                    format!("#{:02}  {}{}  ({} 步执行)", t.id, preview, ellipsis, step_n)
+                } else {
+                    format!("#{:02}  {}{}", t.id, preview, ellipsis)
+                };
                 let fill_col = if t.is_streaming {
-                    pal.accent
+                    pal.pulse
                 } else if is_active {
-                    pal.ink_primary
+                    pal.accent
                 } else {
                     dim_tick
                 };
@@ -1273,32 +1822,42 @@ impl AurryWorkspace {
                 div()
                     .id(("ds-tick", i))
                     .cursor_pointer()
-                    .w(px(18.0))
-                    .py(px(1.5))
+                    .w(px(22.0))
+                    .py(px(2.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_agent_turn = Some(i);
-                        this.agent_scroll_handle.scroll_to_item(i);
-                        cx.notify();
+                        this.jump_agent_to_turn(i, cx);
                     }))
                     .child(
                         div()
-                            .w(if is_rich { px(3.5) } else { px(6.5) })
-                            .h(if is_rich { px(14.5) } else { px(6.5) })
+                            .w(if is_active {
+                                px(5.0)
+                            } else if is_rich {
+                                px(3.5)
+                            } else {
+                                px(6.5)
+                            })
+                            .h(if is_active {
+                                px(20.0)
+                            } else if is_rich {
+                                px(14.0)
+                            } else {
+                                px(6.5)
+                            })
                             .rounded_full()
                             .bg(fill_col)
                             .when(is_active || t.is_streaming, |d| {
                                 d.shadow(vec![BoxShadow {
                                     color: if t.is_streaming {
-                                        pal.accent.opacity(0.65)
+                                        pal.pulse.opacity(0.68)
                                     } else {
-                                        pal.ink_primary.opacity(0.35)
+                                        pal.accent.opacity(0.55)
                                     },
                                     offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(8.0),
+                                    blur_radius: px(9.0),
                                     spread_radius: px(0.0),
                                     inset: false,
                                 }])
@@ -1312,9 +1871,40 @@ impl AurryWorkspace {
                             }),
                     )
             }))
+            .when(total > 1, |col| {
+                let can_next = active_idx + 1 < total;
+                col.child(
+                    div()
+                        .id("ds-tick-next")
+                        .cursor(if can_next {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::Arrow
+                        })
+                        .size(px(20.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_next, |d| {
+                            d.hover(|s| s.bg(pal.glass_pill))
+                                .tooltip(|window, cx| Tooltip::new("跳至下一轮对话").build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_agent_to_turn((active_idx + 1).min(total - 1), cx);
+                                }))
+                        })
+                        .child(vec_icon(
+                            IconName::ChevronDown,
+                            11.5,
+                            if can_next { pal.ink_muted } else { dim_tick },
+                        )),
+                )
+            })
     }
 
-    /// 中央「无框编辑流」：彻底剥离传统气泡与卡片，采用星际科研日志排版 + 原生 GFM Markdown
+    /// 中央「无框编辑流」：
+    /// - 直接绑定持久化 `self.agent_scroll_handle`，切屏永不回顶，支持流式智能跟随与滚轮接管
+    /// - 每轮对话章节作为直接子项，确保左侧微刻点 `scroll_to_top_of_item(i)` 像素级精准跳转
     fn render_editorial_stream(
         &self,
         turns: Vec<AgentTurnRecord>,
@@ -1325,41 +1915,55 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let has_pending_mut = self.snapshot.pending_mutation.is_some();
         let total = turns.len();
+        let chat_px = self.snapshot.settings.chat_font_size;
+        let code_font = resolve_editor_font_family(&self.snapshot.settings.editor_font_family);
+        let ws_entity = cx.entity();
 
         div()
-            .id("agent-editorial-stream")
+            .relative()
             .size_full()
-            .track_scroll(&self.agent_scroll_handle)
-            .overflow_y_scrollbar()
-            .pl(px(54.0))
-            .pr(px(36.0))
-            .pt(px(28.0))
-            .pb(px(186.0))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(820.0))
-                    .mx_auto()
+                    .id("agent-editorial-stream")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agent_scroll_handle)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        this.on_agent_stream_wheel(ev, cx);
+                    }))
+                    .pl(px(58.0))
+                    .pr(px(36.0))
+                    .pt(px(28.0))
+                    .pb(px(196.0))
                     .flex()
                     .flex_col()
-                    .gap(px(32.0))
+                    .gap(px(34.0))
                     .children(turns.into_iter().enumerate().map(|(i, turn)| {
                         let is_selected = i == active_idx;
                         let turn_id = turn.id;
                         let has_thinking = !turn.thinking.trim().is_empty();
                         let think_chars = turn.thinking.chars().count();
                         let has_traces = !turn.traces.is_empty();
-                        let has_artifact = turn.artifact.is_some() || turn.chart.is_some();
+                        let step_count = turn.execution_steps.len();
+                        let has_artifact =
+                            step_count > 0 || turn.artifact.is_some() || turn.chart.is_some();
                         let has_diff = turn.airlock_diff.is_some();
                         let think_open = self.agent_thinking_expanded.contains(&turn_id)
                             || (turn.is_streaming && turn.response.trim().is_empty());
                         let show_l2_card = turn.pending_l2.is_some() && has_pending_mut;
+                        let prompt_copy = turn.prompt.clone();
                         let prompt_rerun = turn.prompt.clone();
+                        let thinking_copy = turn.thinking.clone();
                         let response_copy = turn.response.clone();
+                        let ws_for_md = ws_entity.clone();
+                        let code_font_turn = code_font.clone();
 
                         div()
                             .id(("agent-chapter", i))
                             .w_full()
+                            .max_w(px(820.0))
+                            .mx_auto()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
@@ -1369,7 +1973,7 @@ impl AurryWorkspace {
                                     cx.notify();
                                 }
                             }))
-                            // 1. 章节人类发问标题行（无框、发光信标 + 醒目编辑体）
+                            // 1. 章节人类发问标题行（可选中、可一键复制提问 + 发光信标）
                             .child(
                                 div()
                                     .w_full()
@@ -1386,7 +1990,7 @@ impl AurryWorkspace {
                                             .gap(px(11.0))
                                             .child(
                                                 div()
-                                                    .mt(px(4.5))
+                                                    .mt(px(5.0))
                                                     .flex_shrink_0()
                                                     .size(px(15.0))
                                                     .rounded_full()
@@ -1421,14 +2025,25 @@ impl AurryWorkspace {
                                                     .min_w_0()
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(px(4.0))
+                                                    .gap(px(4.5))
                                                     .child(
                                                         div()
-                                                            .text_size(px(16.0))
-                                                            .line_height(relative(1.44))
+                                                            .w_full()
+                                                            .text_size(px((chat_px + 2.0).clamp(14.5, 21.5)))
+                                                            .line_height(relative(1.46))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(pal.ink_primary)
-                                                            .child(turn.prompt.clone()),
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .child(
+                                                                TextView::markdown(
+                                                                    ("agent-prompt-txt", turn_id),
+                                                                    turn.prompt.clone(),
+                                                                )
+                                                                .selectable(true),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -1453,6 +2068,44 @@ impl AurryWorkspace {
                                                                     d.child("·")
                                                                         .child(format!("@{}", tbl))
                                                                 },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("turn-copy-prompt", turn_id))
+                                                                    .cursor_pointer()
+                                                                    .px(px(5.5))
+                                                                    .py(px(1.0))
+                                                                    .rounded_full()
+                                                                    .hover(|s| {
+                                                                        s.bg(pal.glass_pill)
+                                                                            .text_color(pal.ink_primary)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| cx.stop_propagation(),
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(
+                                                                                    prompt_copy.clone(),
+                                                                                ),
+                                                                            );
+                                                                            this.show_ephemeral_toast(
+                                                                                "已复制提问文本",
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(vec_icon(
+                                                                        IconName::Copy,
+                                                                        9.5,
+                                                                        pal.ink_faint,
+                                                                    ))
+                                                                    .child("复制"),
                                                             ),
                                                     ),
                                             ),
@@ -1631,12 +2284,82 @@ impl AurryWorkspace {
                                                     .flex_col()
                                                     .gap(px(10.0))
                                                     .when(has_thinking, |b| {
+                                                        let think_cp = thinking_copy.clone();
                                                         b.child(
                                                             div()
-                                                                .text_size(ts.caption)
-                                                                .line_height(relative(1.65))
-                                                                .text_color(pal.ink_muted)
-                                                                .child(turn.thinking.clone()),
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(5.0))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(10.0))
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(pal.pulse)
+                                                                                .child("内部推演思考链"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id(("copy-think-btn", turn_id))
+                                                                                .cursor_pointer()
+                                                                                .px(px(6.5))
+                                                                                .py(px(1.5))
+                                                                                .rounded_full()
+                                                                                .hover(|s| {
+                                                                                    s.bg(pal.glass_pill)
+                                                                                        .text_color(pal.ink_primary)
+                                                                                })
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(3.5))
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(pal.ink_faint)
+                                                                                .on_click(cx.listener(
+                                                                                    move |this, _, _, cx| {
+                                                                                        cx.write_to_clipboard(
+                                                                                            ClipboardItem::new_string(
+                                                                                                think_cp.clone(),
+                                                                                            ),
+                                                                                        );
+                                                                                        this.show_ephemeral_toast(
+                                                                                            "已复制思考链",
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                ))
+                                                                                .child(vec_icon(
+                                                                                    IconName::Copy,
+                                                                                    9.5,
+                                                                                    pal.ink_faint,
+                                                                                ))
+                                                                                .child("复制思考"),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .text_size(px((chat_px - 1.5).clamp(11.5, 16.5)))
+                                                                        .line_height(relative(1.68))
+                                                                        .text_color(pal.ink_muted)
+                                                                        .child(
+                                                                            TextView::markdown(
+                                                                                ("agent-think-md", turn_id),
+                                                                                normalize_markdown_for_display(
+                                                                                    &turn.thinking,
+                                                                                    turn.is_streaming,
+                                                                                ),
+                                                                            )
+                                                                            .selectable(true),
+                                                                        ),
+                                                                ),
                                                         )
                                                     })
                                                     .when(has_traces, |b| {
@@ -1676,9 +2399,12 @@ impl AurryWorkspace {
                                                                                     ti,
                                                                                 ))
                                                                                 .cursor_pointer()
-                                                                                .py(px(2.0))
+                                                                                .px(px(6.0))
+                                                                                .py(px(3.5))
+                                                                                .rounded(px(7.0))
+                                                                                .hover(|s| s.bg(pal.surface_hover.opacity(0.65)))
                                                                                 .flex()
-                                                                                .items_center()
+                                                                                .items_start()
                                                                                 .gap(px(7.0))
                                                                                 .text_size(px(11.0))
                                                                                 .on_mouse_down(
@@ -1691,9 +2417,11 @@ impl AurryWorkspace {
                                                                                     cx.listener(
                                                                                         move |this, _, _, cx| {
                                                                                             this.selected_agent_turn = Some(i);
-                                                                                            if has_artifact {
-                                                                                                this.agent_right_pane_open = true;
-                                                                                                this.agent_right_tab = AgentRightTab::Artifacts;
+                                                                                            this.agent_right_pane_open = true;
+                                                                                            this.agent_right_tab = AgentRightTab::Artifacts;
+                                                                                            if ti < step_count {
+                                                                                                this.selected_artifact_step
+                                                                                                    .insert(turn_id, Some(ti));
                                                                                             }
                                                                                             cx.notify();
                                                                                         },
@@ -1701,6 +2429,8 @@ impl AurryWorkspace {
                                                                                 )
                                                                                 .child(
                                                                                     div()
+                                                                                        .mt(px(5.0))
+                                                                                        .flex_shrink_0()
                                                                                         .size(px(5.5))
                                                                                         .rounded_full()
                                                                                         .bg(dot_col),
@@ -1710,6 +2440,7 @@ impl AurryWorkspace {
                                                                                     |n, rk| {
                                                                                         n.child(
                                                                                             div()
+                                                                                                .flex_shrink_0()
                                                                                                 .px(px(4.5))
                                                                                                 .py(px(0.5))
                                                                                                 .rounded(px(3.5))
@@ -1723,15 +2454,15 @@ impl AurryWorkspace {
                                                                                 )
                                                                                 .child(
                                                                                     div()
+                                                                                        .flex_shrink_0()
                                                                                         .font_weight(FontWeight::MEDIUM)
                                                                                         .text_color(pal.ink_primary)
-                                                                                        .child(tr.code.clone()),
+                                                                                        .child(format!("#{} {}", ti + 1, tr.code)),
                                                                                 )
                                                                                 .child(
                                                                                     div()
                                                                                         .flex_1()
                                                                                         .min_w_0()
-                                                                                        .overflow_hidden()
                                                                                         .text_color(pal.ink_muted)
                                                                                         .child(tr.detail.clone()),
                                                                                 )
@@ -1740,6 +2471,7 @@ impl AurryWorkspace {
                                                                                     |n, ms| {
                                                                                         n.child(
                                                                                             div()
+                                                                                                .flex_shrink_0()
                                                                                                 .font_family(mono_font_family())
                                                                                                 .text_size(px(9.5))
                                                                                                 .text_color(pal.ink_faint)
@@ -1755,26 +2487,24 @@ impl AurryWorkspace {
                                         }),
                                 )
                             })
-                            // 3. 原生 GFM 富文本 Markdown 正文
+                            // 3. 博物馆级 GFM 富文本 Markdown 正文（独立字号 · 双主题代码高亮 · 代码块与表格一键复制）
                             .when(!turn.response.trim().is_empty(), |el| {
                                 el.child(
                                     div()
                                         .pl(px(26.0))
                                         .w_full()
-                                        .text_size(ts.body)
-                                        .line_height(relative(1.70))
-                                        .text_color(pal.ink_primary)
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .child(
-                                            TextView::markdown(
-                                                ("agent-md", turn_id),
-                                                turn.response.clone(),
-                                            )
-                                            .selectable(true)
-                                            .stream_fade(turn.is_streaming),
-                                        ),
+                                        .child(render_editorial_markdown(
+                                            ("agent-md", turn_id),
+                                            &turn.response,
+                                            turn.is_streaming,
+                                            chat_px,
+                                            pal,
+                                            code_font_turn,
+                                            ws_for_md,
+                                        )),
                                 )
                             })
                             // 4. 异常/拦截温和提示区
@@ -2105,7 +2835,11 @@ impl AurryWorkspace {
                                                         11.0,
                                                         pal.accent,
                                                     ))
-                                                    .child("检视产物与图表"),
+                                                    .child(if step_count > 1 {
+                                                        format!("过程与产物 ({} 步)", step_count)
+                                                    } else {
+                                                        "检视过程与产物".to_string()
+                                                    }),
                                             )
                                         })
                                         .when(has_diff, |row| {
@@ -2161,6 +2895,7 @@ impl AurryWorkspace {
                             })
                     })),
             )
+            .child(Scrollbar::vertical(&self.agent_scroll_handle))
     }
 
     /// 右侧悬浮毛玻璃「全息视界舱」（独立圆角玻璃舱体 · 顶部光谱高光 · 极简发光下划线导航）
@@ -2172,9 +2907,9 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_tab = self.agent_right_tab;
-        let has_artifact = selected_turn
-            .as_ref()
-            .is_some_and(|t| t.artifact.is_some() || t.chart.is_some());
+        let has_artifact = selected_turn.as_ref().is_some_and(|t| {
+            !t.execution_steps.is_empty() || t.artifact.is_some() || t.chart.is_some()
+        });
         let has_airlock_hits = selected_turn.as_ref().is_some_and(|t| {
             t.airlock_diff
                 .as_ref()
@@ -2191,7 +2926,7 @@ impl AurryWorkspace {
             (AgentRightTab::ContextLens, "AI 视界", IconName::Eye, false, pal.accent),
             (
                 AgentRightTab::Artifacts,
-                "产物与图表",
+                "过程与产物",
                 IconName::ChartColumn,
                 has_artifact,
                 pal.pulse,
@@ -2867,7 +3602,7 @@ impl AurryWorkspace {
             )
     }
 
-    /// 视界舱 Tab 2：「产物与图表」— 原生 GPU 柱状/折线图 + 高亮 SQL/Python + 宽敞预览网格
+    /// 视界舱 Tab 2：「过程与产物」— 完整可复刻执行轨迹（全部中间步骤 + 单步精看）+ 原生 GPU 图表 + 高亮可复制代码与数据网格
     fn render_artifacts_and_charts_tab(
         &self,
         selected_turn: Option<&AgentTurnRecord>,
@@ -2878,69 +3613,632 @@ impl AurryWorkspace {
         let Some(turn) = selected_turn else {
             return self.render_artifact_standby_card(pal, ts).into_any_element();
         };
-        if turn.artifact.is_none() && turn.chart.is_none() {
+        if turn.execution_steps.is_empty() && turn.artifact.is_none() && turn.chart.is_none() {
             return self.render_artifact_standby_card(pal, ts).into_any_element();
         }
 
         let code_font = resolve_editor_font_family(&self.snapshot.settings.editor_font_family);
         let chart_mode = self.agent_chart_mode;
         let turn_id = turn.id;
+        let steps = &turn.execution_steps;
+        let selected_step_opt = self
+            .selected_artifact_step
+            .get(&turn_id)
+            .copied()
+            .flatten()
+            .filter(|&idx| idx < steps.len());
 
+        let artifact_n = steps.iter().filter(|s| s.artifact.is_some()).count();
+        let chart_n = steps.iter().filter(|s| s.chart.is_some()).count();
+        let full_repro_script = build_turn_repro_script(turn);
+
+        // 若无 execution_steps（兼容极简旧记录），直接回退渲染最新产物与图表
+        if steps.is_empty() {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(18.0))
+                .when_some(turn.chart.clone(), |el, spec| {
+                    el.child(self.render_native_gpu_chart_card(
+                        turn_id * 100,
+                        spec,
+                        chart_mode,
+                        pal,
+                        ts,
+                        cx,
+                    ))
+                })
+                .when_some(turn.artifact.clone(), |el, artifact| {
+                    el.child(self.render_single_artifact_block(
+                        turn_id * 100,
+                        artifact,
+                        code_font.clone(),
+                        pal,
+                        ts,
+                        cx,
+                    ))
+                })
+                .into_any_element();
+        }
+
+        let mut root = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // 1. 顶部可复刻过程总览条 + 一键复制完整复刻脚本
+            .child(
+                div()
+                    .p(px(13.0))
+                    .rounded(px(13.0))
+                    .bg(pal.glass_panel_soft)
+                    .border_1()
+                    .border_color(pal.glass_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.5))
+                                    .child(vec_icon(IconName::GitCommitHorizontal, 13.0, pal.pulse))
+                                    .child(
+                                        div()
+                                            .font_features(tabular_nums())
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(format!(
+                                                "共 {} 步执行 · {} 份产物 · {} 张图表",
+                                                steps.len(),
+                                                artifact_n,
+                                                chart_n
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("copy-full-repro", turn_id))
+                                    .cursor_pointer()
+                                    .px(px(9.5))
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .hover(|s| s.opacity(0.88))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            full_repro_script.clone(),
+                                        ));
+                                        this.show_ephemeral_toast(
+                                            "已复制本轮完整可复刻脚本（含全部步骤）",
+                                            cx,
+                                        );
+                                    }))
+                                    .child(vec_icon(IconName::Copy, 10.0, pal.accent))
+                                    .child("复制全流程脚本"),
+                            ),
+                    )
+                    // 步骤切换胶囊轨（全部过程 | #1 ... | #2 ...）
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.5))
+                            .child({
+                                let all_on = selected_step_opt.is_none();
+                                div()
+                                    .id(("step-tab-all", turn_id))
+                                    .cursor_pointer()
+                                    .px(px(9.5))
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .border_1()
+                                    .when(all_on, |d| {
+                                        d.bg(pal.pulse_soft)
+                                            .border_color(pal.pulse)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.pulse)
+                                    })
+                                    .when(!all_on, |d| {
+                                        d.bg(pal.glass_pill)
+                                            .border_color(pal.glass_border)
+                                            .text_color(pal.ink_muted)
+                                            .hover(|s| s.text_color(pal.ink_primary))
+                                    })
+                                    .text_size(px(10.5))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_artifact_step.insert(turn_id, None);
+                                        cx.notify();
+                                    }))
+                                    .child(format!("全部过程 ({})", steps.len()))
+                            })
+                            .children(steps.iter().enumerate().map(|(si, st)| {
+                                let is_on = selected_step_opt == Some(si);
+                                let dot_col = if st.is_running {
+                                    pal.accent
+                                } else if !st.ok {
+                                    pal.cinnabar_danger
+                                } else if st.chart.is_some() {
+                                    pal.pulse
+                                } else {
+                                    pal.jade_ok
+                                };
+                                div()
+                                    .id((
+                                        SharedString::from(format!("step-pill-{}", turn_id)),
+                                        si,
+                                    ))
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .border_1()
+                                    .when(is_on, |d| {
+                                        d.bg(pal.accent_soft)
+                                            .border_color(pal.accent)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.accent)
+                                    })
+                                    .when(!is_on, |d| {
+                                        d.bg(pal.glass_pill)
+                                            .border_color(pal.glass_border)
+                                            .text_color(pal.ink_secondary)
+                                            .hover(|s| {
+                                                s.border_color(pal.accent_border)
+                                                    .text_color(pal.ink_primary)
+                                            })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(10.5))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_artifact_step.insert(turn_id, Some(si));
+                                        cx.notify();
+                                    }))
+                                    .child(div().size(px(5.0)).rounded_full().bg(dot_col))
+                                    .child(format!("#{} {}", st.step_no, st.label))
+                            })),
+                    ),
+            );
+
+        if let Some(si) = selected_step_opt {
+            if let Some(step) = steps.get(si) {
+                root = root.child(self.render_execution_step_detail(
+                    turn_id,
+                    si,
+                    step,
+                    chart_mode,
+                    code_font,
+                    pal,
+                    ts,
+                    cx,
+                ));
+            }
+        } else {
+            // 「全部过程」完整时间线模式：按执行顺序完整展示每一步的输入脚本、中间图表与结果产物，完全可复刻
+            for (si, step) in steps.iter().enumerate() {
+                root = root.child(self.render_execution_step_card(
+                    turn_id,
+                    si,
+                    step,
+                    chart_mode,
+                    code_font.clone(),
+                    pal,
+                    ts,
+                    cx,
+                ));
+            }
+        }
+
+        root.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_execution_step_card(
+        &self,
+        turn_id: usize,
+        step_idx: usize,
+        step: &AgentExecutionStep,
+        chart_mode: ArtifactChartMode,
+        code_font: SharedString,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let uid = turn_id * 1000 + step_idx + 1;
+        let status_col = if step.is_running {
+            pal.accent
+        } else if step.ok {
+            pal.jade_ok
+        } else {
+            pal.cinnabar_danger
+        };
+        let is_sql = step.tool_name == "execute_sql"
+            || matches!(step.artifact, Some(AgentArtifact::SqlResult { .. }));
+        let is_py = step.tool_name == "run_python_cleaning"
+            || matches!(step.artifact, Some(AgentArtifact::PythonCleanResult { .. }));
+
+        let step_code: Option<String> = match &step.artifact {
+            Some(AgentArtifact::SqlResult { sql, .. }) => Some(sql.clone()),
+            Some(AgentArtifact::PythonCleanResult { script, .. }) => Some(script.clone()),
+            None => step.input_code.clone(),
+        };
+        let code_lang = if is_sql {
+            "sql"
+        } else if is_py {
+            "python"
+        } else {
+            "json"
+        };
+
+        div()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(pal.glass_panel_soft)
+            .border_1()
+            .border_color(pal.glass_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // 步骤头部：编号 + 工具名 + 风险徽章 + 耗时 + 「精看此步」
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(pal.hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.5))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(status_col.opacity(0.16))
+                                    .font_family(mono_font_family())
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(status_col)
+                                    .child(format!("#{:02}", step.step_no)),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(ts.caption)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child(step.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(pal.glass_pill)
+                                    .text_size(px(9.0))
+                                    .text_color(pal.ink_faint)
+                                    .child(step.risk.tag_cn()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(step.elapsed_ms, |d, ms| {
+                                d.child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .font_features(tabular_nums())
+                                        .text_size(px(10.0))
+                                        .text_color(pal.ink_faint)
+                                        .child(format!("{}ms", ms)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("step-focus-btn", uid))
+                                    .cursor_pointer()
+                                    .px(px(7.5))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(pal.glass_pill)
+                                    .border_1()
+                                    .border_color(pal.glass_border)
+                                    .hover(|s| s.border_color(pal.accent_border))
+                                    .text_size(px(10.0))
+                                    .text_color(pal.accent)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_artifact_step
+                                            .insert(turn_id, Some(step_idx));
+                                        cx.notify();
+                                    }))
+                                    .child("精看此步"),
+                            ),
+                    ),
+            )
+            // 步骤说明与可复刻输入脚本
+            .child(
+                div()
+                    .p(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(ts.micro)
+                            .line_height(relative(1.55))
+                            .text_color(pal.ink_secondary)
+                            .child(step.detail.clone()),
+                    )
+                    .when_some(step_code, |el, code_str| {
+                        let code_cp = code_str.clone();
+                        let sql_load = code_str.clone();
+                        let md_fenced = format!("```{}\n{}\n```", code_lang, code_str);
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_family(mono_font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_faint)
+                                                .child(format!("执行载荷 · {}", step.tool_name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(is_sql, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .id(("step-load-sql", uid))
+                                                            .cursor_pointer()
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(pal.accent_soft)
+                                                            .border_1()
+                                                            .border_color(pal.accent_border)
+                                                            .hover(|s| s.opacity(0.88))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.5))
+                                                            .text_size(px(10.0))
+                                                            .text_color(pal.accent)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, win, cx| {
+                                                                    this.load_sql_into_editor_and_open(
+                                                                        sql_load.clone(),
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(vec_icon(
+                                                                IconName::Play,
+                                                                9.5,
+                                                                pal.accent,
+                                                            ))
+                                                            .child("载入复现"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(("step-copy-code", uid))
+                                                        .cursor_pointer()
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(pal.glass_pill)
+                                                        .border_1()
+                                                        .border_color(pal.glass_border)
+                                                        .hover(|s| s.border_color(pal.accent_border))
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.ink_secondary)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        code_cp.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_ephemeral_toast(
+                                                                    "已复制该步执行代码",
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("复制"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(render_editorial_markdown(
+                                            ("step-code-md", uid),
+                                            &md_fenced,
+                                            false,
+                                            13.0,
+                                            pal,
+                                            code_font.clone(),
+                                            cx.entity(),
+                                        )),
+                                ),
+                        )
+                    })
+                    .when_some(step.chart.clone(), |el, spec| {
+                        el.child(self.render_native_gpu_chart_card(
+                            uid, spec, chart_mode, pal, ts, cx,
+                        ))
+                    })
+                    .when_some(step.artifact.clone(), |el, art| {
+                        let (headers, rows, total_rows) = match art {
+                            AgentArtifact::SqlResult {
+                                headers,
+                                sample_rows,
+                                total_rows,
+                                ..
+                            }
+                            | AgentArtifact::PythonCleanResult {
+                                headers,
+                                sample_rows,
+                                total_rows,
+                                ..
+                            } => (headers, sample_rows, total_rows),
+                        };
+                        if rows.is_empty() {
+                            el
+                        } else {
+                            let preview_rows: Vec<Vec<String>> = rows.iter().take(6).cloned().collect();
+                            el.child(self.render_artifact_grid_box(
+                                uid,
+                                headers,
+                                preview_rows,
+                                total_rows,
+                                pal,
+                                ts,
+                                cx,
+                            ))
+                        }
+                    }),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_execution_step_detail(
+        &self,
+        turn_id: usize,
+        step_idx: usize,
+        step: &AgentExecutionStep,
+        chart_mode: ArtifactChartMode,
+        code_font: SharedString,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let uid = turn_id * 1000 + step_idx + 500;
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .when_some(turn.chart.clone(), |el, spec| {
-                el.child(self.render_native_gpu_chart_card(turn_id, spec, chart_mode, pal, ts, cx))
+            .gap(px(14.0))
+            .when_some(step.chart.clone(), |el, spec| {
+                el.child(self.render_native_gpu_chart_card(uid, spec, chart_mode, pal, ts, cx))
             })
-            .when_some(turn.artifact.clone(), |el, artifact| match artifact {
-                AgentArtifact::SqlResult {
-                    sql,
-                    headers,
-                    sample_rows,
-                    total_rows,
-                    elapsed_ms,
-                } => el.child(self.render_code_and_grid_artifact(
-                    "DuckDB SQL 产物",
-                    sql,
-                    headers,
-                    sample_rows,
-                    total_rows,
-                    elapsed_ms,
-                    None,
-                    code_font,
-                    pal,
-                    ts,
-                    cx,
-                )),
-                AgentArtifact::PythonCleanResult {
-                    table_name,
-                    script,
-                    headers,
-                    sample_rows,
-                    total_rows,
-                    stdout_log,
-                    elapsed_ms,
-                } => el.child(self.render_code_and_grid_artifact(
-                    &format!("RustPython 离线清洗 → {}", table_name),
-                    script,
-                    headers,
-                    sample_rows,
-                    total_rows,
-                    elapsed_ms,
-                    if stdout_log.trim().is_empty() {
-                        None
-                    } else {
-                        Some(stdout_log)
-                    },
-                    code_font,
-                    pal,
-                    ts,
-                    cx,
-                )),
+            .child(if let Some(ref art) = step.artifact {
+                self.render_single_artifact_block(uid, art.clone(), code_font, pal, ts, cx)
+                    .into_any_element()
+            } else {
+                self.render_execution_step_card(
+                    turn_id, step_idx, step, chart_mode, code_font, pal, ts, cx,
+                )
+                .into_any_element()
             })
-            .into_any_element()
+    }
+
+    fn render_single_artifact_block(
+        &self,
+        uid: usize,
+        artifact: AgentArtifact,
+        code_font: SharedString,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        match artifact {
+            AgentArtifact::SqlResult {
+                sql,
+                headers,
+                sample_rows,
+                total_rows,
+                elapsed_ms,
+            } => self.render_code_and_grid_artifact(
+                uid,
+                "DuckDB SQL 产物".to_string(),
+                "sql",
+                sql,
+                headers,
+                sample_rows,
+                total_rows,
+                elapsed_ms,
+                None,
+                code_font,
+                pal,
+                ts,
+                cx,
+            ),
+            AgentArtifact::PythonCleanResult {
+                table_name,
+                script,
+                headers,
+                sample_rows,
+                total_rows,
+                stdout_log,
+                elapsed_ms,
+            } => self.render_code_and_grid_artifact(
+                uid,
+                format!("RustPython 离线清洗 → {}", table_name),
+                "python",
+                script,
+                headers,
+                sample_rows,
+                total_rows,
+                elapsed_ms,
+                if stdout_log.trim().is_empty() {
+                    None
+                } else {
+                    Some(stdout_log)
+                },
+                code_font,
+                pal,
+                ts,
+                cx,
+            ),
+        }
     }
 
     fn render_native_gpu_chart_card(
@@ -3222,7 +4520,9 @@ impl AurryWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn render_code_and_grid_artifact(
         &self,
-        header_title: &str,
+        uid: usize,
+        header_title: String,
+        lang: &str,
         code: String,
         headers: Vec<String>,
         sample_rows: Vec<Vec<String>>,
@@ -3234,8 +4534,10 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let col_n = headers.len().max(1);
+        let is_sql = lang == "sql";
         let code_copy = code.clone();
+        let sql_load = code.clone();
+        let fenced_code = format!("```{}\n{}\n```", lang, code);
 
         div()
             .flex()
@@ -3265,13 +4567,13 @@ impl AurryWorkspace {
                                     .text_size(ts.caption)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink_primary)
-                                    .child(header_title.to_string()),
+                                    .child(header_title),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(6.5))
                                     .child(
                                         div()
                                             .font_features(tabular_nums())
@@ -3283,9 +4585,38 @@ impl AurryWorkspace {
                                                 elapsed_ms
                                             )),
                                     )
+                                    .when(is_sql, |r| {
+                                        r.child(
+                                            div()
+                                                .id(("artifact-load-sql", uid))
+                                                .cursor_pointer()
+                                                .px(px(8.5))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(pal.accent_soft)
+                                                .border_1()
+                                                .border_color(pal.accent_border)
+                                                .hover(|s| s.opacity(0.88))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.accent)
+                                                .on_click(cx.listener(move |this, _, win, cx| {
+                                                    this.load_sql_into_editor_and_open(
+                                                        sql_load.clone(),
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(vec_icon(IconName::Play, 9.5, pal.accent))
+                                                .child("载入 SQL 复现"),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .id("artifact-copy-code")
+                                            .id(("artifact-copy-code", uid))
                                             .cursor_pointer()
                                             .px(px(8.0))
                                             .py(px(2.0))
@@ -3308,12 +4639,17 @@ impl AurryWorkspace {
                     )
                     .child(
                         div()
-                            .p(px(14.0))
-                            .font_family(code_font.clone())
-                            .text_size(ts.caption)
-                            .line_height(relative(1.58))
-                            .text_color(pal.accent)
-                            .child(code),
+                            .p(px(10.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(render_editorial_markdown(
+                                ("artifact-code-md", uid),
+                                &fenced_code,
+                                false,
+                                13.0,
+                                pal,
+                                code_font.clone(),
+                                cx.entity(),
+                            )),
                     ),
             )
             .when_some(stdout_log, |el, log| {
@@ -3332,84 +4668,19 @@ impl AurryWorkspace {
                 )
             })
             .when(!sample_rows.is_empty(), |el| {
-                let min_grid_w = px((col_n as f32 * 114.0).max(380.0));
-                el.child(
-                    div()
-                        .rounded(px(13.0))
-                        .bg(pal.glass_panel_soft)
-                        .border_1()
-                        .border_color(pal.glass_border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w_full()
-                                .overflow_x_scrollbar()
-                                .child(
-                                    div()
-                                        .min_w(min_grid_w)
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .h(px(32.0))
-                                                .w_full()
-                                                .border_b_1()
-                                                .border_color(pal.border)
-                                                .flex()
-                                                .children(headers.iter().enumerate().map(
-                                                    |(i, h)| {
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(104.0))
-                                                            .px(px(10.0))
-                                                            .when(i + 1 < col_n, |d| {
-                                                                d.border_r_1()
-                                                                    .border_color(pal.hairline)
-                                                            })
-                                                            .overflow_hidden()
-                                                            .flex()
-                                                            .items_center()
-                                                            .text_size(ts.micro)
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(pal.ink_primary)
-                                                            .child(h.clone())
-                                                    },
-                                                )),
-                                        )
-                                        .children(sample_rows.iter().enumerate().map(|(ri, r)| {
-                                            div()
-                                                .h(px(29.0))
-                                                .w_full()
-                                                .when(ri > 0, |d| {
-                                                    d.border_t_1().border_color(pal.hairline)
-                                                })
-                                                .flex()
-                                                .children(r.iter().enumerate().map(|(ci, c)| {
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(104.0))
-                                                        .px(px(10.0))
-                                                        .when(ci + 1 < col_n, |d| {
-                                                            d.border_r_1()
-                                                                .border_color(pal.hairline)
-                                                        })
-                                                        .overflow_hidden()
-                                                        .flex()
-                                                        .items_center()
-                                                        .font_features(tabular_nums())
-                                                        .text_size(ts.micro)
-                                                        .text_color(pal.ink_secondary)
-                                                        .child(c.clone())
-                                                }))
-                                        })),
-                                ),
-                        ),
-                )
+                el.child(self.render_artifact_grid_box(
+                    uid,
+                    headers,
+                    sample_rows,
+                    total_rows,
+                    pal,
+                    ts,
+                    cx,
+                ))
             })
             .child(
                 div()
-                    .id("agent-open-in-sheet")
+                    .id(("agent-open-in-sheet", uid))
                     .cursor_pointer()
                     .h(px(36.0))
                     .rounded(px(10.0))
@@ -3432,6 +4703,134 @@ impl AurryWorkspace {
                     }))
                     .child(vec_icon(IconName::Table2, 13.5, pal.accent_fg))
                     .child("在全屏数据表中打开"),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_artifact_grid_box(
+        &self,
+        uid: usize,
+        headers: Vec<String>,
+        sample_rows: Vec<Vec<String>>,
+        total_rows: u64,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let col_n = headers.len().max(1);
+        let min_grid_w = px((col_n as f32 * 114.0).max(380.0));
+        let tsv_copy = format_table_tsv(&headers, &sample_rows);
+
+        div()
+            .rounded(px(13.0))
+            .bg(pal.glass_panel_soft)
+            .border_1()
+            .border_color(pal.glass_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.5))
+                    .border_b_1()
+                    .border_color(pal.hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_features(tabular_nums())
+                            .text_size(px(10.0))
+                            .text_color(pal.ink_faint)
+                            .child(format!(
+                                "结果预览 · 展示前 {} 行 / 共 {}",
+                                sample_rows.len(),
+                                format_cn_rows(total_rows)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("artifact-copy-tsv", uid))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(pal.glass_pill)
+                            .border_1()
+                            .border_color(pal.glass_border)
+                            .hover(|s| s.border_color(pal.accent_border))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(pal.ink_secondary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(tsv_copy.clone()));
+                                this.show_ephemeral_toast("已复制结果预览 (TSV)", cx);
+                            }))
+                            .child(vec_icon(IconName::Copy, 9.5, pal.ink_muted))
+                            .child("复制表格"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .overflow_x_scrollbar()
+                    .child(
+                        div()
+                            .min_w(min_grid_w)
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .h(px(32.0))
+                                    .w_full()
+                                    .border_b_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .children(headers.iter().enumerate().map(|(i, h)| {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(104.0))
+                                            .px(px(10.0))
+                                            .when(i + 1 < col_n, |d| {
+                                                d.border_r_1().border_color(pal.hairline)
+                                            })
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(h.clone())
+                                    })),
+                            )
+                            .children(sample_rows.iter().enumerate().map(|(ri, r)| {
+                                div()
+                                    .h(px(29.0))
+                                    .w_full()
+                                    .when(ri > 0, |d| d.border_t_1().border_color(pal.hairline))
+                                    .flex()
+                                    .children(r.iter().enumerate().map(|(ci, c)| {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(104.0))
+                                            .px(px(10.0))
+                                            .when(ci + 1 < col_n, |d| {
+                                                d.border_r_1().border_color(pal.hairline)
+                                            })
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .font_features(tabular_nums())
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_secondary)
+                                            .child(c.clone())
+                                    }))
+                            })),
+                    ),
             )
     }
 

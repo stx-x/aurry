@@ -467,6 +467,10 @@ fn default_ui_font_size() -> f32 {
     13.0
 }
 
+fn default_chat_font_size() -> f32 {
+    14.5
+}
+
 fn default_editor_font_family() -> String {
     "Cascadia Mono".to_string()
 }
@@ -757,7 +761,14 @@ impl AssistantStyle {
     }
 }
 
-/// 大模型连接配置（真实 API Key 隔离存储于 macOS 钥匙串/独立密钥表，永不落盘明文设置 JSON）
+/// 每个模型供应商独立记忆的端点与模型名（切换供应商或重开设置时永不重置用户自定义模型）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProviderSavedProfile {
+    pub base_url: String,
+    pub model: String,
+}
+
+/// 大模型连接配置（真实 API Key 隔离存储于系统原生钥匙串/凭据管理器，永不落盘明文设置 JSON）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmConfig {
     #[serde(default)]
@@ -766,6 +777,9 @@ pub struct LlmConfig {
     pub base_url: String,
     #[serde(default)]
     pub model: String,
+    /// 各供应商已保存/已输入的端点与模型名记忆表（key 为 `LlmProviderPreset::key()`）
+    #[serde(default)]
+    pub provider_profiles: std::collections::BTreeMap<String, LlmProviderSavedProfile>,
     #[serde(default = "default_llm_temperature")]
     pub temperature: f32,
     #[serde(default = "default_llm_max_steps")]
@@ -795,6 +809,7 @@ impl Default for LlmConfig {
             provider: p,
             base_url: p.default_base_url().to_string(),
             model: p.default_model().to_string(),
+            provider_profiles: std::collections::BTreeMap::new(),
             temperature: default_llm_temperature(),
             max_steps: default_llm_max_steps(),
             reasoning_effort: ReasoningEffort::Medium,
@@ -973,6 +988,8 @@ pub struct AppSettings {
     pub editor_font_family: String,
     #[serde(default = "default_editor_font_size")]
     pub editor_font_size: f32,
+    #[serde(default = "default_chat_font_size")]
+    pub chat_font_size: f32,
     #[serde(default = "default_ambient_pond")]
     pub ambient_pond_enabled: bool,
     #[serde(default)]
@@ -994,6 +1011,7 @@ impl Default for AppSettings {
             ui_font_size: default_ui_font_size(),
             editor_font_family: default_editor_font_family(),
             editor_font_size: default_editor_font_size(),
+            chat_font_size: default_chat_font_size(),
             ambient_pond_enabled: default_ambient_pond(),
             folio_view_mode: FolioViewMode::MatrixCard,
             security_posture: SecurityPosture::PublicAirlock,
@@ -1356,6 +1374,7 @@ pub enum WorkbenchAction {
     SetUiFontSize(f32),
     SetEditorFontFamily(String),
     SetEditorFontSize(f32),
+    SetChatFontSize(f32),
     SetAmbientPondEnabled(bool),
     SetFolioViewMode(FolioViewMode),
     SetSecurityPosture(SecurityPosture),

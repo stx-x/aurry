@@ -330,9 +330,21 @@ impl CellGrid {
             return;
         }
         let decay = (-dt * 1.15).exp();
+        // 快速活跃判定：水面能量全归零时跳过整张网格扩散，零视觉差异省下数千次浮点运算
+        let mut any_active = false;
+        for &e in &self.energy {
+            if e > 0.004 {
+                any_active = true;
+                break;
+            }
+        }
+        if !any_active {
+            return;
+        }
         for r in 0..rows {
+            let row_off = r * cols;
             for c in 0..cols {
-                let i = r * cols + c;
+                let i = row_off + c;
                 let center = self.energy[i];
                 let l = if c > 0 { self.energy[i - 1] } else { center };
                 let rt = if c + 1 < cols {
@@ -346,7 +358,8 @@ impl CellGrid {
                 } else {
                     center
                 };
-                self.energy_tmp[i] = (center * 4.0 + l + rt + u + d) * 0.125 * decay;
+                let v = (center * 4.0 + l + rt + u + d) * 0.125 * decay;
+                self.energy_tmp[i] = if v > 0.002 { v } else { 0.0 };
             }
         }
         std::mem::swap(&mut self.energy, &mut self.energy_tmp);
@@ -365,6 +378,10 @@ pub struct AsciiPondEngine {
     bites: Vec<Bite>,
     grid: CellGrid,
     wake_accum: f32,
+    // 复用的帧级临时缓冲（杜绝 30 FPS 每帧堆分配）
+    order_buf: Vec<usize>,
+    line_buf: String,
+    runs_buf: Vec<TextRun>,
 }
 
 impl AsciiPondEngine {
@@ -381,6 +398,9 @@ impl AsciiPondEngine {
             bites: Vec::new(),
             grid: CellGrid::default(),
             wake_accum: 0.0,
+            order_buf: Vec::with_capacity(8),
+            line_buf: String::with_capacity(160),
+            runs_buf: Vec::with_capacity(32),
         }
     }
 
@@ -754,86 +774,92 @@ impl AsciiPondEngine {
         self.grid.shadow.fill(0);
         self.grid.glyph_alpha.fill(0.0);
 
-        // 1. 按深度从深到浅绘制每条锦鲤进网格
-        let mut order: Vec<usize> = (0..self.koi.len()).collect();
-        order.sort_by(|&a, &b| {
+        // 1. 按深度从深到浅绘制每条锦鲤进网格（复用 order_buf，零每帧堆分配）
+        self.order_buf.clear();
+        self.order_buf.extend(0..self.koi.len());
+        self.order_buf.sort_by(|&a, &b| {
             self.koi[a]
                 .depth
                 .partial_cmp(&self.koi[b].depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        for ki in order {
+        for idx in 0..self.order_buf.len() {
+            let ki = self.order_buf[idx];
             draw_koi_into_grid(&mut self.koi[ki], &mut self.grid, &pal, self.time);
         }
 
-        // 2. 合成阴影、尾流、双环切线波纹、饵料与咬合闪光
-        // 阴影
+        // 2. 合成阴影、尾流、双环切线波纹、饵料与咬合闪光（单趟合并阴影与尾流扫描）
         for i in 0..n_cells {
-            if self.grid.shadow[i] != 0 && self.grid.glyph[i] == 0 {
-                self.grid.glyph[i] = b':';
-                self.grid.glyph_color[i] = pal.shadow;
-                self.grid.glyph_alpha[i] = pal.shadow_alpha;
-            }
-        }
-        // 尾流
-        for i in 0..n_cells {
-            let e = self.grid.energy[i];
-            if e >= 0.22 && self.grid.glyph[i] == 0 {
-                self.grid.glyph[i] = if e > 0.50 { b'-' } else { b'.' };
-                self.grid.glyph_color[i] = pal.water;
-                self.grid.glyph_alpha[i] = ((e - 0.22) * 1.4).min(1.0) * 0.34;
-            }
-        }
-        // 切线字符水纹双环
-        self.grid.ripple_alpha.fill(0.0);
-        for rp in &self.ripples {
-            let age = self.time - rp.born;
-            let life = ripple_life(rp);
-            let fade = (1.0 - age / life).max(0.0).powf(1.5) * rp.strength;
-            for ring in 0..2 {
-                let radius = (age - (ring as f32) * 0.45).max(0.0)
-                    * RIPPLE_SPEED
-                    * (0.7 + 0.5 * rp.strength);
-                if radius < 2.0 {
-                    continue;
-                }
-                let band = cw * 0.95;
-                let c0 = ((rp.x - radius - cw) / cw).floor().max(0.0) as usize;
-                let c1 = (((rp.x + radius + cw) / cw).floor() as usize).min(cols.saturating_sub(1));
-                let r0 = ((rp.y - radius - ch) / ch).floor().max(0.0) as usize;
-                let r1 = (((rp.y + radius + ch) / ch).floor() as usize).min(rows.saturating_sub(1));
-                let alpha = fade * if ring == 0 { 0.58 } else { 0.32 };
-                for r in r0..=r1 {
-                    for c in c0..=c1 {
-                        let i = r * cols + c;
-                        if self.grid.tile_alpha[i] > 0.05 {
-                            continue;
-                        }
-                        let dx = (c as f32) * cw + cw * 0.5 - rp.x;
-                        let dy = (r as f32) * ch + ch * 0.5 - rp.y;
-                        let off = (dx.hypot(dy) - radius).abs();
-                        if off > band {
-                            continue;
-                        }
-                        let a = alpha * (1.0 - off / band);
-                        if a > self.grid.ripple_alpha[i] {
-                            self.grid.ripple_alpha[i] = a;
-                            self.grid.ripple_glyph[i] = if ring == 1 {
-                                b'.'
-                            } else {
-                                line_glyph(-dy, dx)
-                            };
-                        }
+            if self.grid.glyph[i] == 0 {
+                if self.grid.shadow[i] != 0 {
+                    self.grid.glyph[i] = b':';
+                    self.grid.glyph_color[i] = pal.shadow;
+                    self.grid.glyph_alpha[i] = pal.shadow_alpha;
+                } else {
+                    let e = self.grid.energy[i];
+                    if e >= 0.22 {
+                        self.grid.glyph[i] = if e > 0.50 { b'-' } else { b'.' };
+                        self.grid.glyph_color[i] = pal.water;
+                        self.grid.glyph_alpha[i] = ((e - 0.22) * 1.4).min(1.0) * 0.34;
                     }
                 }
             }
         }
-        for i in 0..n_cells {
-            let ra = self.grid.ripple_alpha[i];
-            if ra > 0.01 && self.grid.tile_alpha[i] == 0.0 {
-                self.grid.glyph[i] = self.grid.ripple_glyph[i];
-                self.grid.glyph_color[i] = pal.water;
-                self.grid.glyph_alpha[i] = ra;
+        // 切线字符水纹双环（仅存在活跃涟漪时才清零并合成，平静水面省下全表扫描）
+        if !self.ripples.is_empty() {
+            self.grid.ripple_alpha.fill(0.0);
+            for rp in &self.ripples {
+                let age = self.time - rp.born;
+                let life = ripple_life(rp);
+                let fade = (1.0 - age / life).max(0.0).powf(1.5) * rp.strength;
+                for ring in 0..2 {
+                    let radius = (age - (ring as f32) * 0.45).max(0.0)
+                        * RIPPLE_SPEED
+                        * (0.7 + 0.5 * rp.strength);
+                    if radius < 2.0 {
+                        continue;
+                    }
+                    let band = cw * 0.95;
+                    let c0 = ((rp.x - radius - cw) / cw).floor().max(0.0) as usize;
+                    let c1 = (((rp.x + radius + cw) / cw).floor() as usize)
+                        .min(cols.saturating_sub(1));
+                    let r0 = ((rp.y - radius - ch) / ch).floor().max(0.0) as usize;
+                    let r1 = (((rp.y + radius + ch) / ch).floor() as usize)
+                        .min(rows.saturating_sub(1));
+                    let alpha = fade * if ring == 0 { 0.58 } else { 0.32 };
+                    for r in r0..=r1 {
+                        let row_off = r * cols;
+                        for c in c0..=c1 {
+                            let i = row_off + c;
+                            if self.grid.tile_alpha[i] > 0.05 {
+                                continue;
+                            }
+                            let dx = (c as f32) * cw + cw * 0.5 - rp.x;
+                            let dy = (r as f32) * ch + ch * 0.5 - rp.y;
+                            let off = (dx.hypot(dy) - radius).abs();
+                            if off > band {
+                                continue;
+                            }
+                            let a = alpha * (1.0 - off / band);
+                            if a > self.grid.ripple_alpha[i] {
+                                self.grid.ripple_alpha[i] = a;
+                                self.grid.ripple_glyph[i] = if ring == 1 {
+                                    b'.'
+                                } else {
+                                    line_glyph(-dy, dx)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..n_cells {
+                let ra = self.grid.ripple_alpha[i];
+                if ra > 0.01 && self.grid.tile_alpha[i] == 0.0 {
+                    self.grid.glyph[i] = self.grid.ripple_glyph[i];
+                    self.grid.glyph_color[i] = pal.water;
+                    self.grid.glyph_alpha[i] = ra;
+                }
             }
         }
         // 饵料颗粒
@@ -914,26 +940,31 @@ impl AsciiPondEngine {
                 continue;
             }
 
-            let span_len = max_c - min_c + 1;
-            let mut line_str = String::with_capacity(span_len);
-            let mut runs: Vec<TextRun> = Vec::with_capacity(12);
+            self.line_buf.clear();
+            self.runs_buf.clear();
 
             for c in min_c..=max_c {
                 let i = row_off + c;
                 let g = self.grid.glyph[i];
                 let ga = self.grid.glyph_alpha[i] * intensity;
                 let (ch_char, color) = if g != 0 && g != b' ' && ga > 0.008 {
-                    (g as char, self.grid.glyph_color[i].to_hsla(ga))
+                    // 肉眼无感的微级色彩量化（Δ<1.5%），将相邻 TextRun 合并 3~5 倍，大幅降低字形排版开销
+                    let qrgb = self.grid.glyph_color[i];
+                    let qr = qrgb.r & !3;
+                    let qg = qrgb.g & !3;
+                    let qb = qrgb.b & !3;
+                    let qa = ((ga * 24.0).round() / 24.0).clamp(0.0, 1.0);
+                    (g as char, Rgb::new(qr, qg, qb).to_hsla(qa))
                 } else {
                     (' ', gpui_kit::transparent_black())
                 };
-                line_str.push(ch_char);
-                if let Some(last) = runs.last_mut()
+                self.line_buf.push(ch_char);
+                if let Some(last) = self.runs_buf.last_mut()
                     && last.color == color
                 {
                     last.len += 1;
                 } else {
-                    runs.push(TextRun {
+                    self.runs_buf.push(TextRun {
                         len: 1,
                         font: font.clone(),
                         color,
@@ -945,9 +976,9 @@ impl AsciiPondEngine {
             }
 
             let shaped = window.text_system().shape_line(
-                SharedString::from(line_str),
+                SharedString::from(self.line_buf.clone()),
                 font_size,
-                &runs,
+                &self.runs_buf,
                 Some(px(cw)),
             );
             let _ = shaped.paint(
@@ -962,7 +993,70 @@ impl AsciiPondEngine {
     }
 }
 
-/// 渲染可直接铺在任意大面积空白舞台背后的动态 ASCII 锦鲤池塘画布
+/// 独立隔离的 GPUI 锦鲤画布视图实体：
+/// 30 FPS 帧驱动仅刷新本画布实体，彻底避免整棵 `AurryWorkspace`（Markdown/表格/设置）每秒重排 30 次！
+pub struct AmbientPondView {
+    pond: Arc<Mutex<AsciiPondEngine>>,
+    is_dark: bool,
+    intensity: f32,
+}
+
+impl AmbientPondView {
+    pub fn new(pond: Arc<Mutex<AsciiPondEngine>>, is_dark: bool, intensity: f32) -> Self {
+        Self {
+            pond,
+            is_dark,
+            intensity,
+        }
+    }
+
+    pub fn sync_visual(&mut self, is_dark: bool, intensity: f32) {
+        self.is_dark = is_dark;
+        self.intensity = intensity;
+    }
+}
+
+impl Render for AmbientPondView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let pond_for_paint = self.pond.clone();
+        let is_dark = self.is_dark;
+        let intensity = self.intensity;
+        div()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |_bounds, _win, _cx| {},
+                    move |bounds, _pre, window, cx| {
+                        pond_for_paint
+                            .lock()
+                            .paint_frame(bounds, is_dark, intensity, window, cx);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+/// 将独立锦鲤实体作为底层背景铺设在任意舞台背后（零外层工作区重绘压力）
+pub fn render_ambient_pond_entity(
+    pond_view: &Entity<AmbientPondView>,
+    is_dark: bool,
+    intensity: f32,
+    cx: &mut App,
+) -> impl IntoElement {
+    pond_view.update(cx, |view, _| {
+        view.sync_visual(is_dark, intensity);
+    });
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(pond_view.clone())
+}
+
+/// 兼容旧签名（仍供独立场景直接铺设）
+#[allow(dead_code)]
 pub fn render_ambient_pond_layer(
     pond: Arc<Mutex<AsciiPondEngine>>,
     is_dark: bool,

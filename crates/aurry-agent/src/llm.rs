@@ -681,6 +681,49 @@ fn extract_diff_centered_window(before: &str, after: &str, max_chars: usize) -> 
     (b_out, a_out)
 }
 
+/// UTF-8 跨分包安全 SSE 行缓冲器：
+/// 在字节层累积完整行（以 ASCII `0x0A` `\n` 为界）后再做 UTF-8 解码，
+/// 彻底杜绝 HTTP/TLS 网络分片将 3 字节汉字（如「月份」）腰斩为 `份`（U+FFFD）！
+struct SseLineReader {
+    buf: Vec<u8>,
+}
+
+impl SseLineReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn push_bytes(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn next_line(&mut self) -> Option<String> {
+        let nl = self.buf.iter().position(|&b| b == b'\n')?;
+        let line_bytes: Vec<u8> = self.buf.drain(..=nl).collect();
+        let trimmed = match line_bytes.strip_suffix(b"\r\n") {
+            Some(s) => s,
+            None => line_bytes.strip_suffix(b"\n").unwrap_or(&line_bytes),
+        };
+        Some(String::from_utf8_lossy(trimmed).into_owned())
+    }
+
+    fn flush_remaining(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut self.buf);
+        let trimmed = rest.strip_suffix(b"\r").unwrap_or(&rest);
+        let s = String::from_utf8_lossy(trimmed).into_owned();
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
 async fn parse_openai_sse<F>(
     resp: reqwest::Response,
     airlock: &AirlockSession,
@@ -692,81 +735,86 @@ where
     F: FnMut(bool, String),
 {
     let mut byte_stream = resp.bytes_stream();
-    let mut raw_buf = String::new();
+    let mut reader = SseLineReader::new();
     let mut raw_reasoning = String::new();
     let mut raw_content = String::new();
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
+    let mut process_line = |line: String| {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        let Some(delta) = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c0| c0.get("delta"))
+        else {
+            return;
+        };
+
+        if let Some(rc) = delta.get("reasoning_content").and_then(|x| x.as_str())
+            && !rc.is_empty()
+        {
+            raw_reasoning.push_str(rc);
+            let decoded = think_dec.push_chunk(rc, airlock);
+            if !decoded.is_empty() {
+                on_delta(true, decoded);
+            }
+        }
+        if let Some(txt) = delta.get("content").and_then(|x| x.as_str())
+            && !txt.is_empty()
+        {
+            raw_content.push_str(txt);
+            let decoded = content_dec.push_chunk(txt, airlock);
+            if !decoded.is_empty() {
+                on_delta(false, decoded);
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                let entry = tc_acc
+                    .entry(idx)
+                    .or_insert_with(|| (format!("call_{}", idx), String::new(), String::new()));
+                if let Some(id) = tc.get("id").and_then(|x| x.as_str())
+                    && !id.is_empty()
+                {
+                    entry.0 = id.to_string();
+                }
+                if let Some(fn_obj) = tc.get("function") {
+                    if let Some(nm) = fn_obj.get("name").and_then(|x| x.as_str()) {
+                        entry.1.push_str(nm);
+                    }
+                    if let Some(args) = fn_obj.get("arguments").and_then(|x| x.as_str()) {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+    };
+
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
         let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
-        raw_buf.push_str(&String::from_utf8_lossy(&bytes));
-
-        while let Some(nl) = raw_buf.find('\n') {
-            let line = raw_buf[..nl].trim().to_string();
-            raw_buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let Some(delta) = v
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c0| c0.get("delta"))
-            else {
-                continue;
-            };
-
-            if let Some(rc) = delta.get("reasoning_content").and_then(|x| x.as_str())
-                && !rc.is_empty()
-            {
-                raw_reasoning.push_str(rc);
-                let decoded = think_dec.push_chunk(rc, airlock);
-                if !decoded.is_empty() {
-                    on_delta(true, decoded);
-                }
-            }
-            if let Some(txt) = delta.get("content").and_then(|x| x.as_str())
-                && !txt.is_empty()
-            {
-                raw_content.push_str(txt);
-                let decoded = content_dec.push_chunk(txt, airlock);
-                if !decoded.is_empty() {
-                    on_delta(false, decoded);
-                }
-            }
-            if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
-                for tc in tcs {
-                    let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                    let entry = tc_acc
-                        .entry(idx)
-                        .or_insert_with(|| (format!("call_{}", idx), String::new(), String::new()));
-                    if let Some(id) = tc.get("id").and_then(|x| x.as_str())
-                        && !id.is_empty()
-                    {
-                        entry.0 = id.to_string();
-                    }
-                    if let Some(fn_obj) = tc.get("function") {
-                        if let Some(nm) = fn_obj.get("name").and_then(|x| x.as_str()) {
-                            entry.1.push_str(nm);
-                        }
-                        if let Some(args) = fn_obj.get("arguments").and_then(|x| x.as_str()) {
-                            entry.2.push_str(args);
-                        }
-                    }
-                }
-            }
+        reader.push_bytes(&bytes);
+        while let Some(line) = reader.next_line() {
+            process_line(line);
         }
+    }
+    if let Some(tail_line) = reader.flush_remaining() {
+        process_line(tail_line);
     }
 
     let tail_r = think_dec.flush(airlock);
@@ -808,85 +856,90 @@ where
     F: FnMut(bool, String),
 {
     let mut byte_stream = resp.bytes_stream();
-    let mut raw_buf = String::new();
+    let mut reader = SseLineReader::new();
     let mut raw_reasoning = String::new();
     let mut raw_content = String::new();
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
+    let mut process_line = |line: String| {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        match kind {
+            "content_block_start" => {
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                if let Some(cb) = v.get("content_block")
+                    && cb.get("type").and_then(|x| x.as_str()) == Some("tool_use")
+                {
+                    let id = cb
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("tool_0")
+                        .to_string();
+                    let name = cb
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    tc_acc.insert(idx, (id, name, String::new()));
+                }
+            }
+            "content_block_delta" => {
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = v.get("delta") {
+                    match delta.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "thinking_delta" => {
+                            if let Some(t) = delta.get("thinking").and_then(|x| x.as_str()) {
+                                raw_reasoning.push_str(t);
+                                let d = think_dec.push_chunk(t, airlock);
+                                if !d.is_empty() {
+                                    on_delta(true, d);
+                                }
+                            }
+                        }
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(|x| x.as_str()) {
+                                raw_content.push_str(t);
+                                let d = content_dec.push_chunk(t, airlock);
+                                if !d.is_empty() {
+                                    on_delta(false, d);
+                                }
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(pj) = delta.get("partial_json").and_then(|x| x.as_str())
+                                && let Some(entry) = tc_acc.get_mut(&idx)
+                            {
+                                entry.2.push_str(pj);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
         let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
-        raw_buf.push_str(&String::from_utf8_lossy(&bytes));
-
-        while let Some(nl) = raw_buf.find('\n') {
-            let line = raw_buf[..nl].trim().to_string();
-            raw_buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            match kind {
-                "content_block_start" => {
-                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                    if let Some(cb) = v.get("content_block")
-                        && cb.get("type").and_then(|x| x.as_str()) == Some("tool_use")
-                    {
-                        let id = cb
-                            .get("id")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("tool_0")
-                            .to_string();
-                        let name = cb
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        tc_acc.insert(idx, (id, name, String::new()));
-                    }
-                }
-                "content_block_delta" => {
-                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                    if let Some(delta) = v.get("delta") {
-                        match delta.get("type").and_then(|x| x.as_str()).unwrap_or("") {
-                            "thinking_delta" => {
-                                if let Some(t) = delta.get("thinking").and_then(|x| x.as_str()) {
-                                    raw_reasoning.push_str(t);
-                                    let d = think_dec.push_chunk(t, airlock);
-                                    if !d.is_empty() {
-                                        on_delta(true, d);
-                                    }
-                                }
-                            }
-                            "text_delta" => {
-                                if let Some(t) = delta.get("text").and_then(|x| x.as_str()) {
-                                    raw_content.push_str(t);
-                                    let d = content_dec.push_chunk(t, airlock);
-                                    if !d.is_empty() {
-                                        on_delta(false, d);
-                                    }
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(pj) = delta.get("partial_json").and_then(|x| x.as_str())
-                                    && let Some(entry) = tc_acc.get_mut(&idx)
-                                {
-                                    entry.2.push_str(pj);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
+        reader.push_bytes(&bytes);
+        while let Some(line) = reader.next_line() {
+            process_line(line);
         }
+    }
+    if let Some(tail_line) = reader.flush_remaining() {
+        process_line(tail_line);
     }
 
     let tail_r = think_dec.flush(airlock);
@@ -928,63 +981,68 @@ where
     F: FnMut(bool, String),
 {
     let mut byte_stream = resp.bytes_stream();
-    let mut raw_buf = String::new();
+    let mut reader = SseLineReader::new();
     let mut raw_content = String::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tool_calls = Vec::new();
     let mut tc_seq = 0usize;
+
+    let mut process_line = |line: String| {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let Some(parts) = v
+            .get("candidates")
+            .and_then(|c| c.get(0))
+            .and_then(|c0| c0.get("content"))
+            .and_then(|ct| ct.get("parts"))
+            .and_then(|p| p.as_array())
+        else {
+            return;
+        };
+        for part in parts {
+            if let Some(txt) = part.get("text").and_then(|x| x.as_str())
+                && !txt.is_empty()
+            {
+                raw_content.push_str(txt);
+                let d = content_dec.push_chunk(txt, airlock);
+                if !d.is_empty() {
+                    on_delta(false, d);
+                }
+            }
+            if let Some(fc) = part.get("functionCall")
+                && let Some(nm) = fc.get("name").and_then(|x| x.as_str())
+            {
+                tc_seq += 1;
+                let args_str = fc
+                    .get("args")
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "{}".to_string());
+                tool_calls.push(ToolCallItem {
+                    id: format!("gemini_call_{}", tc_seq),
+                    name: nm.to_string(),
+                    arguments: airlock.unmask_inbound(&args_str),
+                });
+            }
+        }
+    };
 
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
         let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
-        raw_buf.push_str(&String::from_utf8_lossy(&bytes));
-
-        while let Some(nl) = raw_buf.find('\n') {
-            let line = raw_buf[..nl].trim().to_string();
-            raw_buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            let Some(parts) = v
-                .get("candidates")
-                .and_then(|c| c.get(0))
-                .and_then(|c0| c0.get("content"))
-                .and_then(|ct| ct.get("parts"))
-                .and_then(|p| p.as_array())
-            else {
-                continue;
-            };
-            for part in parts {
-                if let Some(txt) = part.get("text").and_then(|x| x.as_str())
-                    && !txt.is_empty()
-                {
-                    raw_content.push_str(txt);
-                    let d = content_dec.push_chunk(txt, airlock);
-                    if !d.is_empty() {
-                        on_delta(false, d);
-                    }
-                }
-                if let Some(fc) = part.get("functionCall")
-                    && let Some(nm) = fc.get("name").and_then(|x| x.as_str())
-                {
-                    tc_seq += 1;
-                    let args_str = fc
-                        .get("args")
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "{}".to_string());
-                    tool_calls.push(ToolCallItem {
-                        id: format!("gemini_call_{}", tc_seq),
-                        name: nm.to_string(),
-                        arguments: airlock.unmask_inbound(&args_str),
-                    });
-                }
-            }
+        reader.push_bytes(&bytes);
+        while let Some(line) = reader.next_line() {
+            process_line(line);
         }
+    }
+    if let Some(tail_line) = reader.flush_remaining() {
+        process_line(tail_line);
     }
 
     let tail_c = content_dec.flush(airlock);
@@ -1068,5 +1126,37 @@ mod airlock_diff_tests {
         }
         restored.push_str(&dec.flush(&airlock));
         assert_eq!(restored, before);
+    }
+
+    #[test]
+    fn sse_line_reader_reassembles_bytewise_split_chinese_utf8_without_fffd() {
+        let payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"2026年各月份、各省份补贴份额明细表 🚀\"}}]}\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"共计 128 份台账记录\"}}]}\n",
+            "data: [DONE]"
+        );
+        let mut reader = SseLineReader::new();
+        let mut lines = Vec::new();
+        // 极端逐字节切分（强制把每个 3 字节汉字和 4 字节 Emoji 全部腰斩）
+        for &b in payload.as_bytes() {
+            reader.push_bytes(&[b]);
+            while let Some(line) = reader.next_line() {
+                lines.push(line);
+            }
+        }
+        if let Some(tail) = reader.flush_remaining() {
+            lines.push(tail);
+        }
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("2026年各月份、各省份补贴份额明细表 🚀"));
+        assert!(lines[1].contains("共计 128 份台账记录"));
+        assert_eq!(lines[2], "data: [DONE]");
+        for l in &lines {
+            assert!(
+                !l.contains('\u{FFFD}'),
+                "逐字节跨包切分绝对不能产生 U+FFFD 非法替代字符: {l}"
+            );
+        }
     }
 }

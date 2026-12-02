@@ -5,7 +5,9 @@ use aurry_proto::{
     ExportFormat, FolioTableCard, SensitivityLevel, SheetPage, SpatialStage, TableRef,
     WorkbenchAction,
 };
-use aurry_storage::cn_format::{format_cn_rows, soften_secret_preview, visual_char_width};
+use aurry_storage::cn_format::{
+    format_cn_rows, matches_pinyin_text, soften_secret_preview, visual_char_width,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -339,8 +341,8 @@ impl AurryWorkspace {
                 })
                 .filter(|c| {
                     search_kw.is_empty()
-                        || c.table_ref.name.to_lowercase().contains(&search_kw)
-                        || c.table_ref.schema.to_lowercase().contains(&search_kw)
+                        || matches_pinyin_text(&c.table_ref.name, &search_kw)
+                        || matches_pinyin_text(&c.table_ref.schema, &search_kw)
                 })
                 .cloned()
                 .collect(),

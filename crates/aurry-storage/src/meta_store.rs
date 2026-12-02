@@ -237,6 +237,13 @@ impl MetaStore {
         Ok(s)
     }
 
+    pub fn patch_chat_font_size(&self, size: f32) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.chat_font_size = size.clamp(12.0, 20.0);
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
     pub fn patch_ambient_pond_enabled(&self, enabled: bool) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
         s.ambient_pond_enabled = enabled;

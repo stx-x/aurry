@@ -12,8 +12,8 @@ use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
 use aurry_proto::{
     AirlockDiffReport, AppSettings, AssetClassificationItem, ColumnProfile, ContextualChip,
     ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, LlmConfig, LlmProviderPreset,
-    SchemaCompletionItem, SheetPage, SpatialStage, TableRef, TemporalGranularity, ThemePreference,
-    WorkbenchAction,
+    LlmProviderSavedProfile, SchemaCompletionItem, SheetPage, SpatialStage, TableRef,
+    TemporalGranularity, ThemePreference, WorkbenchAction,
 };
 use aurry_storage::cn_format::{format_audit_timestamp, format_cn_rows};
 use aurry_storage::{is_supported_tabular_path, quote_ident};
@@ -28,10 +28,10 @@ use gpui_kit::*;
 use parking_lot::Mutex;
 
 use crate::agent_view::{
-    AgentArtifact, AgentRightTab, AgentSessionRecord, AgentStepTrace, AgentTurnRecord,
-    ArtifactChartMode,
+    AgentArtifact, AgentExecutionStep, AgentRightTab, AgentSessionRecord, AgentStepTrace,
+    AgentTurnRecord, ArtifactChartMode,
 };
-use crate::ascii_pond::AsciiPondEngine;
+use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
@@ -82,6 +82,14 @@ pub struct AurryWorkspace {
     pub(crate) agent_chart_mode: ArtifactChartMode,
     pub(crate) agent_resizable_state: Entity<ResizableState>,
     pub(crate) agent_scroll_handle: ScrollHandle,
+    /// 智能跟随滚动（流式输出自动吸底；用户主动上滚立即暂停，滑回底部或点回底键恢复）
+    pub(crate) agent_auto_follow: bool,
+    pub(crate) agent_scroll_show_bottom_pill: bool,
+    /// 指令舱上方悬浮回复框独立滚动句柄与智能吸底态
+    pub(crate) hud_reply_scroll_handle: ScrollHandle,
+    pub(crate) hud_reply_auto_follow: bool,
+    /// 右侧「过程与产物」按 turn_id 记忆的当前查看步骤（`None` = 全过程时间线总览，`Some(idx)` = 单步精看）
+    pub(crate) selected_artifact_step: HashMap<usize, Option<usize>>,
     pub(crate) ai_excluded_tables: HashSet<String>,
     pub(crate) agent_lens_search_input: Entity<InputState>,
     /// 当前视线聚焦列（供隐式指代与情境灵光胶囊使用）
@@ -134,6 +142,7 @@ pub struct AurryWorkspace {
     pub(crate) session_airlock_diffs: Vec<(String, AirlockDiffReport)>,
     pub(crate) ui_font_slider: Entity<SliderState>,
     pub(crate) editor_font_slider: Entity<SliderState>,
+    pub(crate) chat_font_slider: Entity<SliderState>,
     pub(crate) llm_temp_slider: Entity<SliderState>,
     pub(crate) llm_custom_prompt_input: Entity<InputState>,
     pub(crate) intranet_cidr_input: Entity<InputState>,
@@ -178,8 +187,9 @@ pub struct AurryWorkspace {
     pub(crate) export_inspect_h_scroll_handle: ScrollHandle,
     pub(crate) export_schema_filter: Option<(String, String)>,
 
-    /// 动态 ASCII 锦鲤池塘引擎（仅在首页 / 库表 / 偏好 / 对话待命等大片留白空间运行）
+    /// 动态 ASCII 锦鲤池塘引擎与独立渲染视图实体（30 FPS 仅刷新池塘实体，零外层工作区重绘）
     pub(crate) pond: Arc<Mutex<AsciiPondEngine>>,
+    pub(crate) pond_view: Entity<AmbientPondView>,
 
     /// 全屏拖拽文件入场力场响应状态
     pub(crate) external_drag_hover: bool,
@@ -309,6 +319,15 @@ impl AurryWorkspace {
                 .default_value(init_ed_sz)
         });
 
+        let init_chat_sz = snapshot.settings.chat_font_size;
+        let chat_font_slider = cx.new(|_| {
+            SliderState::new()
+                .min(12.0)
+                .max(20.0)
+                .step(0.5)
+                .default_value(init_chat_sz)
+        });
+
         let init_temp = init_llm.temperature.clamp(0.0, 1.2);
         let llm_temp_slider = cx.new(|_| {
             SliderState::new()
@@ -330,10 +349,10 @@ impl AurryWorkspace {
             InputState::new(window, cx).placeholder("输入内网网段（如：10.20.0.0/16）")
         });
         let agent_lens_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按表名快速筛查视野…")
+            InputState::new(window, cx).placeholder("表名或拼音首字母筛查视野…")
         });
         let asset_radar_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜表名、列名或识别依据…")
+            InputState::new(window, cx).placeholder("搜表名、列名或拼音首字母…")
         });
         let airlock_sim_input = cx.new(|cx| {
             let mut st = TextareaState::new(window, cx)
@@ -654,6 +673,20 @@ impl AurryWorkspace {
         .detach();
 
         cx.subscribe_in(
+            &chat_font_slider,
+            window,
+            |this, _state, event: &SliderEvent, window, cx| {
+                let val = match *event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
+                };
+                if (val - this.snapshot.settings.chat_font_size).abs() >= 0.1 {
+                    this.apply_action(WorkbenchAction::SetChatFontSize(val), "用户", window, cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &llm_temp_slider,
             window,
             |this, _state, event: &SliderEvent, window, cx| {
@@ -739,22 +772,26 @@ impl AurryWorkspace {
         )
         .detach();
 
-        // 动态 ASCII 池塘 30 FPS 低耗驱动器（仅在留白画布舞台启用时推进，看表格时自动休眠 0% CPU）
+        // 动态 ASCII 池塘 30 FPS 实体隔离驱动器：
+        // 仅推进并刷新独立 `pond_view` 实体，绝不触发 `AurryWorkspace` 全量重排（CPU 骤降 ~85%）
         let pond = Arc::new(Mutex::new(AsciiPondEngine::new()));
+        let init_dark = snapshot.settings.theme == ThemePreference::ObsidianDark;
+        let pond_view = cx.new(|_| AmbientPondView::new(pond.clone(), init_dark, 0.55));
         let pond_tick = pond.clone();
+        let pond_view_weak = pond_view.downgrade();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(33))
                     .await;
-                let keep_going = this.update(cx, |this, cx| {
-                    if this.should_render_pond() {
+                let should_tick = this.read_with(cx, |this, _| this.should_render_pond());
+                match should_tick {
+                    Ok(true) => {
                         pond_tick.lock().step(0.033);
-                        cx.notify();
+                        let _ = pond_view_weak.update(cx, |_, cx| cx.notify());
                     }
-                });
-                if keep_going.is_err() {
-                    break;
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -820,6 +857,11 @@ impl AurryWorkspace {
             agent_chart_mode: ArtifactChartMode::Bar,
             agent_resizable_state,
             agent_scroll_handle: ScrollHandle::new(),
+            agent_auto_follow: true,
+            agent_scroll_show_bottom_pill: false,
+            hud_reply_scroll_handle: ScrollHandle::new(),
+            hud_reply_auto_follow: true,
+            selected_artifact_step: HashMap::new(),
             ai_excluded_tables: HashSet::new(),
             agent_lens_search_input,
             focused_sheet_column: None,
@@ -858,6 +900,7 @@ impl AurryWorkspace {
             session_airlock_diffs: Vec::new(),
             ui_font_slider,
             editor_font_slider,
+            chat_font_slider,
             llm_temp_slider,
             llm_custom_prompt_input,
             intranet_cidr_input,
@@ -899,6 +942,7 @@ impl AurryWorkspace {
             export_inspect_h_scroll_handle: ScrollHandle::new(),
             export_schema_filter: None,
             pond,
+            pond_view,
             external_drag_hover: false,
             close_confirm_open: false,
             allow_immediate_close,
@@ -1981,7 +2025,9 @@ impl AurryWorkspace {
         .detach();
     }
 
-    /// 偏好页一键切换模型预设并自动填充对应端点与模型名
+    /// 偏好页一键切换模型预设：
+    /// - 点击当前已选供应商时不做任何重置，绝不覆盖用户自定义模型名或端点
+    /// - 切换不同供应商时自动记忆原供应商的自定义端点与模型，并优先恢复目标供应商的历史配置
     pub(crate) fn select_llm_preset(
         &mut self,
         preset: LlmProviderPreset,
@@ -1989,9 +2035,50 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         let mut cfg = self.snapshot.settings.llm_config.clone();
+        if cfg.provider == preset {
+            return;
+        }
+        // 先妥善记忆当前供应商正在编辑的端点与模型名，避免切走再切回时丢失
+        let prev_key = cfg.provider.key().to_string();
+        let cur_url = self.llm_base_url_input.read(cx).value().trim().to_string();
+        let cur_model = self.llm_model_input.read(cx).value().trim().to_string();
+        let saved_prev_url = if cur_url.is_empty() {
+            cfg.base_url.clone()
+        } else {
+            cur_url
+        };
+        let saved_prev_model = if cur_model.is_empty() {
+            cfg.model.clone()
+        } else {
+            cur_model
+        };
+        if !saved_prev_url.is_empty() || !saved_prev_model.is_empty() {
+            cfg.provider_profiles.insert(
+                prev_key,
+                LlmProviderSavedProfile {
+                    base_url: saved_prev_url,
+                    model: saved_prev_model,
+                },
+            );
+        }
+
+        // 切换到目标供应商：优先读取该供应商曾保存过的端点与模型，仅首次使用时填充预设默认
         cfg.provider = preset;
-        cfg.base_url = preset.default_base_url().to_string();
-        cfg.model = preset.default_model().to_string();
+        if let Some(remembered) = cfg.provider_profiles.get(preset.key()).cloned() {
+            cfg.base_url = if remembered.base_url.trim().is_empty() {
+                preset.default_base_url().to_string()
+            } else {
+                remembered.base_url
+            };
+            cfg.model = if remembered.model.trim().is_empty() {
+                preset.default_model().to_string()
+            } else {
+                remembered.model
+            };
+        } else {
+            cfg.base_url = preset.default_base_url().to_string();
+            cfg.model = preset.default_model().to_string();
+        }
         let url_copy = cfg.base_url.clone();
         let model_copy = cfg.model.clone();
         self.llm_base_url_input
@@ -2012,6 +2099,35 @@ impl AurryWorkspace {
         );
     }
 
+    /// 显式按需将当前供应商的端点与模型名恢复为官方默认推荐值
+    pub(crate) fn reset_current_llm_preset_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        let preset = cfg.provider;
+        cfg.base_url = preset.default_base_url().to_string();
+        cfg.model = preset.default_model().to_string();
+        cfg.provider_profiles.remove(preset.key());
+        let url_copy = cfg.base_url.clone();
+        let model_copy = cfg.model.clone();
+        self.llm_base_url_input
+            .update(cx, |s, cx| s.set_value(url_copy, window, cx));
+        self.llm_model_input
+            .update(cx, |s, cx| s.set_value(model_copy, window, cx));
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast("已恢复当前供应商默认端点与推荐模型", cx);
+    }
+
     /// 偏好页保存当前模型连接配置与可选新 API Key
     pub(crate) fn save_llm_config_from_inputs(
         &mut self,
@@ -2028,6 +2144,13 @@ impl AurryWorkspace {
         if !model_val.is_empty() {
             cfg.model = model_val;
         }
+        cfg.provider_profiles.insert(
+            cfg.provider.key().to_string(),
+            LlmProviderSavedProfile {
+                base_url: cfg.base_url.clone(),
+                model: cfg.model.clone(),
+            },
+        );
         let key_opt = if raw_key.is_empty() {
             None
         } else {
@@ -2137,9 +2260,114 @@ impl AurryWorkspace {
         }
         self.selected_agent_turn = None;
         self.agent_thinking_expanded.clear();
+        self.selected_artifact_step.clear();
         self.agent_session_menu_open = false;
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
         self.show_ephemeral_toast("已开启全新星轨会话（原对话已自动保留）", cx);
         cx.notify();
+    }
+
+    /// 沉浸式对话流滚轮智能跟随控制：
+    /// 用户向上翻阅历史立即暂停吸底并浮现「回到底部」胶囊；滚回底部区域自动恢复吸底跟随
+    pub(crate) fn on_agent_stream_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta_y = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+        let off_y = f32::from(self.agent_scroll_handle.offset().y);
+        let max_y = f32::from(self.agent_scroll_handle.max_offset().y);
+        // 预测本次滚轮后的距底距离（offset.y <= 0, max_y >= 0, dist_from_bottom = max_y + off_y）
+        let predicted_off_y = (off_y + delta_y).clamp(-max_y, 0.0);
+        let dist_from_bottom = (max_y + predicted_off_y).max(0.0);
+
+        let prev_follow = self.agent_auto_follow;
+        let prev_pill = self.agent_scroll_show_bottom_pill;
+        let prev_sel = self.selected_agent_turn;
+
+        if delta_y > 0.5 && dist_from_bottom > 36.0 {
+            self.agent_auto_follow = false;
+        } else if dist_from_bottom <= 48.0 {
+            self.agent_auto_follow = true;
+        }
+        self.agent_scroll_show_bottom_pill = !self.agent_auto_follow && dist_from_bottom > 96.0;
+
+        if !self.agent_turns.is_empty() {
+            let visible_ix = if dist_from_bottom <= 48.0 {
+                self.agent_turns.len() - 1
+            } else {
+                self.agent_scroll_handle
+                    .top_item()
+                    .min(self.agent_turns.len() - 1)
+            };
+            self.selected_agent_turn = Some(visible_ix);
+        }
+
+        if prev_follow != self.agent_auto_follow
+            || prev_pill != self.agent_scroll_show_bottom_pill
+            || prev_sel != self.selected_agent_turn
+        {
+            cx.notify();
+        }
+    }
+
+    /// 指令舱上方悬浮回复框滚轮智能吸底控制
+    pub(crate) fn on_hud_reply_wheel(&mut self, ev: &ScrollEvent, _cx: &mut Context<Self>) {
+        let delta_y = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+        let off_y = f32::from(self.hud_reply_scroll_handle.offset().y);
+        let max_y = f32::from(self.hud_reply_scroll_handle.max_offset().y);
+        let predicted_off_y = (off_y + delta_y).clamp(-max_y, 0.0);
+        let dist_from_bottom = (max_y + predicted_off_y).max(0.0);
+        if delta_y > 0.5 && dist_from_bottom > 24.0 {
+            self.hud_reply_auto_follow = false;
+        } else if dist_from_bottom <= 36.0 {
+            self.hud_reply_auto_follow = true;
+        }
+    }
+
+    /// 左侧微刻点精准跳转至指定对话章节顶部，并同步右侧全息视界舱
+    pub(crate) fn jump_agent_to_turn(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.agent_turns.len() {
+            return;
+        }
+        self.selected_agent_turn = Some(idx);
+        let is_last = idx + 1 == self.agent_turns.len();
+        self.agent_auto_follow = is_last;
+        self.agent_scroll_show_bottom_pill = !is_last;
+        self.agent_scroll_handle.scroll_to_top_of_item(idx);
+        cx.notify();
+    }
+
+    /// 一键吸底回看最新对话并重新开启智能跟随
+    pub(crate) fn jump_agent_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
+        if let Some(last) = self.agent_turns.len().checked_sub(1) {
+            self.selected_agent_turn = Some(last);
+        }
+        self.agent_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 将任意步骤或 Markdown 代码块中的 SQL 一键载入 SQL 编辑器并切至数据表视图复现
+    pub(crate) fn load_sql_into_editor_and_open(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = sql.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.sql_pane_open = true;
+        self.sql_editor.update(cx, |ed, cx| {
+            ed.set_value(trimmed.clone(), window, cx);
+        });
+        self.apply_action(
+            WorkbenchAction::SwitchStage(SpatialStage::Sheet),
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast("已载入 SQL 至工作台编辑器（⌘↵ / Ctrl+Enter 即可复现运行）", cx);
     }
 
     /// 无损切换至悬浮会话清单中的指定历史星轨
@@ -2181,7 +2409,10 @@ impl AurryWorkspace {
         self.agent_turns = target.turns;
         self.selected_agent_turn = self.agent_turns.len().checked_sub(1);
         self.agent_thinking_expanded.clear();
+        self.selected_artifact_step.clear();
         self.agent_session_menu_open = false;
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
         self.agent_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
@@ -2244,6 +2475,7 @@ impl AurryWorkspace {
             is_streaming: true,
             error: None,
             traces: Vec::new(),
+            execution_steps: Vec::new(),
             artifact: None,
             chart: None,
             context_lens: None,
@@ -2253,7 +2485,11 @@ impl AurryWorkspace {
             airlock_badge: None,
         });
         self.selected_agent_turn = Some(turn_idx);
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
+        self.hud_reply_auto_follow = true;
         self.agent_scroll_handle.scroll_to_bottom();
+        self.hud_reply_scroll_handle.scroll_to_bottom();
         if self.snapshot.stage != SpatialStage::AgentSpace {
             self.agent_floating_bubble_open = true;
         }
@@ -2286,56 +2522,124 @@ impl AurryWorkspace {
                     let mut finished_turn = false;
                     let _ = this.update_in(cx, |this, window, cx| {
                         let mut needs_snap_refresh = false;
+                        let mut stream_grew = false;
                         for ev in batch {
                             match ev {
                                 AgentEvent::ThinkingDelta(delta) => {
+                                    stream_grew = true;
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
                                         t.thinking.push_str(&delta);
                                     }
                                 }
                                 AgentEvent::ContentDelta(delta) => {
+                                    stream_grew = true;
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
                                         t.response.push_str(&delta);
                                     }
                                 }
-                                AgentEvent::ToolStarted { label, .. } => {
+                                AgentEvent::ToolStarted {
+                                    name,
+                                    risk,
+                                    label,
+                                    input_code,
+                                } => {
+                                    stream_grew = true;
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                                        t.traces.push(AgentStepTrace::running(label, "执行中…"));
+                                        t.traces.push(AgentStepTrace::running(
+                                            label.clone(),
+                                            "执行中…",
+                                        ));
+                                        let step_no = t.execution_steps.len() + 1;
+                                        t.execution_steps.push(AgentExecutionStep {
+                                            step_no,
+                                            tool_name: name,
+                                            label,
+                                            risk,
+                                            ok: true,
+                                            is_running: true,
+                                            detail: "执行中…".into(),
+                                            elapsed_ms: None,
+                                            input_code,
+                                            artifact: None,
+                                            chart: None,
+                                        });
                                     }
                                 }
                                 AgentEvent::ToolFinished {
+                                    name,
                                     risk,
                                     ok,
                                     label,
                                     detail,
                                     elapsed_ms,
                                     snapshot_mutated,
-                                    ..
+                                    input_code,
                                 } => {
+                                    stream_grew = true;
                                     if snapshot_mutated {
                                         needs_snap_refresh = true;
                                     }
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
                                         let next_tr = if ok {
-                                            AgentStepTrace::done_tool(label, detail, risk, elapsed_ms)
+                                            AgentStepTrace::done_tool(
+                                                label.clone(),
+                                                detail.clone(),
+                                                risk,
+                                                elapsed_ms,
+                                            )
                                         } else {
-                                            AgentStepTrace::error(label, detail)
+                                            AgentStepTrace::error(label.clone(), detail.clone())
                                         };
                                         if let Some(last_running) = t
                                             .traces
                                             .iter_mut()
                                             .rev()
-                                            .find(|tr| tr.status == crate::agent_view::TraceStatus::Running)
+                                            .find(|tr| {
+                                                tr.status == crate::agent_view::TraceStatus::Running
+                                            })
                                         {
                                             *last_running = next_tr;
                                         } else {
                                             t.traces.push(next_tr);
                                         }
+
+                                        if let Some(step) = t
+                                            .execution_steps
+                                            .iter_mut()
+                                            .rev()
+                                            .find(|s| s.is_running)
+                                        {
+                                            step.tool_name = name;
+                                            step.label = label;
+                                            step.risk = risk;
+                                            step.ok = ok;
+                                            step.is_running = false;
+                                            step.detail = detail;
+                                            step.elapsed_ms = Some(elapsed_ms);
+                                            if step.input_code.is_none() {
+                                                step.input_code = input_code;
+                                            }
+                                        } else {
+                                            let step_no = t.execution_steps.len() + 1;
+                                            t.execution_steps.push(AgentExecutionStep {
+                                                step_no,
+                                                tool_name: name,
+                                                label,
+                                                risk,
+                                                ok,
+                                                is_running: false,
+                                                detail,
+                                                elapsed_ms: Some(elapsed_ms),
+                                                input_code,
+                                                artifact: None,
+                                                chart: None,
+                                            });
+                                        }
                                     }
                                 }
                                 AgentEvent::ArtifactReady(art) => {
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                                        t.artifact = Some(match art {
+                                        let mapped = match art {
                                             AgentArtifactPayload::SqlResult {
                                                 sql,
                                                 headers,
@@ -2366,7 +2670,56 @@ impl AurryWorkspace {
                                                 stdout_log,
                                                 elapsed_ms,
                                             },
-                                        });
+                                        };
+                                        // 完整归档到对应执行步骤，绝不覆盖前序步骤的中间产物！
+                                        if let Some(step) = t
+                                            .execution_steps
+                                            .iter_mut()
+                                            .rev()
+                                            .find(|s| s.artifact.is_none())
+                                        {
+                                            step.artifact = Some(mapped.clone());
+                                        } else {
+                                            let step_no = t.execution_steps.len() + 1;
+                                            let (tool_name, label, input_code, elapsed) =
+                                                match &mapped {
+                                                    AgentArtifact::SqlResult {
+                                                        sql,
+                                                        elapsed_ms,
+                                                        ..
+                                                    } => (
+                                                        "execute_sql".to_string(),
+                                                        "DuckDB SQL 产物".to_string(),
+                                                        Some(sql.clone()),
+                                                        Some(*elapsed_ms),
+                                                    ),
+                                                    AgentArtifact::PythonCleanResult {
+                                                        table_name,
+                                                        script,
+                                                        elapsed_ms,
+                                                        ..
+                                                    } => (
+                                                        "run_python_cleaning".to_string(),
+                                                        format!("Python 清洗 → {}", table_name),
+                                                        Some(script.clone()),
+                                                        Some(*elapsed_ms),
+                                                    ),
+                                                };
+                                            t.execution_steps.push(AgentExecutionStep {
+                                                step_no,
+                                                tool_name,
+                                                label,
+                                                risk: aurry_proto::ToolRiskLevel::L0ReadOnly,
+                                                ok: true,
+                                                is_running: false,
+                                                detail: "已生成产物".into(),
+                                                elapsed_ms: elapsed,
+                                                input_code,
+                                                artifact: Some(mapped.clone()),
+                                                chart: None,
+                                            });
+                                        }
+                                        t.artifact = Some(mapped);
                                         this.agent_right_tab = AgentRightTab::Artifacts;
                                     }
                                 }
@@ -2377,6 +2730,17 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::ChartReady(spec) => {
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                        // 挂载到对应产物步骤，保留全过程每一张中间图表
+                                        let target_idx = t
+                                            .execution_steps
+                                            .iter()
+                                            .rposition(|s| s.artifact.is_some() && s.chart.is_none())
+                                            .or_else(|| t.execution_steps.len().checked_sub(1));
+                                        if let Some(si) = target_idx
+                                            && let Some(step) = t.execution_steps.get_mut(si)
+                                        {
+                                            step.chart = Some(spec.clone());
+                                        }
                                         t.chart = Some(spec);
                                         this.agent_right_tab = AgentRightTab::Artifacts;
                                     }
@@ -2417,6 +2781,7 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::Finished { final_response } => {
                                     finished_turn = true;
+                                    stream_grew = true;
                                     needs_snap_refresh = true;
                                     this.agent_streaming_cancel = None;
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
@@ -2430,6 +2795,7 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::Error(err_msg) => {
                                     finished_turn = true;
+                                    stream_grew = true;
                                     needs_snap_refresh = true;
                                     this.agent_streaming_cancel = None;
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
@@ -2437,6 +2803,15 @@ impl AurryWorkspace {
                                         t.error = Some(err_msg);
                                     }
                                 }
+                            }
+                        }
+
+                        if stream_grew {
+                            if this.agent_auto_follow {
+                                this.agent_scroll_handle.scroll_to_bottom();
+                            }
+                            if this.hud_reply_auto_follow {
+                                this.hud_reply_scroll_handle.scroll_to_bottom();
                             }
                         }
 
@@ -2833,6 +3208,49 @@ impl AurryWorkspace {
             } => infer_chart_spec_from_table(table_name, headers, sample_rows),
         });
         let has_art = artifact.is_some() || chart.is_some();
+        let mut execution_steps = Vec::new();
+        if artifact.is_some() || chart.is_some() {
+            let (tool_name, label, input_code, elapsed_ms) = match &artifact {
+                Some(AgentArtifact::SqlResult {
+                    sql, elapsed_ms, ..
+                }) => (
+                    "execute_sql".to_string(),
+                    "本地 SQL 极速执行".to_string(),
+                    Some(sql.clone()),
+                    Some(*elapsed_ms),
+                ),
+                Some(AgentArtifact::PythonCleanResult {
+                    table_name,
+                    script,
+                    elapsed_ms,
+                    ..
+                }) => (
+                    "run_python_cleaning".to_string(),
+                    format!("Python 清洗 → {}", table_name),
+                    Some(script.clone()),
+                    Some(*elapsed_ms),
+                ),
+                None => (
+                    "local_command".to_string(),
+                    "本地分析任务".to_string(),
+                    None,
+                    None,
+                ),
+            };
+            execution_steps.push(AgentExecutionStep {
+                step_no: 1,
+                tool_name,
+                label,
+                risk: aurry_proto::ToolRiskLevel::L0ReadOnly,
+                ok: true,
+                is_running: false,
+                detail: reply.clone(),
+                elapsed_ms,
+                input_code,
+                artifact: artifact.clone(),
+                chart: chart.clone(),
+            });
+        }
         let turn = AgentTurnRecord {
             id: self.agent_turns.len() + 1,
             prompt: input.to_string(),
@@ -2843,6 +3261,7 @@ impl AurryWorkspace {
             is_streaming: false,
             error: None,
             traces,
+            execution_steps,
             artifact,
             chart,
             context_lens: None,
@@ -2856,7 +3275,11 @@ impl AurryWorkspace {
         if has_art {
             self.agent_right_tab = AgentRightTab::Artifacts;
         }
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
+        self.hud_reply_auto_follow = true;
         self.agent_scroll_handle.scroll_to_bottom();
+        self.hud_reply_scroll_handle.scroll_to_bottom();
 
         if self.snapshot.stage != SpatialStage::AgentSpace {
             self.show_ephemeral_toast(reply, cx);

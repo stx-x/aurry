@@ -13,7 +13,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::ascii_pond::render_ambient_pond_layer;
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sheet_view::ROW_NUM_GUTTER_WIDTH;
 use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
@@ -1146,7 +1146,7 @@ impl AurryWorkspace {
         session: &ImportSession,
         pal: InkPalette,
         ts: TypeScale,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pond_on = self.snapshot.settings.ambient_pond_enabled;
         div()
@@ -1154,10 +1154,11 @@ impl AurryWorkspace {
             .relative()
             .overflow_hidden()
             .when(pond_on, |el| {
-                el.child(render_ambient_pond_layer(
-                    self.pond.clone(),
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
                     pal.is_dark,
                     0.35,
+                    cx,
                 ))
             })
             .child(

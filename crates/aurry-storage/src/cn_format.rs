@@ -155,7 +155,60 @@ pub fn matches_pinyin_query(
     if q.is_empty() {
         return true;
     }
-    display.to_lowercase().contains(&q) || initials.contains(&q) || full_pinyin.contains(&q)
+    let disp_lower = display.to_lowercase();
+    if disp_lower.contains(&q) || initials.contains(&q) || full_pinyin.contains(&q) {
+        return true;
+    }
+    // 兜底：若调用方未预计算拼音且查询含 ASCII 字母数字，按需实时提取首字母/全拼匹配
+    if initials.is_empty() && full_pinyin.is_empty() && q.chars().any(|c| c.is_ascii_alphabetic()) {
+        return matches_pinyin_text(display, &q);
+    }
+    false
+}
+
+/// 零配置中文 + 拼音首字母 + 全拼搜索匹配（支持空格分词多条件与紧凑连续输入）
+pub fn matches_pinyin_text(display: &str, raw_query: &str) -> bool {
+    let trimmed = raw_query.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let disp_lower = display.to_lowercase();
+    if disp_lower.contains(&trimmed) {
+        return true;
+    }
+    let compact_q: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .collect();
+    if compact_q.is_empty() {
+        return true;
+    }
+
+    let need_pinyin = trimmed.chars().any(|c| c.is_ascii_alphabetic()) && has_cjk(display);
+    let init = if need_pinyin {
+        pinyin_initials(display)
+    } else {
+        String::new()
+    };
+    let full = if need_pinyin {
+        pinyin_full(display)
+    } else {
+        String::new()
+    };
+
+    if need_pinyin && (init.contains(&compact_q) || full.contains(&compact_q)) {
+        return true;
+    }
+
+    // 多词空格联合检索（例如 "cw tz" 命中 "财务核查_业务台账"）
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() > 1 {
+        return tokens.iter().all(|tok| {
+            disp_lower.contains(tok)
+                || (need_pinyin && (init.contains(tok) || full.contains(tok)))
+        });
+    }
+    false
 }
 
 /// 计算单行视觉字符宽度（中文宽字符计 2，ASCII 计 1），用于自适应列宽估算
@@ -343,4 +396,21 @@ pub fn soften_secret_preview(raw: &str) -> String {
     }
     let prefix: String = chars.iter().take(4).collect();
     format!("{}··", prefix)
+}
+
+#[cfg(test)]
+mod pinyin_search_tests {
+    use super::*;
+
+    #[test]
+    fn table_search_supports_pinyin_initials_full_and_multi_token() {
+        assert!(matches_pinyin_text("2026补贴发放台账", "btff"));
+        assert!(matches_pinyin_text("2026补贴发放台账", "butiefafang"));
+        assert!(matches_pinyin_text("2026补贴发放台账", "2026 bt"));
+        assert!(matches_pinyin_text("财务核查_业务台账", "cw tz"));
+        assert!(matches_pinyin_text("涉密人员名单", "SMRY"));
+        assert!(!matches_pinyin_text("涉密人员名单", "caiwu"));
+        // 兼容 matches_pinyin_query 空预计算兜底
+        assert!(matches_pinyin_query("专项审计台账", "", "", "zxsj"));
+    }
 }
