@@ -77,29 +77,41 @@ pub enum SecurityPosture {
 impl SecurityPosture {
     pub fn badge_label(&self) -> &'static str {
         match self {
-            Self::PublicAirlock => "脱敏保护",
+            Self::PublicAirlock => "零真值脱敏",
             Self::TrustedIntranet => "内网直连",
-            Self::OfflineAirgap => "纯离线熔断",
+            Self::OfflineAirgap => "离线熔断",
         }
     }
 }
 
-/// 器物主题模式
+/// 视觉主题模式（极地钛白 vs 深空黑曜）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreference {
-    /// 宣纸浅色
+    /// 极地钛白（冷调精密浅色）
     PaperLight,
-    /// 曜石深色
+    /// 深空黑曜（精密仪器深色，默认）
     ObsidianDark,
 }
 
-/// 字号呼吸档位
+/// 字号比例档位
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FontScale {
-    /// 标准档
+    /// 标准精密档
     Standard,
-    /// 舒展大字档（护眼 / 审阅）
+    /// 舒展审阅档
     Relaxed,
+}
+
+/// 数据库表展示三态模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FolioViewMode {
+    /// 单一表名：高密度多列矩阵名录
+    CompactIndex,
+    /// 表名 + 表头 + 3 行示例数据：横向样本透视切片
+    SampleStrip,
+    /// 升级版建筑感矩阵卡片（默认）
+    #[default]
+    MatrixCard,
 }
 
 /// 表引用坐标（精准绑定 Catalog + Schema + Name）
@@ -127,26 +139,31 @@ impl TableRef {
     }
 }
 
-/// 全屏册页画卷中单张表卡片的展示快照（含前 3 行 × 3 列微缩真表剪影）
+/// 全屏空间单张表的展示快照（同时支撑名录态、样本透视态、矩阵卡片态）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolioTableCard {
     pub table_ref: TableRef,
     pub row_count: u64,
     pub column_count: usize,
+    pub numeric_col_count: usize,
+    pub temporal_col_count: usize,
+    pub text_col_count: usize,
     pub has_secret_columns: bool,
-    /// 微缩真表剪影列头（最多前 3 列）
+    /// 预览列头（最多前 6 列，供样本透视态完整呈现，卡片态取前 3 列）
     pub preview_headers: Vec<String>,
-    /// 微缩真表剪影列是否为数值右对齐
+    /// 预览列短类型标签（如 `INT` / `DEC` / `DATE` / `TXT`）
+    pub preview_types: Vec<String>,
+    /// 预览列是否为数值右对齐
     pub preview_numeric: Vec<bool>,
-    /// 微缩真表剪影列是否为涉密柔化列
+    /// 预览列是否为涉密列
     pub preview_secret: Vec<bool>,
-    /// 微缩真表剪影行（最多前 3 行，涉密值已柔化如 `王··`）
+    /// 前 3 行真实样本数据（涉密值自动柔化）
     pub preview_rows: Vec<Vec<String>>,
-    /// 身世来历小注（如“来自《3月台账.xls》”）
+    /// 数据来源标记
     pub provenance: Option<String>,
 }
 
-/// Schema 分区摘要（用于无框墨迹索引带）
+/// Schema 分区摘要
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaSection {
     pub catalog: String,
@@ -167,7 +184,7 @@ impl SchemaSection {
     }
 }
 
-/// 全屏数据账册列元数据
+/// 数据表列元数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SheetColumn {
     pub name: String,
@@ -177,18 +194,28 @@ pub struct SheetColumn {
 }
 
 impl SheetColumn {
+    pub fn is_temporal(&self) -> bool {
+        let u = self.data_type.to_ascii_uppercase();
+        u.contains("DATE") || u.contains("TIME") || u.contains("INTERVAL")
+    }
+
     pub fn short_type_badge(&self) -> &'static str {
         let u = self.data_type.to_ascii_uppercase();
-        if u.contains("DECIMAL") || u.contains("NUMERIC") || u.contains("DOUBLE") || u.contains("FLOAT") || u.contains("REAL") {
-            "DEC"
+        if u.contains("DECIMAL")
+            || u.contains("NUMERIC")
+            || u.contains("DOUBLE")
+            || u.contains("FLOAT")
+            || u.contains("REAL")
+        {
+            "小数"
         } else if u.contains("INT") {
-            "INT"
+            "整数"
         } else if u.contains("BOOL") {
-            "BOOL"
+            "布尔"
         } else if u.contains("DATE") || u.contains("TIME") {
-            "DATE"
+            "日期"
         } else {
-            "TXT"
+            "文本"
         }
     }
 }
@@ -201,7 +228,15 @@ pub struct SortState {
     pub pinyin_collation: bool,
 }
 
-/// 全屏数据账册滑动窗口结果（支持百万行虚拟滚动按需拉取）
+/// 单列漏斗筛选条件快照
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveColumnFilter {
+    pub column: String,
+    pub raw_expr: String,
+    pub display_chip: String,
+}
+
+/// 全屏数据表滑动窗口结果（支持百万行虚拟滚动按需拉取与 Shift 多重排序）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SheetPage {
     pub sql: String,
@@ -211,7 +246,129 @@ pub struct SheetPage {
     pub total_rows: u64,
     pub offset: u64,
     pub elapsed_ms: u64,
-    pub sort_state: Option<SortState>,
+    /// 按优先级排列的当前排序规则（单列排序为 1 项，Shift+点击可叠加多项）
+    pub sort_states: Vec<SortState>,
+    pub active_filters: Vec<ActiveColumnFilter>,
+}
+
+/// 列画像与分布统计类别（双击表头右侧抽屉专用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnProfileKind {
+    Numeric,
+    Temporal,
+    Categorical,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NumericProfileMetrics {
+    pub min: f64,
+    pub p25: f64,
+    pub median: f64,
+    pub mean: f64,
+    pub p75: f64,
+    pub max: f64,
+    pub std_dev: f64,
+    pub sum: f64,
+}
+
+/// 日期/时间列分布统计的时间粒度（支持自动判别与手动按年/季/月/周/日/时切换）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TemporalGranularity {
+    #[default]
+    Auto,
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+}
+
+impl TemporalGranularity {
+    pub const ALL_CHOICES: [Self; 7] = [
+        Self::Auto,
+        Self::Year,
+        Self::Quarter,
+        Self::Month,
+        Self::Week,
+        Self::Day,
+        Self::Hour,
+    ];
+
+    pub fn short_label_cn(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Year => "年",
+            Self::Quarter => "季",
+            Self::Month => "月",
+            Self::Week => "周",
+            Self::Day => "日",
+            Self::Hour => "时",
+        }
+    }
+
+    pub fn unit_cn(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Year => "年",
+            Self::Quarter => "季度",
+            Self::Month => "个月",
+            Self::Week => "周",
+            Self::Day => "天",
+            Self::Hour => "小时",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemporalProfileMetrics {
+    pub min_val: String,
+    pub max_val: String,
+    pub requested_granularity: TemporalGranularity,
+    pub active_granularity: TemporalGranularity,
+    pub span_human: String,
+    pub period_count: u64,
+    pub peak_label: String,
+    pub peak_count: u64,
+    /// 周一(0) ~ 周日(6) 分布行数（周内节律）
+    pub weekday_counts: [u64; 7],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextLengthMetrics {
+    pub min_chars: usize,
+    pub max_chars: usize,
+    pub avg_chars: f64,
+}
+
+/// 直方图分桶或高频值条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistributionBucket {
+    pub label: String,
+    pub detail: String,
+    pub count: u64,
+    pub share: f64,
+    /// 可选直筛表达式（点击该时段/高频条目即可一键筛选表格）
+    #[serde(default)]
+    pub filter_expr: Option<String>,
+}
+
+/// 双击表头生成的单列全景统计与分布画像
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnProfile {
+    pub column_name: String,
+    pub data_type: String,
+    pub kind: ColumnProfileKind,
+    pub sensitivity: SensitivityLevel,
+    pub total_rows: u64,
+    pub non_null_count: u64,
+    pub null_count: u64,
+    pub distinct_count: u64,
+    pub numeric: Option<NumericProfileMetrics>,
+    pub temporal: Option<TemporalProfileMetrics>,
+    pub text_len: Option<TextLengthMetrics>,
+    pub buckets: Vec<DistributionBucket>,
+    pub elapsed_ms: u64,
 }
 
 /// 数据修改（UPDATE / DELETE）原地预演单格差异
@@ -277,24 +434,532 @@ pub struct RecentUserDb {
     pub last_opened_ts: i64,
 }
 
-/// 运行账本（统一审计与活动日志）条目
+/// 专供后续大模型 / Agent 感知上下文的底层结构化遥测日志分类（对人类 UI 不可见）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LedgerCategory {
-    DataChange,
-    AiAction,
-    SecurityAirlock,
-    Anomaly,
+pub enum AgentTelemetryKind {
+    WorkspaceLifecycle,
+    TableFocus,
+    SqlExecution,
+    SqlError,
+    FilterOrSort,
+    MutationAirlock,
+    SecurityPosture,
+    AgentInteraction,
 }
 
+/// 底层 Agent 专属黑匣子日志条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LedgerEntry {
+pub struct AgentTelemetryEntry {
     pub id: i64,
     pub ts: i64,
-    pub category: LedgerCategory,
+    pub kind: AgentTelemetryKind,
     pub actor: String,
+    pub workspace_key: String,
+    pub active_table: Option<String>,
     pub summary: String,
-    pub detail: Option<String>,
-    pub sha256_chain: String,
+    pub sql_or_payload: Option<String>,
+    pub error_detail: Option<String>,
+    pub row_count: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
+fn default_ui_font_size() -> f32 {
+    13.0
+}
+
+fn default_editor_font_family() -> String {
+    "Cascadia Mono".to_string()
+}
+
+fn default_editor_font_size() -> f32 {
+    13.5
+}
+
+fn default_ambient_pond() -> bool {
+    true
+}
+
+// ===== M4：AI 模型引擎、四道涉密铁闸、业务记忆与个人口令协议 =====
+
+/// 内置主流模型供应商预设（覆盖国产旗舰、本机/政务内网私有部署与海外模型）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LlmProviderPreset {
+    #[default]
+    DeepSeek,
+    Qwen,
+    Zhipu,
+    Kimi,
+    Doubao,
+    Ollama,
+    IntranetVllm,
+    Anthropic,
+    Gemini,
+    OpenAi,
+    CustomOpenAi,
+}
+
+/// 底层线缆流式协议形态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmWireFormat {
+    /// OpenAI Chat Completions 兼容协议（支持 DeepSeek-R1 `reasoning_content` 工具回放）
+    OpenAiCompat,
+    /// Anthropic Messages 原生流式协议
+    Anthropic,
+    /// Google Gemini GenerateContent 原生流式协议
+    Gemini,
+}
+
+impl LlmProviderPreset {
+    pub const ALL: [Self; 11] = [
+        Self::DeepSeek,
+        Self::Qwen,
+        Self::Zhipu,
+        Self::Kimi,
+        Self::Doubao,
+        Self::Ollama,
+        Self::IntranetVllm,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenAi,
+        Self::CustomOpenAi,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::Qwen => "qwen",
+            Self::Zhipu => "zhipu",
+            Self::Kimi => "kimi",
+            Self::Doubao => "doubao",
+            Self::Ollama => "ollama",
+            Self::IntranetVllm => "intranet_vllm",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenAi => "openai",
+            Self::CustomOpenAi => "custom",
+        }
+    }
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Qwen => "通义千问",
+            Self::Zhipu => "智谱 GLM",
+            Self::Kimi => "Kimi",
+            Self::Doubao => "豆包",
+            Self::Ollama => "本地 Ollama",
+            Self::IntranetVllm => "内网 vLLM",
+            Self::Anthropic => "Claude",
+            Self::Gemini => "Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::CustomOpenAi => "自定义接口",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::Qwen => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Self::Zhipu => "https://open.bigmodel.cn/api/paas/v4",
+            Self::Kimi => "https://api.moonshot.cn/v1",
+            Self::Doubao => "https://ark.cn-beijing.volces.com/api/v3",
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::IntranetVllm => "http://10.0.0.10:8000/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::CustomOpenAi => "http://127.0.0.1:8080/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek-chat",
+            Self::Qwen => "qwen-plus",
+            Self::Zhipu => "glm-4-plus",
+            Self::Kimi => "moonshot-v1-32k",
+            Self::Doubao => "doubao-pro-32k",
+            Self::Ollama => "qwen2.5:14b",
+            Self::IntranetVllm => "deepseek-r1-32b",
+            Self::Anthropic => "claude-sonnet-4-20250514",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::OpenAi => "gpt-4.1-mini",
+            Self::CustomOpenAi => "default",
+        }
+    }
+
+    pub fn wire_format(self) -> LlmWireFormat {
+        match self {
+            Self::Anthropic => LlmWireFormat::Anthropic,
+            Self::Gemini => LlmWireFormat::Gemini,
+            _ => LlmWireFormat::OpenAiCompat,
+        }
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        !matches!(self, Self::Ollama | Self::IntranetVllm | Self::CustomOpenAi)
+    }
+
+    pub fn is_local_or_intranet(self) -> bool {
+        matches!(self, Self::Ollama | Self::IntranetVllm)
+    }
+}
+
+fn default_llm_temperature() -> f32 {
+    0.15
+}
+
+fn default_llm_max_steps() -> usize {
+    6
+}
+
+fn default_llm_max_output_tokens() -> u32 {
+    4096
+}
+
+fn default_context_table_limit() -> usize {
+    16
+}
+
+fn default_auto_ai_suggestions() -> bool {
+    true
+}
+
+fn default_intranet_cidrs() -> Vec<String> {
+    vec![
+        "127.0.0.0/8".to_string(),
+        "10.0.0.0/8".to_string(),
+        "172.16.0.0/12".to_string(),
+        "192.168.0.0/16".to_string(),
+    ]
+}
+
+/// 大模型深度思考强度（自动映射至 OpenAI reasoning_effort / Claude thinking / Gemini thinkingConfig / DeepSeek-R1）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Low => "轻量",
+            Self::Medium => "均衡",
+            Self::High => "深度",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Off => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Off,
+        }
+    }
+
+    pub fn openai_str(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+
+    pub fn anthropic_budget_tokens(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(2048),
+            Self::Medium => Some(6144),
+            Self::High => Some(12288),
+        }
+    }
+
+    pub fn gemini_budget_tokens(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 2048,
+            Self::Medium => 6144,
+            Self::High => 12288,
+        }
+    }
+}
+
+/// 智能助手工具执行审批策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ToolApprovalMode {
+    /// 标准护栏：L0 只读与 L1 衍生建表自动执行，L2 修改原表强制预演审批
+    #[default]
+    Standard,
+    /// 严格审阅：仅 L0 只读自动执行，L1 建表与 L2 变更均需审阅
+    Strict,
+    /// 只读探索：仅允许只读分析工具，禁止一切写表操作
+    ReadOnly,
+}
+
+impl ToolApprovalMode {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Strict, Self::ReadOnly];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Standard => "标准护栏",
+            Self::Strict => "严格审阅",
+            Self::ReadOnly => "纯只读",
+        }
+    }
+
+    pub fn desc_cn(self) -> &'static str {
+        match self {
+            Self::Standard => "L0 只读与 L1 衍生表自动放行，L2 原表修改强制差异审批",
+            Self::Strict => "仅 L0 只读自动放行，所有建表、清洗落库与改表均需确认",
+            Self::ReadOnly => "彻底锁定只读查询与分布透视，禁止任何写操作",
+        }
+    }
+}
+
+/// 智能助手分析表达风格
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AssistantStyle {
+    /// 严谨数据分析师与审计搭档
+    #[default]
+    Analyst,
+    /// 极致精炼的高管结论简报
+    Executive,
+    /// 注重步骤拆解与 SQL 讲解的专家导师
+    Mentor,
+}
+
+impl AssistantStyle {
+    pub const ALL: [Self; 3] = [Self::Analyst, Self::Executive, Self::Mentor];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Analyst => "严谨审计",
+            Self::Executive => "高管简报",
+            Self::Mentor => "专家拆解",
+        }
+    }
+
+    pub fn prompt_directive(self) -> &'static str {
+        match self {
+            Self::Analyst => "表达风格：严谨审计分析。优先给出核心量化发现，再用清晰 Markdown 表格列出关键维度与异常核查点，最后给可执行核查建议。",
+            Self::Executive => "表达风格：极简高管简报。先用 1~2 句加粗给出一针见血的结论，再用不超过 5 行的要点和精简表格支撑，杜绝冗余铺垫。",
+            Self::Mentor => "表达风格：专家拆解教学。清晰阐明口径假设、分析路径与 SQL 核心逻辑，帮助用户透彻理解每一步计算依据。",
+        }
+    }
+}
+
+/// 大模型连接配置（真实 API Key 隔离存储于 macOS 钥匙串/独立密钥表，永不落盘明文设置 JSON）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmConfig {
+    #[serde(default)]
+    pub provider: LlmProviderPreset,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_llm_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_llm_max_steps")]
+    pub max_steps: usize,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
+    #[serde(default = "default_llm_max_output_tokens")]
+    pub max_output_tokens: u32,
+    #[serde(default = "default_context_table_limit")]
+    pub context_table_limit: usize,
+    #[serde(default)]
+    pub tool_approval_mode: ToolApprovalMode,
+    #[serde(default)]
+    pub assistant_style: AssistantStyle,
+    #[serde(default)]
+    pub custom_system_prompt: String,
+    #[serde(default = "default_auto_ai_suggestions")]
+    pub auto_ai_suggestions: bool,
+    #[serde(default = "default_intranet_cidrs")]
+    pub intranet_cidr_whitelist: Vec<String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        let p = LlmProviderPreset::DeepSeek;
+        Self {
+            provider: p,
+            base_url: p.default_base_url().to_string(),
+            model: p.default_model().to_string(),
+            temperature: default_llm_temperature(),
+            max_steps: default_llm_max_steps(),
+            reasoning_effort: ReasoningEffort::Medium,
+            max_output_tokens: default_llm_max_output_tokens(),
+            context_table_limit: default_context_table_limit(),
+            tool_approval_mode: ToolApprovalMode::Standard,
+            assistant_style: AssistantStyle::Analyst,
+            custom_system_prompt: String::new(),
+            auto_ai_suggestions: default_auto_ai_suggestions(),
+            intranet_cidr_whitelist: default_intranet_cidrs(),
+        }
+    }
+}
+
+/// 搭档业务记忆条（支持全局与单库级业务口径沉淀，在偏好页完全透明可删）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceMemoryItem {
+    pub id: i64,
+    pub scope: String,
+    pub title: String,
+    pub content: String,
+    pub created_ts: i64,
+}
+
+/// 个人口令结晶（`/洗月报` 等参数化工作流模板）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProceduralSkill {
+    pub id: i64,
+    pub trigger: String,
+    pub description: String,
+    pub prompt_template: String,
+    pub created_ts: i64,
+}
+
+/// 第四道铁闸：出境报文实时透视与 SHA-256 防篡改链记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AirlockAuditRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub provider: String,
+    pub model: String,
+    pub posture: SecurityPosture,
+    pub endpoint: String,
+    pub blocked: bool,
+    pub block_reason: Option<String>,
+    pub fpe_count: usize,
+    pub entity_count: usize,
+    pub masked_payload_preview: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+/// 实时界面焦点态势快照（支撑隐式视线指代与 AI 视野精准控场）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FocusContext {
+    pub db_title: String,
+    pub is_in_memory: bool,
+    pub stage_label: String,
+    pub active_table: Option<TableRef>,
+    pub focused_column: Option<String>,
+    pub selected_row_range: Option<(usize, usize)>,
+    pub selected_columns: Vec<String>,
+    pub active_filters: Vec<String>,
+    pub active_sorts: Vec<String>,
+    /// 用户在右侧「AI 视界」中主动屏蔽的库表（`schema.table`），不会注入提示词
+    #[serde(default)]
+    pub excluded_tables: Vec<String>,
+}
+
+/// 单条双向涉密代号映射（仅存活于本机内存会话，供并排 Diff 与沙盘对照）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AirlockTokenMapping {
+    pub category: String,
+    pub original: String,
+    pub masked: String,
+    pub method: String,
+}
+
+/// 单次出境前后可视差异报告（驱动沉浸页「脱敏对照」与治理中心「出境审计 Diff」）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AirlockDiffReport {
+    pub before_preview: String,
+    pub after_preview: String,
+    pub fpe_count: usize,
+    pub entity_count: usize,
+    pub mappings: Vec<AirlockTokenMapping>,
+    pub posture: SecurityPosture,
+}
+
+/// 实时「AI 视界」快照（透明展示智能助手此轮究竟看到了哪些表、列、记忆与 Token 预算）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentContextLensSnapshot {
+    /// `(schema.table, row_count, col_count, has_secret)`
+    pub visible_tables: Vec<(String, u64, usize, bool)>,
+    pub excluded_count: usize,
+    pub focused_table: Option<String>,
+    pub focused_column: Option<String>,
+    pub injected_memories: Vec<(String, String)>,
+    pub armed_secret_terms: usize,
+    pub armed_secret_columns: usize,
+    pub estimated_prompt_tokens: usize,
+    pub token_budget: usize,
+}
+
+/// 涉密治理中心「全库密级雷达」单列资产条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetClassificationItem {
+    pub table_ref: TableRef,
+    pub column_name: String,
+    pub data_type: String,
+    pub sensitivity: SensitivityLevel,
+    pub reason_cn: String,
+    pub is_user_override: bool,
+    pub sample_preview: String,
+}
+
+/// 自动从查询结果推断出的原生 GPU 图表数据点
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChartDataPoint {
+    pub label: String,
+    pub value: f64,
+}
+
+/// 原生交互图表规格（供沉浸页右侧「产物与图表」直接渲染 BarChart / LineChart）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChartSpec {
+    pub title: String,
+    pub x_label: String,
+    pub y_label: String,
+    pub points: Vec<ChartDataPoint>,
+}
+
+/// 工具权限风险等级（L0 静默只读 / L1 可逆建表导出 / L2 原地变更审批）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolRiskLevel {
+    L0ReadOnly,
+    L1Reversible,
+    L2Destructive,
+}
+
+impl ToolRiskLevel {
+    pub fn tag_cn(self) -> &'static str {
+        match self {
+            Self::L0ReadOnly => "L0 只读",
+            Self::L1Reversible => "L1 可逆",
+            Self::L2Destructive => "L2 审阅",
+        }
+    }
+}
+
+/// 回复内活体可调参数（点击即可原位反跑局部参数，无需重打整句）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineTweakSpan {
+    pub label: String,
+    pub current_value: String,
+    pub next_label: String,
+    pub rerun_prompt: String,
+}
+
+/// 悬浮指令舱上方的动态情境灵光胶囊
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextualChip {
+    pub label: String,
+    pub prompt: String,
+    pub local_fast_path: bool,
 }
 
 /// 应用偏好设置快照
@@ -302,37 +967,244 @@ pub struct LedgerEntry {
 pub struct AppSettings {
     pub theme: ThemePreference,
     pub font_scale: FontScale,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
+    #[serde(default = "default_editor_font_family")]
+    pub editor_font_family: String,
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
+    #[serde(default = "default_ambient_pond")]
+    pub ambient_pond_enabled: bool,
+    #[serde(default)]
+    pub folio_view_mode: FolioViewMode,
     pub security_posture: SecurityPosture,
     pub last_user_db: Option<PathBuf>,
     pub last_focused_table: Option<TableRef>,
+    #[serde(default)]
     pub custom_secret_terms: Vec<String>,
+    #[serde(default)]
+    pub llm_config: LlmConfig,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemePreference::PaperLight,
+            theme: ThemePreference::ObsidianDark,
             font_scale: FontScale::Standard,
+            ui_font_size: default_ui_font_size(),
+            editor_font_family: default_editor_font_family(),
+            editor_font_size: default_editor_font_size(),
+            ambient_pond_enabled: default_ambient_pond(),
+            folio_view_mode: FolioViewMode::MatrixCard,
             security_posture: SecurityPosture::PublicAirlock,
             last_user_db: None,
             last_focused_table: None,
             custom_secret_terms: Vec::new(),
+            llm_config: LlmConfig::default(),
         }
     }
 }
 
-/// 主空间宏观层级（一呼一吸 + 总控扉页）
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpatialStage {
-    /// 宏观：全屏册页画卷（库表与 Schema 索引）
-    Folio,
-    /// 微观：全屏数据账册（单表 / 查询视图 + 可掀开 SQL 舱）
-    Sheet,
-    /// 扉页：总控三栏页（涉密与护栏 / 模型与偏好 / 运行账本）
-    Control,
+/// 导出格式枚举（全纯 Rust 离线防损输出）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportFormat {
+    Xlsx,
+    Csv,
+    Parquet,
+    Json,
 }
 
-/// 人机同权动作协议（Unified Action Bus）—— UI 点击与 AI Agent 工具共用唯一指令集
+impl ExportFormat {
+    pub const ALL: [Self; 4] = [Self::Xlsx, Self::Csv, Self::Parquet, Self::Json];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Xlsx => "xlsx",
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Xlsx => "Excel",
+            Self::Csv => "CSV",
+            Self::Parquet => "Parquet",
+            Self::Json => "JSON",
+        }
+    }
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Xlsx => "Excel 工作簿 (.xlsx)",
+            Self::Csv => "CSV 表格 (.csv)",
+            Self::Parquet => "Parquet 列式 (.parquet)",
+            Self::Json => "JSON 数据 (.json)",
+        }
+    }
+
+    pub fn desc_cn(self) -> &'static str {
+        match self {
+            Self::Xlsx => "长数字防科学计数法 · 中文列宽自适应 · 首行冻结",
+            Self::Csv => "纯净 UTF-8 带 BOM · Excel 双击打开中文不乱码",
+            Self::Parquet => "高压缩列式归档 · 百万行极速互通",
+            Self::Json => "标准 UTF-8 结构化数组 · 便于程序消费",
+        }
+    }
+
+    pub fn from_path(path: &std::path::Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("xlsx")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "xlsx" => Self::Xlsx,
+            "parquet" => Self::Parquet,
+            "json" | "jsonl" | "ndjson" => Self::Json,
+            _ => Self::Csv,
+        }
+    }
+}
+
+/// 导出参数配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    /// CSV 是否写入 UTF-8 BOM（Excel 直开不乱码）
+    pub csv_utf8_bom: bool,
+    /// 导出时自动对涉密列做柔化脱敏（防泄密外发）
+    pub mask_secret_columns: bool,
+    /// Excel 单表工作表名称
+    pub sheet_name: Option<String>,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Xlsx,
+            csv_utf8_bom: true,
+            mask_secret_columns: false,
+            sheet_name: None,
+        }
+    }
+}
+
+/// 导出完成回执
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportReceipt {
+    pub path: PathBuf,
+    pub format: ExportFormat,
+    pub row_count: u64,
+    pub col_count: usize,
+    pub elapsed_ms: u64,
+}
+
+/// 导入同名冲突处理策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImportConflictPolicy {
+    /// 自动追加数字后缀（零误覆盖，默认）
+    #[default]
+    AutoRename,
+    /// 覆盖同名旧表
+    Replace,
+    /// 按列追加写入已有同名表
+    Append,
+}
+
+impl ImportConflictPolicy {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::AutoRename => "自动重命名",
+            Self::Replace => "覆盖原表",
+            Self::Append => "追加写入",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::AutoRename => Self::Replace,
+            Self::Replace => Self::Append,
+            Self::Append => Self::AutoRename,
+        }
+    }
+}
+
+/// 单张待入库暂存表（零向导先成象：静默加载至 temp 临时区，放弃零残留）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedImportTable {
+    pub id: String,
+    pub source_path: Option<PathBuf>,
+    pub source_file_name: String,
+    pub source_format: String,
+    pub sheet_name: Option<String>,
+    pub encoding_note: String,
+    pub temp_table_name: String,
+    pub target_table_name: String,
+    pub target_schema: String,
+    pub selected: bool,
+    pub header_row_idx: usize,
+    pub skipped_banner_rows: usize,
+    pub supports_header_adjust: bool,
+    pub row_count: u64,
+    pub column_count: usize,
+    pub columns: Vec<SheetColumn>,
+    pub preview_headers: Vec<String>,
+    pub preview_rows: Vec<Vec<String>>,
+    pub has_secret_columns: bool,
+    pub smart_notes: Vec<String>,
+}
+
+/// 需要输入密码的加密文件条目（密码本未命中时温和呈现，零报错弹窗）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockedImportFile {
+    pub id: String,
+    pub path: PathBuf,
+    pub file_name: String,
+    pub last_error: Option<String>,
+}
+
+/// 导入暂存会话快照（一级待入库画卷 ⇄ 二级单表全屏深看闭环）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportSession {
+    pub tables: Vec<StagedImportTable>,
+    pub locked_files: Vec<LockedImportFile>,
+    pub inspected_table_id: Option<String>,
+    pub conflict_policy: ImportConflictPolicy,
+    pub merge_into_single: bool,
+    pub merged_table_name: String,
+    pub add_source_column_on_merge: bool,
+}
+
+/// 本机常用解密密码本脱敏条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultPasswordItem {
+    pub id: i64,
+    pub label: String,
+    pub masked_preview: String,
+    pub created_ts: i64,
+}
+
+/// 主空间宏观层级
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpatialStage {
+    /// 库表总览空间（三态切换 + 最近打开置顶）
+    Folio,
+    /// 单表/查询视图空间（含可展开 SQL 舱 + 右侧列分布舱）
+    Sheet,
+    /// 零向导离线导入预演空间（一级待导画卷 ⇄ 二级全屏深看）
+    ImportStaging,
+    /// 对偶批量导出预演空间（与批量导入严格镜像：左虚拟清单 + 策略蓝图 | 右实时脱敏数据预演）
+    ExportStaging,
+    /// 偏好与涉密护栏页
+    Control,
+    /// 全屏沉浸式 Agent 协同空间
+    AgentSpace,
+}
+
+/// 人机同权动作协议（Unified Action Bus）
 #[derive(Debug, Clone)]
 pub enum WorkbenchAction {
     OpenMemoryWorkspace,
@@ -350,17 +1222,26 @@ pub enum WorkbenchAction {
 
     /// 执行查询或自动拦截单表 UPDATE/DELETE 进入原地差异预演
     ExecuteSheetSql { sql: String, summary_tag: Option<String> },
-    /// 百万行虚拟列表滑动窗口按需取数（不重复扫描 COUNT）
+    /// 百万行虚拟列表滑动窗口按需取数
     LoadSheetWindow { offset: u64, limit: u64 },
-    /// 列头直排（中文列自动启用 ICU4X 拼音序，数值列按数值序）
+    /// 指定单列排序方向（AI / 显式指令调用，自动启用中文 ICU4X 拼音序）
     SortByColumn { column: String, descending: bool },
+    /// 表头交互排序：普通点击为单列三态循环（升/降/取消），按住 Shift 点击为多重排序叠加/反转/移除
+    ToggleColumnSort { column: String, multi: bool },
+    /// 设置或清除单列漏斗筛选表达式（多列自动 AND 叠加）
+    SetColumnFilter {
+        column: String,
+        expression: Option<String>,
+    },
+    /// 清空当前所有列头漏斗筛选条件
+    ClearColumnFilters,
     /// 手动切换列敏感分级（公开 / 敏感 / 涉密）并持久化至内务库
     SetColumnSensitivity {
         table: TableRef,
         column: String,
         level: SensitivityLevel,
     },
-    /// 确认提交当前预演的 UPDATE/DELETE（自动生成会话撤回快照）
+    /// 确认提交当前预演的 UPDATE/DELETE
     CommitPendingMutation,
     /// 将当前预演的修改另存为新表，原表丝毫无损
     MaterializePendingMutationAsTable { new_name: String },
@@ -370,14 +1251,112 @@ pub enum WorkbenchAction {
     UndoLastMutation,
     ResetSheetToBaseTable,
 
-    /// 将当前账册查询或全表结果零损极速导出为本地 CSV / Parquet / JSON 文件
-    ExportQueryResult { sql: String, target_path: PathBuf },
+    // ===== M3：纯 Rust 离线导入与防损导出闭环 =====
+    /// 拖入/选择文件（或文件夹）进入零向导临时预演区
+    StageImportFiles { paths: Vec<PathBuf> },
+    /// 剪贴板文本（TSV/CSV）直接导入预演区
+    StageClipboardText {
+        text: String,
+        suggested_name: Option<String>,
+    },
+    /// 尝试密码解密受保护的 Excel 文件（可选记入本机常用密码本）
+    UnlockLockedImportFile {
+        locked_id: String,
+        password: String,
+        remember_in_vault: bool,
+    },
+    /// 在预演画卷或全屏深看中微调单张待导表（目标表名、Schema、勾选状态、表头行号）
+    UpdateStagedImport {
+        id: String,
+        target_name: Option<String>,
+        target_schema: Option<String>,
+        selected: Option<bool>,
+        header_row_idx: Option<usize>,
+    },
+    /// 从当前待导入清单中移出单张表（同步清理其临时表，若清单清空则自动退出预演）
+    RemoveStagedImport { id: String },
+    /// 批量全选或取消全选所有待导入表
+    ToggleAllStagedImports { selected: bool },
+    /// 批量设置全部待导入表的目标分区（支持尚未存在的新分区，入库时自动创建）
+    SetAllStagedImportSchema { target_schema: String },
+    /// 切换二级「单表全屏深看」(`Some(id)`) 与一级「待导画卷」(`None`)
+    InspectStagedTable { id: Option<String> },
+    /// 调整本次导入冲突策略与多表纵向合并选项
+    SetImportOptions {
+        conflict_policy: Option<ImportConflictPolicy>,
+        merge_into_single: Option<bool>,
+        merged_table_name: Option<String>,
+        add_source_column: Option<bool>,
+    },
+    /// 一键确认正式入库（将 temp 暂存表物化为正式表并写入血缘来源）
+    CommitImportSession,
+    /// 彻底放弃本次导入并清空 temp 暂存表（零残留）
+    DiscardImportSession,
+    /// 多格式防损导出当前查询/表格结果（XLSX / CSV / Parquet / JSON）
+    ExportQueryResult {
+        sql: String,
+        target_path: PathBuf,
+        options: ExportOptions,
+    },
+    /// 将多张表批量导出为单份多 Sheet Excel 工作簿
+    ExportTablesToWorkbook {
+        tables: Vec<TableRef>,
+        target_path: PathBuf,
+        mask_secret_columns: bool,
+    },
+    /// 将多张选定表批量导出至目标文件夹（每表独立文件，支持 CSV / Parquet / JSON / XLSX）
+    ExportTablesToDirectory {
+        tables: Vec<TableRef>,
+        target_dir: PathBuf,
+        options: ExportOptions,
+    },
+    /// 本机常用解密密码本增删
+    AddVaultPassword { label: String, password: String },
+    RemoveVaultPassword { id: i64 },
 
-    /// 在空白内存工作台一键铺设真实感中文审计示例数据（纯内存，关机即清零）
+    // ===== M4：AI 模型配置、涉密词库、业务记忆、个人口令与出境透视 =====
+    UpdateLlmConfig {
+        config: LlmConfig,
+        /// `Some(new_key)` 写入/更新密钥，`None` 保持现有密钥不变
+        api_key: Option<String>,
+    },
+    ClearLlmApiKey {
+        provider_key: String,
+    },
+    AddCustomSecretTerm {
+        term: String,
+    },
+    RemoveCustomSecretTerm {
+        term: String,
+    },
+    AddWorkspaceMemory {
+        scope: String,
+        title: String,
+        content: String,
+    },
+    RemoveWorkspaceMemory {
+        id: i64,
+    },
+    SaveProceduralSkill {
+        trigger: String,
+        description: String,
+        prompt_template: String,
+    },
+    RemoveProceduralSkill {
+        id: i64,
+    },
+    ClearAirlockAuditLogs,
+
+    /// 在空白内存工作台一键载入示例数据（纯内存，退出清零）
     SeedSampleAuditWorkspace,
 
     SwitchStage(SpatialStage),
     SetTheme(ThemePreference),
     SetFontScale(FontScale),
+    SetUiFontSize(f32),
+    SetEditorFontFamily(String),
+    SetEditorFontSize(f32),
+    SetAmbientPondEnabled(bool),
+    SetFolioViewMode(FolioViewMode),
     SetSecurityPosture(SecurityPosture),
 }

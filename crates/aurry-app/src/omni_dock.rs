@@ -1,420 +1,109 @@
+use aurry_agent::compute_contextual_chips;
 use aurry_proto::{CompletionKind, SecurityPosture, SpatialStage, WorkbenchAction};
 use aurry_storage::cn_format::{format_warm_time, matches_pinyin_query};
-use aurry_storage::quote_ident;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::Textarea;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::shimmer::ShimmerText;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agent_view::TraceStatus;
+
 use crate::palette::{InkPalette, TypeScale};
-use crate::ui_kit::{mono_font_family, render_keycap, security_posture_visual, vec_icon};
-use crate::workspace::{AurryWorkspace, ControlTab};
+use crate::ui_kit::{mono_font_family, security_posture_visual, vec_icon};
+use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
-    /// 全空间统一的右上角工具簇（彻底解耦「安全境界浮窗切换」与「审计账本 / 偏好设置」入口，零歧义）
+    /// 全空间统一右上角：精工药丸形态「偏好设置」按键（内置安全护栏状态指示点与悬停中文提示）
     pub(crate) fn render_top_utility_cluster(
         &self,
         pal: InkPalette,
-        ts: TypeScale,
+        _ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let posture = self.snapshot.settings.security_posture;
-        let (sec_icon, sec_tint) = security_posture_visual(posture, pal);
-
+        let (_, sec_dot_color) =
+            security_posture_visual(self.snapshot.settings.security_posture, pal);
         let in_control = self.snapshot.stage == SpatialStage::Control;
-        let ledger_active = in_control && self.control_tab == ControlTab::Ledger;
-        let prefs_active = in_control && self.control_tab != ControlTab::Ledger;
 
         div()
             .flex()
             .items_center()
-            .gap(px(7.0))
-            // 1. 安全境界状态胶囊（点击弹出就地快捷切换浮窗，不再误跳整页设置）
             .child(
                 div()
-                    .id("top-security-posture-pill")
+                    .id("top-prefs-icon-btn")
                     .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(if self.security_menu_open {
-                        pal.surface_hover
-                    } else {
-                        pal.surface
-                    })
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded_full()
                     .border_1()
-                    .border_color(if self.security_menu_open {
-                        pal.border_strong
-                    } else {
-                        pal.border
-                    })
-                    .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .flex()
-                    .items_center()
-                    .gap(px(5.5))
-                    .text_size(ts.caption)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.ink_secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.security_menu_open = !this.security_menu_open;
-                        this.db_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(vec_icon(sec_icon, 13.5, sec_tint))
-                    .child(posture.badge_label())
-                    .child(vec_icon(IconName::ChevronDown, 11.5, pal.ink_muted)),
-            )
-            // 2. 独立明确的「审计日志」入口（激活态高亮，再次点击即可返回原处）
-            .child(
-                div()
-                    .id("top-ledger-toggle-btn")
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .when(ledger_active, |d| {
-                        d.bg(pal.accent_soft)
+                    .when(in_control, |d| {
+                        d.bg(pal.accent)
+                            .border_color(pal.accent)
+                            .shadow(pal.hud_glow_shadow(false))
+                    })
+                    .when(!in_control, |d| {
+                        d.bg(if pal.is_dark {
+                            rgba(0x182032FF)
+                        } else {
+                            rgba(0xE8EEF6FF)
+                        })
+                        .border_color(pal.border_strong)
+                        .hover(|s| {
+                            s.bg(if pal.is_dark {
+                                rgba(0x212D45FF)
+                            } else {
+                                rgba(0xDCE6F2FF)
+                            })
                             .border_color(pal.accent_border)
-                            .text_color(pal.accent)
-                            .font_weight(FontWeight::SEMIBOLD)
+                        })
                     })
-                    .when(!ledger_active, |d| {
-                        d.bg(pal.surface)
-                            .border_color(pal.border)
-                            .text_color(pal.ink_secondary)
-                            .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_hover))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
-                    .gap(px(5.5))
-                    .text_size(ts.caption)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.security_menu_open = false;
-                        if ledger_active {
-                            let back = this.return_stage_from_control();
-                            this.apply_action(WorkbenchAction::SwitchStage(back), "用户", window, cx);
-                        } else {
-                            this.control_tab = ControlTab::Ledger;
-                            this.apply_action(
-                                WorkbenchAction::SwitchStage(SpatialStage::Control),
-                                "用户",
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-                    .child(vec_icon(
-                        IconName::ScrollText,
-                        13.5,
-                        if ledger_active {
-                            pal.accent
-                        } else {
-                            pal.ink_secondary
-                        },
-                    ))
-                    .child("审计账本"),
-            )
-            // 3. 独立明确的「偏好设置」入口（⌘,）
-            .child(
-                div()
-                    .id("top-prefs-toggle-btn")
-                    .cursor_pointer()
-                    .px(px(9.5))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .when(prefs_active, |d| {
-                        d.bg(pal.accent_soft)
-                            .border_color(pal.accent_border)
-                            .text_color(pal.accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!prefs_active, |d| {
-                        d.bg(pal.surface)
-                            .border_color(pal.border)
-                            .text_color(pal.ink_secondary)
-                            .hover(|s| s.border_color(pal.border_strong).bg(pal.surface_hover))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(ts.caption)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.security_menu_open = false;
-                        if prefs_active {
-                            let back = this.return_stage_from_control();
-                            this.apply_action(WorkbenchAction::SwitchStage(back), "用户", window, cx);
-                        } else {
-                            this.control_tab = ControlTab::Preferences;
-                            this.apply_action(
-                                WorkbenchAction::SwitchStage(SpatialStage::Control),
-                                "用户",
-                                window,
-                                cx,
-                            );
-                        }
+                    .justify_center()
+                    .gap(px(6.0))
+                    .tooltip(|window, cx| Tooltip::new("偏好设置 (⌘,)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_preferences_stage(window, cx);
                     }))
                     .child(vec_icon(
                         IconName::SlidersHorizontal,
-                        13.5,
-                        if prefs_active {
-                            pal.accent
+                        13.0,
+                        if in_control {
+                            pal.accent_fg
                         } else {
-                            pal.ink_secondary
+                            pal.ink_primary
                         },
                     ))
-                    .child("偏好"),
-            )
-            // 4. 宣纸浅色 / 曜石深色一键切换
-            .child(self.render_theme_toggle_btn(pal, cx))
-    }
-
-    /// 右上角「安全境界」就地快捷切换浮窗（一目了然，不打断当前表阅读）
-    pub(crate) fn render_security_airlock_popover(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let cur = self.snapshot.settings.security_posture;
-        let secret_tables = self
-            .snapshot
-            .folio_cards
-            .iter()
-            .filter(|c| c.has_secret_columns)
-            .count();
-
-        let modes = [
-            (
-                SecurityPosture::PublicAirlock,
-                IconName::ShieldCheck,
-                pal.jade_ok,
-                "公网零真值脱敏",
-                "涉密列本机代号化，查询真值仅直投屏幕",
-            ),
-            (
-                SecurityPosture::TrustedIntranet,
-                IconName::Link2,
-                pal.accent,
-                "可信政务内网直连",
-                "仅放行内网私有化模型，阻断非白名单公网",
-            ),
-            (
-                SecurityPosture::OfflineAirgap,
-                IconName::WifiOff,
-                pal.amber_warn,
-                "纯离线红机熔断",
-                "物理切断全部外部网络请求",
-            ),
-        ];
-
-        div()
-            .id("security-popover-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.security_menu_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("security-popover-card")
-                    .absolute()
-                    .top(px(48.0))
-                    .right(px(14.0))
-                    .w(px(332.0))
-                    .p(px(12.0))
-                    .rounded(px(13.0))
-                    .bg(pal.surface_elevated)
-                    .shadow(pal.popover_shadow())
-                    .border_1()
-                    .border_color(pal.border_strong)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // 药丸内侧 5px 安全护栏状态微光点
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(pal.jade_soft)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(ts.micro)
-                            .text_color(pal.jade_ok)
-                            .child(format!("已识别 {} 张涉密表 · 出境真值 0 B", secret_tables))
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("AIRLOCK ON"),
-                            ),
-                    )
-                    .children(modes.into_iter().enumerate().map(
-                        |(i, (mode, icon, tint, title, sub))| {
-                            let active = cur == mode;
-                            div()
-                                .id(("sec-pop-item", i))
-                                .cursor_pointer()
-                                .p(px(9.0))
-                                .rounded(px(8.5))
-                                .when(active, |d| d.bg(pal.accent_soft))
-                                .when(!active, |d| d.hover(|s| s.bg(pal.surface_hover)))
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(9.0))
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    this.security_menu_open = false;
-                                    this.apply_action(
-                                        WorkbenchAction::SetSecurityPosture(mode),
-                                        "用户",
-                                        win,
-                                        cx,
-                                    );
-                                    this.partner_whisper =
-                                        Some(format!("安全境界已切换至「{}」。", mode.badge_label()));
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(9.0))
-                                        .child(
-                                            div()
-                                                .pt(px(2.0))
-                                                .child(vec_icon(icon, 14.5, tint)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(ts.caption)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.ink_primary)
-                                                        .child(title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(ts.micro)
-                                                        .text_color(pal.ink_muted)
-                                                        .child(sub),
-                                                ),
-                                        ),
-                                )
-                                .when(active, |d| {
-                                    d.child(vec_icon(IconName::Check, 13.5, pal.accent))
-                                })
-                        },
-                    ))
-                    .child(div().h(px(1.0)).bg(pal.hairline))
-                    .child(
-                        div()
-                            .id("sec-open-full-guardrails")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(ts.caption)
-                            .text_color(pal.accent)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.security_menu_open = false;
-                                this.control_tab = ControlTab::Security;
-                                this.apply_action(
-                                    WorkbenchAction::SwitchStage(SpatialStage::Control),
-                                    "用户",
-                                    win,
-                                    cx,
-                                );
-                            }))
-                            .child("查看完整涉密护栏与策略详情")
-                            .child(vec_icon(IconName::ArrowRight, 12.5, pal.accent)),
+                            .size(px(5.0))
+                            .rounded_full()
+                            .bg(if in_control {
+                                pal.accent_fg
+                            } else {
+                                sec_dot_color
+                            }),
                     ),
             )
     }
 
-    /// 零重叠架构式底部对话工作坞（独占底部安全楼层，绝不遮挡表格最后一行与横向滚动条；支持一键收起为极薄底栏）
-    pub(crate) fn render_bottom_command_dock(
+    /// 永驻单行科幻悬浮指令舱（内嵌双模态沉浸切换键 · 表格态上移 48px 完整避让底部横向滚动条）
+    pub(crate) fn render_floating_agent_hud(
         &self,
         pal: InkPalette,
         ts: TypeScale,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.dock_collapsed {
-            return div()
-                .w_full()
-                .h(px(32.0))
-                .px(px(20.0))
-                .bg(pal.surface)
-                .border_t_1()
-                .border_color(pal.border)
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("expand-dock-pill")
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .text_size(ts.caption)
-                        .text_color(pal.ink_secondary)
-                        .hover(|s| s.text_color(pal.accent))
-                        .on_click(cx.listener(|this, _, win, cx| {
-                            this.dock_collapsed = false;
-                            this.omni_input.update(cx, |s, cx| s.focus(win, cx));
-                            cx.notify();
-                        }))
-                        .child(vec_icon(IconName::Sparkles, 13.0, pal.accent))
-                        .child("展开智能对话与指令栏")
-                        .child(render_keycap("⌘K", pal, ts)),
-                )
-                .when_some(self.partner_whisper.clone(), |el, msg| {
-                    el.child(
-                        div()
-                            .overflow_hidden()
-                            .text_size(ts.micro)
-                            .text_color(pal.ink_muted)
-                            .child(msg),
-                    )
-                })
-                .child(
-                    div()
-                        .id("expand-dock-icon-btn")
-                        .cursor_pointer()
-                        .p(px(4.0))
-                        .rounded(px(5.0))
-                        .hover(|s| s.bg(pal.surface_hover))
-                        .on_click(cx.listener(|this, _, win, cx| {
-                            this.dock_collapsed = false;
-                            this.omni_input.update(cx, |s, cx| s.focus(win, cx));
-                            cx.notify();
-                        }))
-                        .child(vec_icon(IconName::PanelBottomOpen, 14.0, pal.ink_muted)),
-                )
-                .into_any_element();
-        }
-
         let raw_val = self.omni_input.read(cx).value().to_string();
+        let is_multiline = raw_val.contains('\n') || raw_val.chars().count() > 54;
+        let has_input = !raw_val.trim().is_empty();
+
         let at_query: Option<(usize, String)> = raw_val.rfind('@').and_then(|pos| {
             let tail = &raw_val[pos + 1..];
             if tail.contains(char::is_whitespace) {
@@ -423,25 +112,337 @@ impl AurryWorkspace {
                 Some((pos, tail.to_string()))
             }
         });
+        let slash_query: Option<String> = if at_query.is_none()
+            && raw_val.starts_with('/')
+            && !raw_val.contains(char::is_whitespace)
+        {
+            Some(raw_val[1..].to_lowercase())
+        } else {
+            None
+        };
+        let is_streaming = self.agent_streaming_cancel.is_some();
 
-        let focused_col = self.focused_column.clone();
-        let focused_tbl = self.snapshot.focused_table.clone();
-        let in_sheet = self.snapshot.stage == SpatialStage::Sheet;
+        let ctx_anchor = match (&self.snapshot.focused_table, &self.focused_sheet_column) {
+            (Some(t), Some(col)) => format!("{} · {}", t.name, col),
+            (Some(t), None) => t.name.clone(),
+            (None, _) => self.snapshot.workspace_kind.display_title(),
+        };
+
+        let in_agent_space = self.snapshot.stage == SpatialStage::AgentSpace;
+        let show_floating_reply =
+            !in_agent_space && self.agent_floating_bubble_open && !self.agent_turns.is_empty();
+        let show_chips = !has_input
+            && at_query.is_none()
+            && slash_query.is_none()
+            && !show_floating_reply
+            && self.status_toast.is_none();
+        let suggest_key = self.suggestion_context_key();
+        let can_ai_suggest = self.can_request_ai_suggestions();
+        let ai_suggest_loading =
+            self.ai_suggestions_loading_key.as_deref() == Some(suggest_key.as_str());
+        let (contextual_chips, is_ai_sourced) = if show_chips {
+            if let Some(ai_chips) = self.ai_suggestions_cache.get(&suggest_key)
+                && !ai_chips.is_empty()
+            {
+                (ai_chips.clone(), true)
+            } else {
+                (
+                    compute_contextual_chips(&self.snapshot, self.focused_sheet_column.as_deref()),
+                    false,
+                )
+            }
+        } else {
+            (Vec::new(), false)
+        };
+
+        let has_bottom_hscroll = self.snapshot.stage == SpatialStage::Sheet
+            || self.snapshot.stage == SpatialStage::ExportStaging
+            || (self.snapshot.stage == SpatialStage::ImportStaging
+                && self
+                    .snapshot
+                    .import_session
+                    .as_ref()
+                    .is_some_and(|s| s.inspected_table_id.is_some()));
+        let capsule_width = if in_agent_space { px(760.0) } else { px(672.0) };
+        // 在表格页及全屏导入预演页自动抬高至 bottom 48px，让底栏 + 横向滚动条完全露出可拖动
+        let bottom_offset = if has_bottom_hscroll { px(48.0) } else { px(22.0) };
 
         div()
-            .w_full()
-            .relative()
-            .bg(pal.canvas)
-            .border_t_1()
-            .border_color(pal.border)
-            .px(px(20.0))
-            .py(px(10.0))
-            .flex_shrink_0()
+            .absolute()
+            .bottom(bottom_offset)
+            .left_0()
+            .right_0()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(7.0))
-            // 1. 仅在正在敲击 `@` 时向上弹出的拼音快速引表引列菜单（敲完即收，零常驻遮挡）
+            .gap(px(8.0))
+            // 0. 悬浮态实时流式对话气泡卡（非沉浸态直接伴随工作台呈现结果，支持一键展开全屏沉浸空间）
+            .when(show_floating_reply, |el| {
+                el.child(self.render_floating_agent_reply_card(capsule_width, pal, ts, cx))
+            })
+            // 0.5. 动态情境灵光胶囊（优先展示大模型实时定制建议，离线/未配置秒级无缝回退本地建议）
+            .when(!contextual_chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.5))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(contextual_chips.into_iter().enumerate().map(|(i, chip)| {
+                            let run_prompt = chip.prompt.clone();
+                            div()
+                                .id(("hud-ctx-chip", i))
+                                .occlude()
+                                .cursor_pointer()
+                                .px(px(10.5))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(pal.glass_hud)
+                                .border_1()
+                                .border_color(if is_ai_sourced {
+                                    pal.pulse.opacity(0.38)
+                                } else {
+                                    pal.border
+                                })
+                                .hover(|s| {
+                                    s.border_color(if is_ai_sourced {
+                                        pal.pulse
+                                    } else {
+                                        pal.accent_border
+                                    })
+                                    .bg(pal.surface_hover)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.ink_secondary)
+                                .on_click(cx.listener(move |this, _, win, cx| {
+                                    this.handle_omni_submit(&run_prompt, win, cx);
+                                }))
+                                .child(vec_icon(
+                                    IconName::Sparkles,
+                                    10.5,
+                                    if is_ai_sourced {
+                                        pal.pulse
+                                    } else if chip.local_fast_path {
+                                        pal.accent
+                                    } else {
+                                        pal.pulse
+                                    },
+                                ))
+                                .child(chip.label)
+                        }))
+                        .when(can_ai_suggest, |bar| {
+                            bar.child(
+                                div()
+                                    .id("hud-ai-suggest-refresh")
+                                    .occlude()
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(if ai_suggest_loading { 9.0 } else { 7.5 }))
+                                    .rounded_full()
+                                    .bg(pal.glass_hud)
+                                    .border_1()
+                                    .border_color(if is_ai_sourced {
+                                        pal.pulse.opacity(0.45)
+                                    } else {
+                                        pal.border
+                                    })
+                                    .hover(|s| {
+                                        s.border_color(pal.pulse).bg(pal.surface_hover)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if is_ai_sourced {
+                                            "当前为大模型动态建议 · 点击换一批"
+                                        } else {
+                                            "调用已配置大模型生成定制分析建议"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_ai_suggestions(true, cx);
+                                    }))
+                                    .child(vec_icon(
+                                        IconName::RefreshCw,
+                                        10.0,
+                                        if ai_suggest_loading || is_ai_sourced {
+                                            pal.pulse
+                                        } else {
+                                            pal.ink_muted
+                                        },
+                                    ))
+                                    .when(ai_suggest_loading, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.pulse)
+                                                .child("思考建议…"),
+                                        )
+                                    })
+                                    .when(!ai_suggest_loading && is_ai_sourced, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.pulse)
+                                                .child("AI"),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+            })
+            // 1. 瞬态中文轻回执微标
+            .when_some(self.status_toast.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .id("hud-ephemeral-toast")
+                        .occlude()
+                        .cursor_pointer()
+                        .max_w(px(540.0))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(pal.glass_hud)
+                        .shadow(pal.popover_shadow())
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_toast = None;
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(ts.micro)
+                        .text_color(pal.ink_primary)
+                        .child(div().size(px(5.5)).rounded_full().bg(pal.accent))
+                        .child(div().overflow_hidden().child(msg))
+                        .child(vec_icon(IconName::X, 11.0, pal.ink_muted)),
+                )
+            })
+            // 1.5. 个人 `/口令` 与内置斜杠指令雷达浮窗
+            .when_some(slash_query, |el, q_str| {
+                let mut entries: Vec<(String, String, bool)> = self
+                    .snapshot
+                    .procedural_skills
+                    .iter()
+                    .map(|s| (s.trigger.clone(), s.prompt_template.clone(), true))
+                    .collect();
+                entries.extend([
+                    ("/import".to_string(), "打开本地表格或文件夹导入".to_string(), false),
+                    ("/paste".to_string(), "从剪贴板直接粘贴导入表格".to_string(), false),
+                    ("/demo".to_string(), "载入中文示例数据集".to_string(), false),
+                    ("/dark".to_string(), "切换至深空黑曜主题".to_string(), false),
+                    ("/light".to_string(), "切换至极地钛白主题".to_string(), false),
+                ]);
+                let matched: Vec<_> = entries
+                    .into_iter()
+                    .filter(|(trig, desc, _)| {
+                        q_str.is_empty()
+                            || trig.to_lowercase().contains(&q_str)
+                            || desc.to_lowercase().contains(&q_str)
+                    })
+                    .take(7)
+                    .collect();
+                if matched.is_empty() {
+                    return el;
+                }
+                el.child(
+                    div()
+                        .id("scifi-slash-radar-panel")
+                        .occlude()
+                        .w(capsule_width)
+                        .rounded(px(13.0))
+                        .bg(pal.glass_hud)
+                        .shadow(pal.hud_glow_shadow(true))
+                        .border_1()
+                        .border_color(pal.pulse_border)
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .child(div().w_full().h(px(1.5)).bg(pal.pulse))
+                        .child(
+                            div()
+                                .p(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(matched.into_iter().enumerate().map(
+                                    |(i, (trig, desc, is_custom))| {
+                                        let trig_run = trig.clone();
+                                        div()
+                                            .id(("slash-radar-item", i))
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(6.5))
+                                            .rounded(px(8.0))
+                                            .hover(|s| s.bg(pal.pulse_soft))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .on_click(cx.listener(move |this, _, win, cx| {
+                                                this.omni_input.update(cx, |st, cx| {
+                                                    st.set_value("", win, cx);
+                                                });
+                                                this.handle_omni_submit(&trig_run, win, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .px(px(5.5))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(if is_custom {
+                                                                pal.pulse_soft
+                                                            } else {
+                                                                pal.surface_subtle
+                                                            })
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if is_custom {
+                                                                pal.pulse
+                                                            } else {
+                                                                pal.ink_muted
+                                                            })
+                                                            .child(if is_custom { "口令" } else { "内置" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font_family())
+                                                            .text_size(ts.body)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.ink_primary)
+                                                            .child(trig),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w(px(360.0))
+                                                    .overflow_hidden()
+                                                    .text_size(ts.micro)
+                                                    .text_color(pal.ink_muted)
+                                                    .child(desc),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+            })
+            // 2. 科幻全息 `@` 拼音/库表索引雷达浮窗
             .when_some(at_query, |el, (at_byte_pos, q_str)| {
                 let matches: Vec<_> = self
                     .snapshot
@@ -455,7 +456,7 @@ impl AurryWorkspace {
                             &q_str,
                         )
                     })
-                    .take(6)
+                    .take(7)
                     .cloned()
                     .collect();
 
@@ -465,364 +466,379 @@ impl AurryWorkspace {
 
                 el.child(
                     div()
-                        .absolute()
-                        .bottom(px(56.0))
-                        .w(px(680.0))
-                        .p(px(8.0))
-                        .rounded(px(12.0))
-                        .bg(pal.surface_elevated)
-                        .shadow(pal.popover_shadow())
+                        .id("scifi-at-radar-panel")
+                        .occlude()
+                        .w(capsule_width)
+                        .rounded(px(13.0))
+                        .bg(pal.glass_hud)
+                        .shadow(pal.hud_glow_shadow(true))
                         .border_1()
-                        .border_color(pal.border_strong)
+                        .border_color(pal.accent_border)
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .child(div().w_full().h(px(1.5)).bg(pal.accent))
                         .child(
                             div()
-                                .px(px(10.0))
-                                .py(px(3.0))
-                                .text_size(ts.micro)
-                                .text_color(pal.ink_muted)
-                                .child("点选直接引用表名或字段名（支持拼音首字母如 @sfje）："),
-                        )
-                        .children(matches.into_iter().enumerate().map(|(i, item)| {
-                            let icon = match item.kind {
-                                CompletionKind::Table => IconName::Table2,
-                                CompletionKind::Column => IconName::Columns3,
-                                CompletionKind::Schema => IconName::Layers,
-                            };
-                            let prefix_keep = raw_val[..at_byte_pos].to_string();
-                            let is_sql_mode = ["select ", "update ", "delete ", "from ", "where "]
-                                .iter()
-                                .any(|kw| prefix_keep.to_ascii_lowercase().contains(kw));
-                            let replacement = if is_sql_mode {
-                                item.insert_sql.clone()
-                            } else {
-                                format!("「{}」", item.display_name)
-                            };
-
-                            div()
-                                .id(("at-mention-item", i))
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .hover(|s| s.bg(pal.accent_soft))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .border_b_1()
+                                .border_color(pal.hairline)
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    let next_text = format!("{}{} ", prefix_keep, replacement);
-                                    this.omni_input.update(cx, |st, cx| {
-                                        st.set_value(next_text, win, cx);
-                                        st.focus(win, cx);
-                                    });
-                                    cx.notify();
-                                }))
+                                .text_size(ts.micro)
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(vec_icon(icon, 13.5, pal.accent))
-                                        .child(
-                                            div()
-                                                .text_size(ts.body)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.ink_primary)
-                                                .child(item.display_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(mono_font_family())
-                                                .text_size(ts.micro)
-                                                .text_color(pal.accent)
-                                                .child(format!("@{}", item.pinyin_initials)),
-                                        ),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.accent)
+                                        .child(if q_str.is_empty() {
+                                            "引用数据表与字段（支持拼音首字母）".to_string()
+                                        } else {
+                                            format!("匹配 @{}", q_str)
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(ts.micro)
-                                        .text_color(pal.ink_muted)
-                                        .child(item.context_hint),
-                                )
-                        })),
-                )
-            })
-            // 2. 紧凑单行辅助条（情境列快捷胶囊 + 搭档回执合一，不向表格内悬浮越界）
-            .when(
-                in_sheet || self.partner_whisper.is_some(),
-                |el| {
-                    let has_col = focused_col.is_some();
-                    let whisper = self.partner_whisper.clone();
-                    if !in_sheet && whisper.is_none() {
-                        return el;
-                    }
-                    el.child(
-                        div()
-                            .w_full()
-                            .max_w(px(960.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(if let Some(col_name) = focused_col.filter(|_| in_sheet) {
-                                let c_asc = col_name.clone();
-                                let c_desc = col_name.clone();
-                                let tbl_freq = focused_tbl.clone();
-                                let c_freq = col_name.clone();
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .text_size(ts.micro)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.accent)
-                                            .child(vec_icon(IconName::Sparkles, 11.0, pal.accent))
-                                            .child(format!("「{}」", col_name)),
-                                    )
-                                    .child(self.render_quick_chip(
-                                        "chip-col-asc",
-                                        IconName::ArrowUp,
-                                        "升序 / 拼音序",
-                                        pal,
-                                        ts,
-                                        cx,
-                                        move |this, win, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::SortByColumn {
-                                                    column: c_asc.clone(),
-                                                    descending: false,
-                                                },
-                                                "智能搭档",
-                                                win,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(self.render_quick_chip(
-                                        "chip-col-desc",
-                                        IconName::ArrowDown,
-                                        "从高到低",
-                                        pal,
-                                        ts,
-                                        cx,
-                                        move |this, win, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::SortByColumn {
-                                                    column: c_desc.clone(),
-                                                    descending: true,
-                                                },
-                                                "智能搭档",
-                                                win,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(self.render_quick_chip(
-                                        "chip-col-dedup",
-                                        IconName::Layers,
-                                        "唯一值",
-                                        pal,
-                                        ts,
-                                        cx,
-                                        |this, win, cx| {
-                                            this.handle_omni_submit("去重", win, cx);
-                                        },
-                                    ))
-                                    .when_some(tbl_freq, |d, tbl| {
-                                        d.child(self.render_quick_chip(
-                                            "chip-col-freq",
-                                            IconName::Activity,
-                                            "频次分布",
-                                            pal,
-                                            ts,
-                                            cx,
-                                            move |this, win, cx| {
-                                                let qc = quote_ident(&c_freq);
-                                                let sql = format!(
-                                                    "SELECT {}, COUNT(*) AS 笔数 FROM {} GROUP BY {} ORDER BY 笔数 DESC",
-                                                    qc,
-                                                    tbl.qualified_sql(),
-                                                    qc
-                                                );
-                                                this.apply_action(
-                                                    WorkbenchAction::ExecuteSheetSql {
-                                                        sql,
-                                                        summary_tag: Some(format!(
-                                                            "「{}」频次统计",
-                                                            c_freq
-                                                        )),
-                                                    },
-                                                    "智能搭档",
-                                                    win,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                    })
-                                    .into_any_element()
-                            } else if let Some(tbl) =
-                                focused_tbl.filter(|t| in_sheet && !t.is_view && !has_col)
-                            {
-                                let tbl_sum = tbl.clone();
-                                let is_subsidy_demo = tbl.name == "民生补贴发放明细";
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(self.render_quick_chip(
-                                        "chip-tbl-profile",
-                                        IconName::Activity,
-                                        "全表字段统计画像",
-                                        pal,
-                                        ts,
-                                        cx,
-                                        move |this, win, cx| {
-                                            let sql = format!(
-                                                "SUMMARIZE SELECT * FROM {}",
-                                                tbl_sum.qualified_sql()
-                                            );
-                                            this.apply_action(
-                                                WorkbenchAction::ExecuteSheetSql {
-                                                    sql,
-                                                    summary_tag: Some(format!(
-                                                        "《{}》统计画像",
-                                                        tbl_sum.name
-                                                    )),
-                                                },
-                                                "智能搭档",
-                                                win,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .when(is_subsidy_demo, |d| {
-                                        d.child(self.render_quick_chip(
-                                            "chip-demo-diff",
-                                            IconName::GitCompareArrows,
-                                            "演练：上调待复核补贴 500 元（对比预演）",
-                                            pal,
-                                            ts,
-                                            cx,
-                                            |this, win, cx| {
-                                                this.apply_action(
-                                                    WorkbenchAction::ExecuteSheetSql {
-                                                        sql: "UPDATE 原始底册.民生补贴发放明细 SET 实发金额 = 实发金额 + 500 WHERE 核验状态 = '待复核'".into(),
-                                                        summary_tag: None,
-                                                    },
-                                                    "智能搭档",
-                                                    win,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                    })
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .when_some(whisper, |d, msg| {
-                                d.child(
+                                        .text_color(pal.ink_faint)
+                                        .child(format!("{} 项", matches.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(matches.into_iter().enumerate().map(|(i, item)| {
+                                    let (icon, kind_tag, tag_col) = match item.kind {
+                                        CompletionKind::Table => {
+                                            (IconName::Table2, "表", pal.accent)
+                                        }
+                                        CompletionKind::Column => {
+                                            (IconName::Columns3, "列", pal.pulse)
+                                        }
+                                        CompletionKind::Schema => {
+                                            (IconName::Layers, "区", pal.jade_ok)
+                                        }
+                                    };
+                                    let prefix_keep = raw_val[..at_byte_pos].to_string();
+                                    let is_sql_mode =
+                                        ["select ", "update ", "delete ", "from ", "where "]
+                                            .iter()
+                                            .any(|kw| prefix_keep.to_ascii_lowercase().contains(kw));
+                                    let replacement = if is_sql_mode {
+                                        item.insert_sql.clone()
+                                    } else {
+                                        format!("@{}", item.display_name)
+                                    };
+
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
+                                        .id(("scifi-at-item", i))
+                                        .cursor_pointer()
                                         .px(px(10.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.5))
-                                        .bg(pal.surface_subtle)
+                                        .py(px(6.5))
+                                        .rounded(px(8.0))
+                                        .hover(|s| s.bg(pal.accent_soft))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
-                                        .text_size(ts.micro)
-                                        .text_color(pal.ink_secondary)
+                                        .gap(px(10.0))
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            let next_text =
+                                                format!("{}{} ", prefix_keep, replacement);
+                                            this.omni_input.update(cx, |st, cx| {
+                                                st.set_value(next_text, win, cx);
+                                                st.focus(win, cx);
+                                            });
+                                            cx.notify();
+                                        }))
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .child(vec_icon(
-                                                    IconName::Sparkles,
-                                                    11.5,
-                                                    pal.accent,
-                                                ))
-                                                .child(div().overflow_hidden().child(msg)),
+                                                .gap(px(8.5))
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.surface_subtle)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(tag_col)
+                                                        .child(kind_tag),
+                                                )
+                                                .child(vec_icon(icon, 13.0, tag_col))
+                                                .child(
+                                                    div()
+                                                        .text_size(ts.body)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.ink_primary)
+                                                        .child(item.display_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font_family())
+                                                        .text_size(ts.micro)
+                                                        .text_color(pal.accent)
+                                                        .child(format!("@{}", item.pinyin_initials)),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .id("dismiss-whisper")
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.partner_whisper = None;
-                                                    cx.notify();
-                                                }))
-                                                .child(vec_icon(IconName::X, 11.5, pal.ink_muted)),
-                                        ),
-                                )
-                            }),
-                    )
-                },
-            )
-            // 3. 主对话输入栏（立体器物镇纸 + 右侧收起开关）
+                                                .text_size(ts.micro)
+                                                .text_color(pal.ink_muted)
+                                                .child(item.context_hint),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            // 3. 单行/多行自生长科幻指令舱本体（内置全屏沉浸对话折跃键）
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(880.0))
+                    .id("aurry-floating-agent-hud")
+                    .occlude()
+                    .w(capsule_width)
+                    .rounded(px(if is_multiline { 15.0 } else { 14.0 }))
+                    .bg(pal.glass_hud)
+                    .shadow(pal.hud_glow_shadow(is_multiline || has_input))
+                    .border_1()
+                    .border_color(if is_multiline {
+                        pal.accent
+                    } else if has_input {
+                        pal.accent_border
+                    } else {
+                        pal.border_strong
+                    })
+                    .overflow_hidden()
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
+                    .flex_col()
                     .child(
                         div()
-                            .flex_1()
+                            .w_full()
+                            .h(px(1.0))
+                            .bg(if is_multiline || has_input {
+                                pal.accent
+                            } else {
+                                pal.specular_top
+                            }),
+                    )
+                    // 多行展开态顶部提示条
+                    .when(is_multiline, |el| {
+                        el.child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .border_b_1()
+                                .border_color(pal.hairline)
+                                .bg(pal.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(ts.micro)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_color(pal.accent)
+                                        .child(div().size(px(5.0)).rounded_full().bg(pal.accent))
+                                        .child("多行指令模式"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(pal.ink_muted)
+                                        .child("Shift + 回车换行 · 回车发送"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
                             .pl(px(11.0))
-                            .pr(px(8.5))
-                            .py(px(5.5))
-                            .rounded(px(12.5))
-                            .bg(pal.surface_elevated)
-                            .shadow(pal.island_shadow())
-                            .border_1()
-                            .border_color(pal.border_strong)
+                            .pr(px(9.0))
+                            .py(px(7.0))
                             .flex()
                             .items_center()
-                            .gap(px(9.0))
+                            .gap(px(8.5))
+                            // 左侧上下文锚点
                             .child(
                                 div()
-                                    .size(px(24.0))
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(3.5))
                                     .rounded(px(7.0))
                                     .bg(pal.accent_soft)
-                                    .flex_shrink_0()
+                                    .border_1()
+                                    .border_color(pal.accent_border)
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(vec_icon(IconName::Sparkles, 13.0, pal.accent)),
+                                    .gap(px(5.5))
+                                    .child(vec_icon(IconName::Orbit, 12.5, pal.accent))
+                                    .child(
+                                        div()
+                                            .max_w(px(116.0))
+                                            .overflow_hidden()
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent)
+                                            .child(ctx_anchor),
+                                    ),
                             )
+                            // 单行起步、自动多行生长输入域
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.omni_input).appearance(false)),
+                                    .text_color(pal.ink_primary)
+                                    .child(
+                                        Textarea::new(&self.omni_input)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
                             )
-                            .child(render_keycap("⌘K", pal, ts))
+                            // 快捷 @ 索引触发键
                             .child(
                                 div()
-                                    .id("omni-submit-btn")
+                                    .id("hud-at-trigger")
                                     .cursor_pointer()
-                                    .size(px(26.0))
-                                    .rounded(px(7.0))
-                                    .bg(pal.accent)
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(pal.surface_subtle)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .hover(|s| {
+                                        s.border_color(pal.accent_border)
+                                            .bg(pal.accent_soft)
+                                    })
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("引用数据表或字段 (@)").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        let cur = this.omni_input.read(cx).value().to_string();
+                                        let next = if cur.ends_with('@') {
+                                            cur
+                                        } else {
+                                            format!("{}@", cur)
+                                        };
+                                        this.omni_input.update(cx, |st, cx| {
+                                            st.set_value(next, win, cx);
+                                            st.focus(win, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(vec_icon(IconName::AtSign, 12.5, pal.ink_secondary)),
+                            )
+                            // 自然内嵌在指令舱右侧的「悬浮 ⇄ 全屏沉浸模式」折跃开关（⌘J）
+                            .child(
+                                div()
+                                    .id("hud-immersive-toggle")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .border_1()
+                                    .when(in_agent_space, |d| {
+                                        d.bg(pal.pulse).border_color(pal.pulse)
+                                    })
+                                    .when(!in_agent_space, |d| {
+                                        d.bg(pal.pulse_soft)
+                                            .border_color(pal.pulse_border)
+                                            .hover(|s| {
+                                                s.bg(pal.accent_soft)
+                                                    .border_color(pal.accent_border)
+                                            })
+                                    })
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if in_agent_space {
+                                            "收起为悬浮对话框 (⌘J)"
+                                        } else {
+                                            "展开全屏沉浸对话 (⌘J)"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.toggle_immersive_agent_mode(win, cx);
+                                    }))
+                                    .child(vec_icon(
+                                        if in_agent_space {
+                                            IconName::Minimize2
+                                        } else {
+                                            IconName::Maximize2
+                                        },
+                                        12.5,
+                                        if in_agent_space {
+                                            gpui_kit::white()
+                                        } else {
+                                            pal.pulse
+                                        },
+                                    )),
+                            )
+                            // 发送键 / 流式推理中切换为停止键
+                            .child(if is_streaming {
+                                div()
+                                    .id("hud-stop-stream-btn")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(pal.cinnabar_soft)
+                                    .border_1()
+                                    .border_color(pal.cinnabar_danger)
+                                    .hover(|s| s.opacity(0.85))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("停止生成").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_active_agent_stream(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(9.0))
+                                            .rounded(px(2.0))
+                                            .bg(pal.cinnabar_danger),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("hud-send-btn")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(if has_input {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_subtle
+                                    })
+                                    .border_1()
+                                    .border_color(if has_input {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    })
                                     .hover(|s| s.opacity(0.9))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("发送指令 (回车)").build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         let raw = this.omni_input.read(cx).value().to_string();
                                         let trimmed = raw.trim().to_string();
@@ -833,76 +849,357 @@ impl AurryWorkspace {
                                         }
                                     }))
                                     .child(vec_icon(
-                                        IconName::CornerDownLeft,
-                                        12.5,
-                                        gpui_kit::white(),
-                                    )),
-                            ),
+                                        IconName::ArrowUp,
+                                        13.0,
+                                        if has_input {
+                                            pal.accent_fg
+                                        } else {
+                                            pal.ink_muted
+                                        },
+                                    ))
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+    }
+
+    /// 悬浮态实时流式对话回复卡（在表格/库表页原地伴随呈现流式思考、工具步进、空气锁徽标与 L2 确认）
+    fn render_floating_agent_reply_card(
+        &self,
+        width: Pixels,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(turn) = self.agent_turns.last().cloned() else {
+            return div().into_any_element();
+        };
+        let has_pending_mut = self.snapshot.pending_mutation.is_some();
+        let show_l2 = turn.pending_l2.is_some() && has_pending_mut;
+
+        div()
+            .id("hud-floating-agent-reply")
+            .occlude()
+            .w(width)
+            .max_h(px(300.0))
+            .rounded(px(13.0))
+            .bg(pal.glass_hud)
+            .shadow(pal.hud_glow_shadow(turn.is_streaming))
+            .border_1()
+            .border_color(if turn.is_streaming {
+                pal.pulse_border
+            } else {
+                pal.border_strong
+            })
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            // 顶部状态带
+            .child(
+                div()
+                    .px(px(13.0))
+                    .py(px(7.5))
+                    .border_b_1()
+                    .border_color(pal.hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(if turn.is_streaming {
+                                        pal.pulse
+                                    } else if turn.error.is_some() {
+                                        pal.amber_warn
+                                    } else {
+                                        pal.jade_ok
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_size(ts.micro)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child(turn.prompt.clone()),
+                            )
+                            .when_some(turn.airlock_badge, |d, (fpe_n, ent_n, pos)| {
+                                if pos == SecurityPosture::PublicAirlock && (fpe_n > 0 || ent_n > 0)
+                                {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(pal.jade_soft)
+                                            .text_size(px(9.5))
+                                            .text_color(pal.jade_ok)
+                                            .child(format!("脱敏 FF1×{} 代号×{}", fpe_n, ent_n)),
+                                    )
+                                } else {
+                                    d
+                                }
+                            }),
                     )
                     .child(
                         div()
-                            .id("collapse-dock-btn")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(6.5))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(pal.border)
-                            .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.5))
-                            .text_size(ts.micro)
-                            .text_color(pal.ink_muted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dock_collapsed = true;
-                                cx.notify();
-                            }))
-                            .child(vec_icon(IconName::PanelBottomClose, 13.0, pal.ink_muted))
-                            .child("收起"),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("hud-reply-expand-full")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(pal.pulse_soft)
+                                    .border_1()
+                                    .border_color(pal.pulse_border)
+                                    .hover(|s| s.opacity(0.88))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.pulse)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.agent_floating_bubble_open = false;
+                                        this.toggle_immersive_agent_mode(win, cx);
+                                    }))
+                                    .child("展开全屏"),
+                            )
+                            .child(
+                                div()
+                                    .id("hud-reply-close")
+                                    .cursor_pointer()
+                                    .p(px(3.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.agent_floating_bubble_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(vec_icon(IconName::X, 11.5, pal.ink_muted)),
+                            ),
                     ),
+            )
+            // 可滚动内容体
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when(!turn.traces.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(turn.traces.iter().map(|tr| {
+                                    let (col, bg) = match tr.status {
+                                        TraceStatus::Running => (pal.accent, pal.accent_soft),
+                                        TraceStatus::Done => (pal.jade_ok, pal.jade_soft),
+                                        TraceStatus::Info => (pal.pulse, pal.pulse_soft),
+                                        TraceStatus::Error => {
+                                            (pal.cinnabar_danger, pal.cinnabar_soft)
+                                        }
+                                    };
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .bg(bg)
+                                        .text_size(px(10.0))
+                                        .text_color(col)
+                                        .child(format!("{} · {}", tr.code, tr.detail))
+                                })),
+                        )
+                    })
+                    .when(turn.is_streaming && turn.response.trim().is_empty(), |el| {
+                        let status_line = if turn.thinking.trim().is_empty() {
+                            "正在分析数据结构并规划操作…".to_string()
+                        } else {
+                            let tail: String = turn
+                                .thinking
+                                .chars()
+                                .rev()
+                                .take(90)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            format!("思考中：{}", tail)
+                        };
+                        el.child(
+                            ShimmerText::new(status_line)
+                                .id(("hud-reply-shimmer", turn.id))
+                                .duration(std::time::Duration::from_millis(1600))
+                                .text_size(ts.caption)
+                                .text_color(pal.pulse),
+                        )
+                    })
+                    .when(!turn.response.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(ts.body)
+                                .line_height(relative(1.62))
+                                .text_color(pal.ink_primary)
+                                .child(
+                                    TextView::markdown(
+                                        ("hud-reply-md", turn.id),
+                                        turn.response.clone(),
+                                    )
+                                    .selectable(true)
+                                    .stream_fade(turn.is_streaming),
+                                ),
+                        )
+                    })
+                    .when_some(turn.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.5))
+                                .bg(pal.amber_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(ts.micro)
+                                        .text_color(pal.ink_primary)
+                                        .child(err),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-reply-open-prefs")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(pal.surface)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.accent)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.agent_floating_bubble_open = false;
+                                            this.toggle_preferences_stage(win, cx);
+                                        }))
+                                        .child("前往设置"),
+                                ),
+                        )
+                    })
+                    .when(show_l2, |el| {
+                        let (tbl_nm, _, affected) = turn.pending_l2.clone().unwrap_or_default();
+                        el.child(
+                            div()
+                                .pt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.amber_warn)
+                                        .child(format!("{} 待生效 ({} 行)：", tbl_nm, affected)),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-l2-ok")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(pal.jade_ok)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.jade_fg)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::CommitPendingMutation,
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                            this.show_ephemeral_toast("修改已生效", cx);
+                                        }))
+                                        .child("确认生效"),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-l2-cancel")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(pal.surface_subtle)
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_muted)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::CancelPendingMutation,
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("放弃"),
+                                ),
+                        )
+                    })
+                    .when(!turn.tweaks.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(turn.tweaks.iter().enumerate().map(|(ti, tw)| {
+                                    let rerun = tw.rerun_prompt.clone();
+                                    div()
+                                        .id(("hud-tweak-chip", ti))
+                                        .cursor_pointer()
+                                        .px(px(8.5))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(pal.accent_soft)
+                                        .border_1()
+                                        .border_color(pal.accent_border)
+                                        .text_size(px(10.0))
+                                        .text_color(pal.accent)
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            this.handle_omni_submit(&rerun, win, cx);
+                                        }))
+                                        .child(format!(
+                                            "{}: {} ⇄ {}",
+                                            tw.label, tw.current_value, tw.next_label
+                                        ))
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_quick_chip(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        label: &'static str,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-        on_tap: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .flex_shrink_0()
-            .px(px(8.5))
-            .py(px(3.0))
-            .rounded_full()
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .hover(|s| {
-                s.border_color(pal.accent)
-                    .bg(pal.accent_soft)
-                    .text_color(pal.accent)
-            })
-            .flex()
-            .items_center()
-            .gap(px(4.5))
-            .text_size(ts.micro)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(pal.ink_secondary)
-            .on_click(cx.listener(move |this, _, win, cx| on_tap(this, win, cx)))
-            .child(vec_icon(icon, 11.0, pal.accent))
-            .child(label)
-    }
-
+    /// 精密数据库切换浮窗
     pub(crate) fn render_db_switcher_sheet(
         &self,
         pal: InkPalette,
@@ -928,12 +1225,13 @@ impl AurryWorkspace {
             .child(
                 div()
                     .id("db-menu-card")
+                    .occlude()
                     .absolute()
-                    .top(px(48.0))
-                    .left(px(80.0))
-                    .w(px(316.0))
+                    .top(px(46.0))
+                    .left(px(86.0))
+                    .w(px(296.0))
                     .p(px(8.0))
-                    .rounded(px(13.0))
+                    .rounded(px(12.0))
                     .bg(pal.surface_elevated)
                     .shadow(pal.popover_shadow())
                     .border_1()
@@ -947,7 +1245,7 @@ impl AurryWorkspace {
                             "menu-save-mem-db",
                             IconName::Save,
                             pal.accent,
-                            "将当前内存库存为正式用户库…",
+                            "落盘保存为用户库…",
                             true,
                             pal,
                             ts,
@@ -960,9 +1258,9 @@ impl AurryWorkspace {
                     })
                     .child(self.render_menu_row(
                         "menu-open-mem",
-                        IconName::Sparkle,
-                        pal.amber_warn,
-                        "开启全新空白内存工作台",
+                        IconName::Orbit,
+                        pal.accent,
+                        "新建空白内存工作台",
                         false,
                         pal,
                         ts,
@@ -978,9 +1276,9 @@ impl AurryWorkspace {
                     ))
                     .child(self.render_menu_row(
                         "menu-create-user-db",
-                        IconName::Plus,
+                        IconName::DatabasePlus,
                         pal.jade_ok,
-                        "新建本地用户数据库…",
+                        "新建本地数据库…",
                         false,
                         pal,
                         ts,
@@ -994,7 +1292,7 @@ impl AurryWorkspace {
                         "menu-open-user-db",
                         IconName::FolderOpen,
                         pal.ink_secondary,
-                        "打开已有用户数据库…",
+                        "打开本地数据库…",
                         false,
                         pal,
                         ts,
@@ -1008,7 +1306,7 @@ impl AurryWorkspace {
                         "menu-attach-ref-db",
                         IconName::Link2,
                         pal.ink_secondary,
-                        "挂载只读外部参考库…",
+                        "挂载只读参考库…",
                         false,
                         pal,
                         ts,
@@ -1021,8 +1319,8 @@ impl AurryWorkspace {
                     .child(self.render_menu_row(
                         "menu-seed-demo",
                         IconName::Sparkles,
-                        pal.accent,
-                        "载入中文审计示例表体验",
+                        pal.pulse,
+                        "载入示例数据集",
                         false,
                         pal,
                         ts,
@@ -1044,14 +1342,15 @@ impl AurryWorkspace {
                                 div()
                                     .id(("menu-recent", i))
                                     .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(7.5))
-                                    .rounded(px(8.0))
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.5))
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .text_size(ts.caption)
+                                    .text_color(pal.ink_primary)
                                     .on_click(cx.listener(move |this, _, win, cx| {
                                         this.apply_action(
                                             WorkbenchAction::OpenUserDatabase {
@@ -1070,7 +1369,7 @@ impl AurryWorkspace {
                                             .gap(px(8.0))
                                             .child(vec_icon(
                                                 IconName::Database,
-                                                13.0,
+                                                12.5,
                                                 pal.jade_ok,
                                             ))
                                             .child(r.name),
@@ -1078,7 +1377,7 @@ impl AurryWorkspace {
                                     .child(
                                         div()
                                             .text_size(ts.micro)
-                                            .text_color(pal.ink_muted)
+                                            .text_color(pal.ink_faint)
                                             .child(format_warm_time(r.last_opened_ts)),
                                     )
                             }))
@@ -1102,9 +1401,9 @@ impl AurryWorkspace {
         div()
             .id(id)
             .cursor_pointer()
-            .px(px(11.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
+            .px(px(10.0))
+            .py(px(7.5))
+            .rounded(px(7.5))
             .when(highlighted, |d| {
                 d.bg(pal.accent_soft)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1116,14 +1415,15 @@ impl AurryWorkspace {
             })
             .flex()
             .items_center()
-            .gap(px(9.0))
+            .gap(px(8.5))
             .text_size(ts.caption)
             .on_click(cx.listener(move |this, _, win, cx| on_tap(this, win, cx)))
-            .child(vec_icon(icon, 14.0, icon_color))
+            .child(vec_icon(icon, 13.5, icon_color))
             .child(label)
     }
 
-    pub(crate) fn render_memory_close_stationery(
+    /// 全屏暗场退场谢幕帷幕（全中文 · 大气利落）
+    pub(crate) fn render_powerdown_curtain(
         &self,
         pal: InkPalette,
         ts: TypeScale,
@@ -1136,104 +1436,181 @@ impl AurryWorkspace {
             .iter()
             .filter(|c| !c.table_ref.is_external)
             .count();
+        let ret_len = px(26.0);
 
         div()
-            .id("close-confirm-layer")
+            .id("powerdown-curtain-root")
+            .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000058))
+            .bg(if pal.is_dark {
+                rgba(0x05080FF0)
+            } else {
+                rgba(0xF1F5F9F2)
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .w(px(456.0))
-                    .p(px(26.0))
-                    .rounded(px(15.0))
-                    .bg(pal.surface_elevated)
-                    .shadow(pal.popover_shadow())
-                    .border_1()
-                    .border_color(pal.border_strong)
+                    .absolute()
+                    .top(px(32.0))
+                    .left(px(36.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(32.0))
+                    .right(px(36.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(32.0))
+                    .left(px(36.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_b_1()
+                    .border_l_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(32.0))
+                    .right(px(36.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .w(px(520.0))
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
+                    .items_center()
+                    .gap(px(26.0))
+                    .child(
+                        div()
+                            .size(px(54.0))
+                            .rounded(px(15.0))
+                            .bg(pal.amber_soft)
+                            .border_1()
+                            .border_color(pal.amber_warn)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(vec_icon(IconName::Power, 22.0, pal.amber_warn)),
+                    )
                     .child(
                         div()
                             .flex()
+                            .flex_col()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(vec_icon(IconName::ShieldAlert, 19.0, pal.amber_warn))
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(ts.title_md)
+                                    .text_size(ts.caption)
+                                    .text_color(pal.amber_warn)
+                                    .child(format!("内存工作台中尚有 {} 张未落盘的数据表", count)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ts.hero_xl)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("内存工作台里还有 {} 张未落盘的数据表", count)),
+                                    .text_color(pal.ink_primary)
+                                    .child("结束本次内存会话"),
                             ),
                     )
+                    .child(div().w(px(150.0)).h(px(1.0)).bg(pal.border_strong))
                     .child(
                         div()
-                            .text_size(ts.body)
-                            .text_color(pal.ink_secondary)
-                            .child("纯内存工作台在关闭后将 100% 物理清零，硬盘上绝不残留任何隐式文件或缓存碎片。"),
-                    )
-                    .child(
-                        div()
-                            .pt(px(8.0))
+                            .w_full()
                             .flex()
                             .items_center()
-                            .justify_end()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .id("stay-btn")
-                                    .cursor_pointer()
-                                    .px(px(14.0))
-                                    .py(px(7.5))
-                                    .rounded(px(8.0))
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_secondary)
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_confirm_open = false;
-                                        cx.notify();
-                                    }))
-                                    .child("留下继续"),
-                            )
+                            .justify_center()
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .id("save-before-exit-btn")
                                     .cursor_pointer()
-                                    .px(px(14.0))
-                                    .py(px(7.5))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface)
-                                    .border_1()
-                                    .border_color(pal.border_strong)
-                                    .text_size(ts.caption)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .px(px(20.0))
+                                    .py(px(10.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.accent)
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(ts.body)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         this.pick_and_save_memory_db(true, win, cx);
                                     }))
-                                    .child("存为用户库再离开…"),
+                                    .child(vec_icon(IconName::Save, 14.5, pal.accent_fg))
+                                    .child("落盘保存"),
                             )
                             .child(
                                 div()
                                     .id("wipe-and-exit-btn")
                                     .cursor_pointer()
-                                    .px(px(16.0))
-                                    .py(px(7.5))
-                                    .rounded(px(8.0))
-                                    .bg(pal.cinnabar_danger)
-                                    .text_color(gpui_kit::white())
-                                    .text_size(ts.caption)
+                                    .px(px(20.0))
+                                    .py(px(10.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.cinnabar_soft)
+                                    .border_1()
+                                    .border_color(pal.cinnabar_danger)
+                                    .hover(|s| s.bg(pal.cinnabar_danger).text_color(pal.cinnabar_fg))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(ts.body)
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.cinnabar_danger)
                                     .on_click(cx.listener(|this, _, win, _cx| {
                                         *this.allow_immediate_close.lock() = true;
                                         let _ = this.kernel.lock().shutdown();
                                         win.remove_window();
                                     }))
-                                    .child("彻底清空并退出"),
+                                    .child("销毁并退出"),
+                            )
+                            .child(
+                                div()
+                                    .id("stay-btn")
+                                    .cursor_pointer()
+                                    .px(px(18.0))
+                                    .py(px(10.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .hover(|s| {
+                                        s.border_color(pal.border_strong)
+                                            .bg(pal.surface_hover)
+                                            .text_color(pal.ink_primary)
+                                    })
+                                    .text_size(ts.body)
+                                    .text_color(pal.ink_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_confirm_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("返回继续"),
                             ),
                     ),
             )

@@ -4,6 +4,7 @@ members = [
     "crates/aurry-proto",
     "crates/aurry-storage",
     "crates/aurry-core",
+    "crates/aurry-agent",
     "crates/aurry-app",
 ]
 
@@ -16,19 +17,18 @@ license = "Apache-2.0"
 aurry-proto = { path = "crates/aurry-proto" }
 aurry-storage = { path = "crates/aurry-storage" }
 aurry-core = { path = "crates/aurry-core" }
+aurry-agent = { path = "crates/aurry-agent" }
 
 gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql", "tree-sitter-python"] }
 lsp-types = "0.97"
 sqlformat = "0.3"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-rfd = "0.15"
 dirs = "6.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
 regex = "1.11"
 parking_lot = "0.12"
@@ -36,10 +36,34 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 pinyin = "0.11"
 icu_collator = "2.4"
 icu_locale_core = "2.4"
+calamine = { version = "0.38", features = ["dates"] }
+office-crypto = "0.4"
+rust_xlsxwriter = "0.102"
+chardetng = "0.1"
+encoding_rs = "0.8"
+csv = "1.4"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+# M4：AI-Native Agent Harness + 四道涉密铁闸 + 纯 Rust 冻结标准库 Python 沙箱
+reqwest = { version = "0.13", features = ["json", "stream"] }
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures-util = "0.3"
+sqlparser = "0.64"
+ipnet = "2.12"
+fpe = "0.7"
+aes = "0.9"
+aho-corasick = "1.1"
+sha2 = "0.10"
+similar = "2.7"
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+rustpython = { version = "0.6", default-features = false, features = ["freeze-stdlib", "importlib"] }
 
-# 让 GPUI 与 DuckDB 等重型底层库在开发期也保持优化编译（确保 120 FPS 丝滑体验，业务 crate 仍秒级增量编译）
+# 让 GPUI 与 DuckDB 等重型底层库在开发期也保持优化编译且关闭依赖巨型调试符号（既保 120 FPS 又将 target 从 33GB 压至 ~3GB）
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 opt-level = 3

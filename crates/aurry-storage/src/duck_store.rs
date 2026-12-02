@@ -1,19 +1,23 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use aurry_proto::{
-    CompletionKind, FolioTableCard, MutationCellDiff, MutationDiffRow, MutationKind,
-    MutationPreview, SchemaCompletionItem, SchemaSection, SensitivityLevel, SheetColumn,
-    SheetPage, SortState, TableRef, WorkspaceKind,
+    ActiveColumnFilter, AssetClassificationItem, ColumnProfile, ColumnProfileKind, CompletionKind,
+    DistributionBucket, ExportOptions, ExportReceipt, FolioTableCard, ImportConflictPolicy,
+    MutationCellDiff, MutationDiffRow, MutationKind, MutationPreview, NumericProfileMetrics,
+    SchemaCompletionItem, SchemaSection, SensitivityLevel, SheetColumn, SheetPage, SortState,
+    StagedImportTable, TableRef, TemporalGranularity, TemporalProfileMetrics, TextLengthMetrics,
+    WorkspaceKind,
 };
 use duckdb::Connection;
 use duckdb::types::ValueRef;
 use uuid::Uuid;
 
 use crate::cn_format::{
-    classify_column_sensitivity, compare_zh_pinyin, has_cjk, pinyin_full, pinyin_initials,
-    soften_secret_preview,
+    classify_column_sensitivity, classify_column_sensitivity_with_reason, compare_zh_pinyin, has_cjk,
+    pinyin_full, pinyin_initials, soften_secret_preview,
 };
 
 const TRASH_PREFIX: &str = "__aurry_trash_";
@@ -231,13 +235,92 @@ impl DuckStore {
         Ok(sections)
     }
 
-    /// 获取「全屏册页画卷」全部表卡片（含真实前 3 行 × 3 列微缩剪影与涉密柔化）
-    pub fn list_folio_cards(
+    /// 一次系统表查询拉取当前库全部可见表的列清单（消除百表 N+1 DESCRIBE 瓶颈）
+    fn batch_columns_by_table(&self) -> HashMap<(String, String, String), Vec<(String, String)>> {
+        let mut map: HashMap<(String, String, String), Vec<(String, String)>> = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT database_name, schema_name, table_name, column_name, data_type
+             FROM duckdb_columns()
+             WHERE database_name NOT IN ('system', 'temp')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY database_name, schema_name, table_name, column_index",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            for (db, sc, tbl, col, dtype) in rows.flatten() {
+                if is_internal_shadow_name(&tbl) {
+                    continue;
+                }
+                map.entry((db, sc, tbl)).or_default().push((col, dtype));
+            }
+        }
+        map
+    }
+
+    /// 极速判断当前库是否仅含唯一一张可见表（用于打开单表库时自动直达，避免触发百表全量扫描）
+    pub fn single_visible_table_if_only_one(&self) -> Option<TableRef> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT database_name, schema_name, table_name, FALSE AS is_view
+                 FROM duckdb_tables()
+                 WHERE database_name NOT IN ('system', 'temp')
+                   AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                 UNION ALL
+                 SELECT database_name, schema_name, view_name AS table_name, TRUE AS is_view
+                 FROM duckdb_views()
+                 WHERE database_name NOT IN ('system', 'temp')
+                   AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                   AND NOT internal",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .ok()?;
+        let mut found: Option<TableRef> = None;
+        for (catalog, schema, name, is_view) in rows.flatten() {
+            if is_internal_shadow_name(&name) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let is_external = catalog != self.primary_catalog;
+            found = Some(TableRef {
+                catalog,
+                schema,
+                name,
+                is_view,
+                is_external,
+            });
+        }
+        found
+    }
+
+    /// 单趟批量加载 Schema 分区、画卷表卡片与 SQL 智能补全词条（百表冷加载从秒级压至数十毫秒）
+    pub fn load_catalog_bundle(
         &self,
         provenance_lookup: impl Fn(&str, &str) -> Option<String>,
         sensitivity_override: impl Fn(&str, &str, &str) -> Option<SensitivityLevel>,
-    ) -> Result<Vec<FolioTableCard>> {
-        let mut stmt = self.conn.prepare(
+    ) -> Result<(
+        Vec<SchemaSection>,
+        Vec<FolioTableCard>,
+        Vec<SchemaCompletionItem>,
+    )> {
+        let mut tbl_stmt = self.conn.prepare(
             "SELECT database_name, schema_name, table_name, column_count, estimated_size, FALSE AS is_view
              FROM duckdb_tables()
              WHERE database_name NOT IN ('system', 'temp')
@@ -251,20 +334,75 @@ impl DuckStore {
              ORDER BY 1, 2, 3",
         )?;
 
-        let raw_items: Vec<(String, String, String, usize, bool)> = stmt
+        let raw_items: Vec<(String, String, String, usize, u64, bool)> = tbl_stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3).unwrap_or(0) as usize,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+                    r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
                     r.get::<_, bool>(5)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut cards = Vec::new();
-        for (catalog, schema, name, col_count, is_view) in raw_items {
+        let mut schema_counts: HashMap<(String, String), usize> = HashMap::new();
+        for (catalog, schema, name, _, _, _) in &raw_items {
+            if !is_internal_shadow_name(name) {
+                *schema_counts
+                    .entry((catalog.clone(), schema.clone()))
+                    .or_default() += 1;
+            }
+        }
+
+        let mut sc_stmt = self.conn.prepare(
+            "SELECT database_name, schema_name
+             FROM duckdb_schemas()
+             WHERE database_name NOT IN ('system', 'temp')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY (database_name = ?1) DESC, (schema_name = 'main') DESC, schema_name ASC",
+        )?;
+        let sc_rows = sc_stmt.query_map([&self.primary_catalog], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut schemas = Vec::new();
+        for pair in sc_rows {
+            let (catalog, schema) = pair?;
+            let is_external = catalog != self.primary_catalog;
+            let count = schema_counts
+                .get(&(catalog.clone(), schema.clone()))
+                .copied()
+                .unwrap_or(0);
+            if is_external && schema != "main" && count == 0 {
+                continue;
+            }
+            schemas.push(SchemaSection {
+                catalog,
+                name: schema,
+                is_external,
+                table_count: count,
+            });
+        }
+
+        let cols_map = self.batch_columns_by_table();
+
+        let mut cards = Vec::with_capacity(raw_items.len());
+        let mut completions = Vec::with_capacity(raw_items.len() * 6);
+        for sc in &schemas {
+            if sc.name != "main" {
+                completions.push(SchemaCompletionItem {
+                    kind: CompletionKind::Schema,
+                    display_name: sc.name.clone(),
+                    insert_sql: quote_ident(&sc.name),
+                    context_hint: format!("分区 · {} 张表", sc.table_count),
+                    pinyin_initials: pinyin_initials(&sc.name),
+                    pinyin_full: pinyin_full(&sc.name),
+                });
+            }
+        }
+
+        for (catalog, schema, name, fallback_col_count, _est_rows, is_view) in raw_items {
             if is_internal_shadow_name(&name) {
                 continue;
             }
@@ -276,20 +414,187 @@ impl DuckStore {
                 is_view,
                 is_external,
             };
-            let card = self.build_folio_card(
+
+            let raw_cols = cols_map
+                .get(&(catalog, schema.clone(), name.clone()))
+                .cloned();
+            let cols: Vec<SheetColumn> = if let Some(rc) = raw_cols {
+                rc.into_iter()
+                    .map(|(cname, data_type)| {
+                        let is_numeric = is_numeric_duck_type(&data_type);
+                        let sensitivity = sensitivity_override(&schema, &name, &cname)
+                            .unwrap_or_else(|| classify_column_sensitivity(&cname, &[]));
+                        SheetColumn {
+                            name: cname,
+                            data_type,
+                            is_numeric,
+                            sensitivity,
+                        }
+                    })
+                    .collect()
+            } else {
+                self.describe_columns(&table_ref, |col_name| {
+                    sensitivity_override(&schema, &name, col_name)
+                })
+                .unwrap_or_default()
+            };
+
+            completions.push(SchemaCompletionItem {
+                kind: CompletionKind::Table,
+                display_name: name.clone(),
+                insert_sql: table_ref.qualified_sql(),
+                context_hint: if schema == "main" {
+                    if is_view { "视图".into() } else { "数据表".into() }
+                } else {
+                    format!("{} 分区", schema)
+                },
+                pinyin_initials: pinyin_initials(&name),
+                pinyin_full: pinyin_full(&name),
+            });
+            for col in &cols {
+                completions.push(SchemaCompletionItem {
+                    kind: CompletionKind::Column,
+                    display_name: col.name.clone(),
+                    insert_sql: quote_ident(&col.name),
+                    context_hint: format!("{} · {}", name, col.short_type_badge()),
+                    pinyin_initials: pinyin_initials(&col.name),
+                    pinyin_full: pinyin_full(&col.name),
+                });
+            }
+
+            let card = self.build_folio_card_with_cols(
                 table_ref,
-                col_count,
+                cols,
+                fallback_col_count,
                 provenance_lookup(&schema, &name),
                 |col_name| sensitivity_override(&schema, &name, col_name),
             )?;
             cards.push(card);
         }
+
+        Ok((schemas, cards, completions))
+    }
+
+    /// 涉密治理中心「库表密级雷达」：扫描全库字段密级、命中规则原因与柔化样本（涉密与敏感优先排序）
+    pub fn scan_asset_classification(
+        &self,
+        sens_override: impl Fn(&str, &str, &str) -> Option<SensitivityLevel>,
+    ) -> Result<Vec<AssetClassificationItem>> {
+        let mut tbl_stmt = self.conn.prepare(
+            "SELECT database_name, schema_name, table_name, FALSE AS is_view
+             FROM duckdb_tables()
+             WHERE database_name NOT IN ('system', 'temp')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+             UNION ALL
+             SELECT database_name, schema_name, view_name AS table_name, TRUE AS is_view
+             FROM duckdb_views()
+             WHERE database_name NOT IN ('system', 'temp')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND NOT internal
+             ORDER BY 1, 2, 3",
+        )?;
+        let raw_tbls: Vec<(String, String, String, bool)> = tbl_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let cols_map = self.batch_columns_by_table();
+        let mut items = Vec::new();
+
+        for (catalog, schema, name, is_view) in raw_tbls {
+            if is_internal_shadow_name(&name) {
+                continue;
+            }
+            let is_external = catalog != self.primary_catalog;
+            let tref = TableRef {
+                catalog: catalog.clone(),
+                schema: schema.clone(),
+                name: name.clone(),
+                is_view,
+                is_external,
+            };
+            let Some(cols) = cols_map.get(&(catalog, schema.clone(), name.clone())) else {
+                continue;
+            };
+            let sample_cols = cols.len().min(12);
+            let mut col_samples: Vec<Vec<String>> = vec![Vec::new(); sample_cols];
+            if sample_cols > 0 {
+                let proj = cols
+                    .iter()
+                    .take(sample_cols)
+                    .map(|(cn, _)| quote_ident(cn))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if let Ok(mut st) = self
+                    .conn
+                    .prepare(&format!("SELECT {} FROM {} LIMIT 3", proj, tref.qualified_sql()))
+                    && let Ok(mut rows) = st.query([])
+                {
+                    while let Ok(Some(row)) = rows.next() {
+                        for (ci, bucket) in col_samples.iter_mut().enumerate().take(sample_cols) {
+                            if let Some(s) = value_ref_to_string(row.get_ref(ci).ok()) {
+                                bucket.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (ci, (col_name, data_type)) in cols.iter().enumerate() {
+                let samples = col_samples.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+                let manual = sens_override(&schema, &name, col_name);
+                let (sensitivity, reason_cn, is_user_override) = match manual {
+                    Some(lvl) => (lvl, "人工手动标定".to_string(), true),
+                    None => {
+                        let (lvl, why) = classify_column_sensitivity_with_reason(col_name, samples);
+                        (lvl, why.to_string(), false)
+                    }
+                };
+                let sample_preview = samples
+                    .first()
+                    .map(|raw| {
+                        if sensitivity == SensitivityLevel::Secret {
+                            soften_secret_preview(raw)
+                        } else {
+                            raw.chars().take(18).collect()
+                        }
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+
+                items.push(AssetClassificationItem {
+                    table_ref: tref.clone(),
+                    column_name: col_name.clone(),
+                    data_type: data_type.clone(),
+                    sensitivity,
+                    reason_cn,
+                    is_user_override,
+                    sample_preview,
+                });
+            }
+        }
+
+        // 涉密最前 -> 敏感其次 -> 公开最后，方便一眼定位重点防护列
+        items.sort_by_key(|it| match it.sensitivity {
+            SensitivityLevel::Secret => 0u8,
+            SensitivityLevel::Sensitive => 1u8,
+            SensitivityLevel::Public => 2u8,
+        });
+        Ok(items)
+    }
+
+    /// 获取「全屏册页画卷」全部表卡片（含真实前 3 行 × 6 列微缩剪影与涉密柔化）
+    pub fn list_folio_cards(
+        &self,
+        provenance_lookup: impl Fn(&str, &str) -> Option<String>,
+        sensitivity_override: impl Fn(&str, &str, &str) -> Option<SensitivityLevel>,
+    ) -> Result<Vec<FolioTableCard>> {
+        let (_, cards, _) = self.load_catalog_bundle(provenance_lookup, sensitivity_override)?;
         Ok(cards)
     }
 
-    fn build_folio_card(
+    fn build_folio_card_with_cols(
         &self,
         table_ref: TableRef,
+        cols: Vec<SheetColumn>,
         fallback_col_count: usize,
         provenance: Option<String>,
         sens_override: impl Fn(&str) -> Option<SensitivityLevel>,
@@ -304,53 +609,79 @@ impl DuckStore {
             .map(|v| v.max(0) as u64)
             .unwrap_or(0);
 
-        let cols = self
-            .describe_columns(&table_ref, &sens_override)
-            .unwrap_or_default();
         let column_count = if cols.is_empty() {
             fallback_col_count
         } else {
             cols.len()
         };
 
-        let preview_cols: Vec<&SheetColumn> = cols.iter().take(3).collect();
+        let mut numeric_col_count = 0usize;
+        let mut temporal_col_count = 0usize;
+        let mut text_col_count = 0usize;
+        for c in &cols {
+            if c.is_numeric {
+                numeric_col_count += 1;
+            } else if c.is_temporal() {
+                temporal_col_count += 1;
+            } else {
+                text_col_count += 1;
+            }
+        }
+
+        let preview_cols: Vec<&SheetColumn> = cols.iter().take(6).collect();
         let preview_headers: Vec<String> = preview_cols.iter().map(|c| c.name.clone()).collect();
+        let preview_types: Vec<String> = preview_cols
+            .iter()
+            .map(|c| c.short_type_badge().to_string())
+            .collect();
         let preview_numeric: Vec<bool> = preview_cols.iter().map(|c| c.is_numeric).collect();
 
+        // 仅投影前 8 列取前 3 行，彻底避免百列超宽表全列扫描
+        let sample_col_count = cols.len().min(8);
         let mut preview_rows = Vec::new();
-        let mut col_samples: Vec<Vec<String>> = vec![Vec::new(); cols.len()];
+        let mut col_samples: Vec<Vec<String>> = vec![Vec::new(); sample_col_count];
 
-        if !cols.is_empty()
-            && let Ok(mut stmt) = self
+        if sample_col_count > 0 && row_count > 0 {
+            let proj_expr = cols
+                .iter()
+                .take(sample_col_count)
+                .map(|c| quote_ident(&c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Ok(mut stmt) = self
                 .conn
-                .prepare(&format!("SELECT * FROM {} LIMIT 5", qualified))
-            && let Ok(mut rows) = stmt.query([])
-        {
-            let mut r_idx = 0usize;
-            while let Ok(Some(row)) = rows.next() {
-                for (c_i, sample_bucket) in col_samples.iter_mut().enumerate().take(cols.len()) {
-                    if let Some(s) = value_ref_to_string(row.get_ref(c_i).ok()) {
-                        sample_bucket.push(s);
+                .prepare(&format!("SELECT {} FROM {} LIMIT 3", proj_expr, qualified))
+                && let Ok(mut rows) = stmt.query([])
+            {
+                let mut r_idx = 0usize;
+                while let Ok(Some(row)) = rows.next() {
+                    for (c_i, sample_bucket) in
+                        col_samples.iter_mut().enumerate().take(sample_col_count)
+                    {
+                        if let Some(s) = value_ref_to_string(row.get_ref(c_i).ok()) {
+                            sample_bucket.push(s);
+                        }
                     }
-                }
-                if r_idx < 3 {
-                    let mut mini_row = Vec::with_capacity(preview_cols.len());
-                    for c_i in 0..preview_cols.len() {
-                        let val = value_ref_to_string(row.get_ref(c_i).ok())
-                            .unwrap_or_else(|| "—".to_string());
-                        mini_row.push(val);
+                    if r_idx < 3 {
+                        let mut mini_row = Vec::with_capacity(preview_cols.len());
+                        for c_i in 0..preview_cols.len() {
+                            let val = value_ref_to_string(row.get_ref(c_i).ok())
+                                .unwrap_or_else(|| "—".to_string());
+                            mini_row.push(val);
+                        }
+                        preview_rows.push(mini_row);
                     }
-                    preview_rows.push(mini_row);
+                    r_idx += 1;
                 }
-                r_idx += 1;
             }
         }
 
         let mut has_secret_columns = false;
         let mut preview_secret = vec![false; preview_cols.len()];
         for (idx, col) in cols.iter().enumerate() {
+            let samples: &[String] = col_samples.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             let level = sens_override(&col.name)
-                .unwrap_or_else(|| classify_column_sensitivity(&col.name, &col_samples[idx]));
+                .unwrap_or_else(|| classify_column_sensitivity(&col.name, samples));
             if level == SensitivityLevel::Secret {
                 has_secret_columns = true;
                 if idx < preview_secret.len() {
@@ -370,8 +701,12 @@ impl DuckStore {
             table_ref,
             row_count,
             column_count,
+            numeric_col_count,
+            temporal_col_count,
+            text_col_count,
             has_secret_columns,
             preview_headers,
+            preview_types,
             preview_numeric,
             preview_secret,
             preview_rows,
@@ -409,80 +744,10 @@ impl DuckStore {
         Ok(out)
     }
 
-    /// 列出所有 Schema、表名与列名补全词条（含拼音首字母与全拼索引）
+    /// 列出所有 Schema、表名与列名补全词条（含拼音首字母与全拼索引，使用单次系统表查询）
     pub fn list_completion_items(&self) -> Result<Vec<SchemaCompletionItem>> {
-        let mut items = Vec::new();
-
-        for sc in self.list_schemas()? {
-            if sc.name != "main" {
-                items.push(SchemaCompletionItem {
-                    kind: CompletionKind::Schema,
-                    display_name: sc.name.clone(),
-                    insert_sql: quote_ident(&sc.name),
-                    context_hint: format!("分区 · {} 张表", sc.table_count),
-                    pinyin_initials: pinyin_initials(&sc.name),
-                    pinyin_full: pinyin_full(&sc.name),
-                });
-            }
-        }
-
-        let mut stmt = self.conn.prepare(
-            "SELECT database_name, schema_name, table_name, FALSE AS is_view
-             FROM duckdb_tables()
-             WHERE database_name NOT IN ('system', 'temp')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
-             UNION ALL
-             SELECT database_name, schema_name, view_name AS table_name, TRUE AS is_view
-             FROM duckdb_views()
-             WHERE database_name NOT IN ('system', 'temp')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
-               AND NOT internal
-             ORDER BY 1, 2, 3",
-        )?;
-        let tbls: Vec<(String, String, String, bool)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        for (catalog, schema, name, is_view) in tbls {
-            if is_internal_shadow_name(&name) {
-                continue;
-            }
-            let is_external = catalog != self.primary_catalog;
-            let tref = TableRef {
-                catalog,
-                schema: schema.clone(),
-                name: name.clone(),
-                is_view,
-                is_external,
-            };
-            items.push(SchemaCompletionItem {
-                kind: CompletionKind::Table,
-                display_name: name.clone(),
-                insert_sql: tref.qualified_sql(),
-                context_hint: if schema == "main" {
-                    if is_view { "视图".into() } else { "数据表".into() }
-                } else {
-                    format!("{} 分区", schema)
-                },
-                pinyin_initials: pinyin_initials(&name),
-                pinyin_full: pinyin_full(&name),
-            });
-
-            if let Ok(cols) = self.describe_columns(&tref, |_| None) {
-                for col in cols {
-                    items.push(SchemaCompletionItem {
-                        kind: CompletionKind::Column,
-                        display_name: col.name.clone(),
-                        insert_sql: quote_ident(&col.name),
-                        context_hint: format!("{} · {}", name, col.short_type_badge()),
-                        pinyin_initials: pinyin_initials(&col.name),
-                        pinyin_full: pinyin_full(&col.name),
-                    });
-                }
-            }
-        }
-
-        Ok(items)
+        let (_, _, completions) = self.load_catalog_bundle(|_, _| None, |_, _, _| None)?;
+        Ok(completions)
     }
 
     /// 执行全屏数据账册查询（支持多语句脚本 + 滑动窗口分页 + 敏感度覆写）
@@ -492,7 +757,8 @@ impl DuckStore {
         summary_tag: Option<String>,
         offset: u64,
         limit: u64,
-        sort_state: Option<SortState>,
+        sort_states: Vec<SortState>,
+        active_filters: Vec<ActiveColumnFilter>,
         sens_override: impl Fn(&str) -> Option<SensitivityLevel>,
     ) -> Result<SheetPage> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
@@ -533,7 +799,8 @@ impl DuckStore {
                 total_rows: 1,
                 offset: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                sort_state: None,
+                sort_states: Vec::new(),
+                active_filters: Vec::new(),
             });
         }
 
@@ -600,7 +867,8 @@ impl DuckStore {
             total_rows,
             offset,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            sort_state,
+            sort_states,
+            active_filters,
         })
     }
 
@@ -639,12 +907,12 @@ impl DuckStore {
         Ok(rows)
     }
 
-    /// 对当前查询或底表按指定列排序（中文文本列自动启用 ICU4X 汉语拼音字典序）
-    pub fn query_sorted_by_column(
+    /// 将多列漏斗筛选条件与单列/多重列排序（支持多列混合 ICU4X 汉语拼音序）在 `base_sql` 上正交组合查询
+    pub fn query_with_filters_and_sort(
         &self,
         base_sql: &str,
-        column_name: &str,
-        descending: bool,
+        raw_filters: &[(String, String)],
+        sort_reqs: &[(String, bool)],
         limit: u64,
         sens_override: impl Fn(&str) -> Option<SensitivityLevel>,
     ) -> Result<SheetPage> {
@@ -655,92 +923,561 @@ impl DuckStore {
             .unwrap_or(base_sql)
             .trim()
             .trim_end_matches(';');
-        let clean_sql = strip_leading_sql_comments(last_raw);
+        let clean_base = strip_leading_sql_comments(last_raw);
+        if !is_select_like_sql(clean_base) {
+            bail!("当前基础语句不支持列筛选或排序");
+        }
 
-        let mut desc_stmt = self.conn.prepare(&format!("DESCRIBE ({})", clean_sql))?;
+        let mut desc_stmt = self.conn.prepare(&format!("DESCRIBE ({})", clean_base))?;
         let cols: Vec<(String, String)> = desc_stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let target_dtype = cols
-            .iter()
-            .find(|(n, _)| n == column_name)
-            .map(|(_, t)| t.clone())
-            .unwrap_or_else(|| "VARCHAR".into());
-
-        let q_col = quote_ident(column_name);
-        let dir_kw = if descending { "DESC" } else { "ASC" };
-        let dir_cn = if descending { "从高到低" } else { "从低到高" };
-
-        let use_pinyin = is_text_duck_type(&target_dtype) && {
-            let dist_sql = format!(
-                "SELECT DISTINCT CAST({} AS VARCHAR) FROM ({}) AS __d WHERE {} IS NOT NULL LIMIT 50000",
-                q_col, clean_sql, q_col
-            );
-            let mut stmt = self.conn.prepare(&dist_sql)?;
-            let mut dist_vals: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let contains_zh = dist_vals.iter().take(64).any(|s| has_cjk(s));
-            if contains_zh {
-                dist_vals.sort_by(|a, b| compare_zh_pinyin(a, b));
-                self.conn.execute_batch(
-                    "DROP TABLE IF EXISTS temp.__aurry_pinyin_order;
-                     CREATE TEMP TABLE __aurry_pinyin_order (val VARCHAR, ord BIGINT);",
-                )?;
-                for chunk in dist_vals.chunks(400).enumerate() {
-                    let base_idx = chunk.0 * 400;
-                    let values_sql = chunk
-                        .1
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "('{}', {})",
-                                v.replace('\'', "''"),
-                                (base_idx + i) as i64
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.conn.execute_batch(&format!(
-                        "INSERT INTO temp.__aurry_pinyin_order VALUES {};",
-                        values_sql
-                    ))?;
-                }
-                true
-            } else {
-                false
+        let mut predicates = Vec::new();
+        let mut compiled_filters = Vec::new();
+        for (col_name, expr) in raw_filters {
+            let trimmed = expr.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let Some((_, dtype)) = cols.iter().find(|(n, _)| n == col_name) else {
+                continue;
+            };
+            let (pred_sql, filter_meta) =
+                compile_column_filter_predicate(col_name, dtype, trimmed)?;
+            predicates.push(pred_sql);
+            compiled_filters.push(filter_meta);
+        }
+
+        let filtered_sql = if predicates.is_empty() {
+            clean_base.to_string()
+        } else {
+            format!(
+                "SELECT * FROM ({}) AS __flt WHERE {}",
+                clean_base,
+                predicates.join(" AND ")
+            )
         };
 
-        let (sorted_sql, tag) = if use_pinyin {
-            let dir_py_cn = if descending { "拼音 Z→A" } else { "拼音 A→Z" };
-            let sql = format!(
-                "-- 按「{}」汉语拼音排序\nSELECT __q.* FROM ({}) AS __q LEFT JOIN temp.__aurry_pinyin_order AS __pm ON CAST(__q.{} AS VARCHAR) = __pm.val ORDER BY __pm.ord {} NULLS LAST",
-                column_name, clean_sql, q_col, dir_kw
-            );
-            (sql, format!("按「{}」{}", column_name, dir_py_cn))
+        let mut sort_states = Vec::new();
+        let mut join_clauses = Vec::new();
+        let mut order_terms = Vec::new();
+
+        for (idx, (column_name, descending)) in sort_reqs.iter().enumerate() {
+            let Some((_, target_dtype)) = cols.iter().find(|(n, _)| n == column_name) else {
+                continue;
+            };
+
+            let q_col = quote_ident(column_name);
+            let dir_kw = if *descending { "DESC" } else { "ASC" };
+            let pinyin_tbl = format!("__aurry_pinyin_order_{}", idx);
+
+            let use_pinyin = is_text_duck_type(target_dtype) && {
+                let dist_sql = format!(
+                    "SELECT DISTINCT CAST({} AS VARCHAR) FROM ({}) AS __d WHERE {} IS NOT NULL LIMIT 50000",
+                    q_col, filtered_sql, q_col
+                );
+                let mut stmt = self.conn.prepare(&dist_sql)?;
+                let mut dist_vals: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let contains_zh = dist_vals.iter().take(64).any(|s| has_cjk(s));
+                if contains_zh {
+                    dist_vals.sort_by(|a, b| compare_zh_pinyin(a, b));
+                    self.conn.execute_batch(&format!(
+                        "DROP TABLE IF EXISTS temp.{0};
+                         CREATE TEMP TABLE {0} (val VARCHAR, ord BIGINT);",
+                        pinyin_tbl
+                    ))?;
+                    for chunk in dist_vals.chunks(400).enumerate() {
+                        let base_idx = chunk.0 * 400;
+                        let values_sql = chunk
+                            .1
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                format!(
+                                    "('{}', {})",
+                                    v.replace('\'', "''"),
+                                    (base_idx + i) as i64
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.conn.execute_batch(&format!(
+                            "INSERT INTO temp.{} VALUES {};",
+                            pinyin_tbl, values_sql
+                        ))?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if use_pinyin {
+                let alias = format!("__pm_{}", idx);
+                join_clauses.push(format!(
+                    "LEFT JOIN temp.{} AS {} ON CAST(__q.{} AS VARCHAR) = {}.val",
+                    pinyin_tbl, alias, q_col, alias
+                ));
+                order_terms.push(format!("{}.ord {} NULLS LAST", alias, dir_kw));
+            } else {
+                order_terms.push(format!("__q.{} {} NULLS LAST", q_col, dir_kw));
+            }
+
+            sort_states.push(SortState {
+                column: column_name.clone(),
+                descending: *descending,
+                pinyin_collation: use_pinyin,
+            });
+        }
+
+        let final_sql = if order_terms.is_empty() {
+            filtered_sql
+        } else if join_clauses.is_empty() {
+            format!(
+                "SELECT * FROM ({}) AS __q ORDER BY {}",
+                filtered_sql,
+                order_terms.join(", ")
+            )
         } else {
-            let sql = format!(
-                "SELECT * FROM ({}) AS __q ORDER BY {} {} NULLS LAST",
-                clean_sql, q_col, dir_kw
-            );
-            (sql, format!("按「{}」{}", column_name, dir_cn))
+            format!(
+                "SELECT __q.* FROM ({}) AS __q {} ORDER BY {}",
+                filtered_sql,
+                join_clauses.join(" "),
+                order_terms.join(", ")
+            )
         };
 
         self.query_sheet_page(
-            &sorted_sql,
-            Some(tag),
+            &final_sql,
+            None,
             0,
             limit,
-            Some(SortState {
-                column: column_name.to_string(),
-                descending,
-                pinyin_collation: use_pinyin,
-            }),
+            sort_states,
+            compiled_filters,
             sens_override,
         )
+    }
+
+    /// 双击表头计算的列全景统计指标与自适应分布直方图/时间粒度图/高频图数据
+    pub fn profile_column(
+        &self,
+        active_sql: &str,
+        col: &SheetColumn,
+        temporal_granularity: TemporalGranularity,
+    ) -> Result<ColumnProfile> {
+        let started = Instant::now();
+        let statements = split_sql_statements(active_sql.trim().trim_end_matches(';'));
+        let last_raw = statements
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or(active_sql)
+            .trim()
+            .trim_end_matches(';');
+        let clean_sql = strip_leading_sql_comments(last_raw);
+        if !is_select_like_sql(clean_sql) {
+            bail!("当前查询不支持列统计画像");
+        }
+
+        let qc = quote_ident(&col.name);
+        let (total_rows, non_null_count, distinct_count): (u64, u64, u64) = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COUNT({qc}), COUNT(DISTINCT {qc}) FROM ({clean_sql}) AS __base"
+            ),
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                ))
+            },
+        )?;
+        let null_count = total_rows.saturating_sub(non_null_count);
+
+        let mut numeric = None;
+        let mut temporal = None;
+        let mut text_len = None;
+        let mut buckets = Vec::new();
+
+        let kind = if col.is_numeric {
+            if non_null_count > 0 {
+                let stats_sql = format!(
+                    "SELECT
+                        COALESCE(MIN(v), 0.0),
+                        COALESCE(QUANTILE_CONT(v, 0.25), 0.0),
+                        COALESCE(MEDIAN(v), 0.0),
+                        COALESCE(AVG(v), 0.0),
+                        COALESCE(QUANTILE_CONT(v, 0.75), 0.0),
+                        COALESCE(MAX(v), 0.0),
+                        COALESCE(STDDEV_SAMP(v), 0.0),
+                        COALESCE(SUM(v), 0.0)
+                     FROM (
+                        SELECT TRY_CAST({qc} AS DOUBLE) AS v
+                        FROM ({clean_sql}) AS __n
+                        WHERE TRY_CAST({qc} AS DOUBLE) IS NOT NULL
+                     )"
+                );
+                let (min_v, p25, median, mean, p75, max_v, std_dev, sum_v): (
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                    f64,
+                ) = self.conn.query_row(&stats_sql, [], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })?;
+
+                numeric = Some(NumericProfileMetrics {
+                    min: min_v,
+                    p25,
+                    median,
+                    mean,
+                    p75,
+                    max: max_v,
+                    std_dev,
+                    sum: sum_v,
+                });
+
+                if (max_v - min_v).abs() < 1e-12 {
+                    buckets.push(DistributionBucket {
+                        label: format_compact_metric(min_v),
+                        detail: format!("= {}", format_compact_metric(min_v)),
+                        count: non_null_count,
+                        share: 1.0,
+                        filter_expr: Some(format!("={}", format_compact_metric(min_v))),
+                    });
+                } else {
+                    let bin_total = 12usize;
+                    let step = (max_v - min_v) / (bin_total as f64);
+                    let hist_sql = format!(
+                        "SELECT
+                            LEAST(GREATEST(CAST(FLOOR((v - ({min_v})) / ({step})) AS BIGINT), 0), 11) AS b,
+                            COUNT(*) AS cnt
+                         FROM (
+                            SELECT TRY_CAST({qc} AS DOUBLE) AS v
+                            FROM ({clean_sql}) AS __h
+                            WHERE TRY_CAST({qc} AS DOUBLE) IS NOT NULL
+                         )
+                         GROUP BY b
+                         ORDER BY b ASC"
+                    );
+                    let mut counts = [0u64; 12];
+                    let mut stmt = self.conn.prepare(&hist_sql)?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    for pair in rows {
+                        let (b, c) = pair?;
+                        if (0..12).contains(&b) {
+                            counts[b as usize] = c.max(0) as u64;
+                        }
+                    }
+                    for (i, &cnt) in counts.iter().enumerate() {
+                        let lo = min_v + (i as f64) * step;
+                        let hi = if i + 1 == bin_total {
+                            max_v
+                        } else {
+                            min_v + ((i + 1) as f64) * step
+                        };
+                        buckets.push(DistributionBucket {
+                            label: format_compact_metric(lo),
+                            detail: format!(
+                                "{} .. {}",
+                                format_compact_metric(lo),
+                                format_compact_metric(hi)
+                            ),
+                            count: cnt,
+                            share: (cnt as f64) / (non_null_count.max(1) as f64),
+                            filter_expr: Some(format!("{:.2}..{:.2}", lo, hi)),
+                        });
+                    }
+                }
+            }
+            ColumnProfileKind::Numeric
+        } else if col.is_temporal() {
+            if non_null_count > 0 {
+                let is_pure_date = col.data_type.to_ascii_uppercase() == "DATE";
+                let (min_val, max_val, span_secs): (String, String, f64) = self
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT
+                                COALESCE(CAST(MIN({qc}) AS VARCHAR), '—'),
+                                COALESCE(CAST(MAX({qc}) AS VARCHAR), '—'),
+                                COALESCE(
+                                    EPOCH(MAX(TRY_CAST({qc} AS TIMESTAMP)))
+                                    - EPOCH(MIN(TRY_CAST({qc} AS TIMESTAMP))),
+                                    0.0
+                                )
+                             FROM ({clean_sql}) AS __t WHERE {qc} IS NOT NULL"
+                        ),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, f64>(2).unwrap_or(0.0))),
+                    )
+                    .unwrap_or_else(|_| ("—".into(), "—".into(), 0.0));
+
+                let span_secs = span_secs.max(0.0);
+                let span_days = span_secs / 86_400.0;
+                let active_granularity = match temporal_granularity {
+                    TemporalGranularity::Auto => {
+                        if span_days > 1095.0 {
+                            TemporalGranularity::Year
+                        } else if span_days > 540.0 {
+                            TemporalGranularity::Quarter
+                        } else if span_days > 120.0 {
+                            TemporalGranularity::Month
+                        } else if span_days > 35.0 {
+                            TemporalGranularity::Week
+                        } else if span_days > 2.5 || is_pure_date {
+                            TemporalGranularity::Day
+                        } else {
+                            TemporalGranularity::Hour
+                        }
+                    }
+                    other => other,
+                };
+
+                let (trunc_unit, lbl_sql, detail_sql, end_expr_sql) = match active_granularity {
+                    TemporalGranularity::Year => (
+                        "year",
+                        "STRFTIME(b, '%Y年')".to_string(),
+                        "STRFTIME(b, '%Y年')".to_string(),
+                        if is_pure_date {
+                            "STRFTIME(b, '%Y-01-01') || '..' || STRFTIME(b, '%Y-12-31')"
+                        } else {
+                            "STRFTIME(b, '%Y-01-01') || '..' || STRFTIME(b, '%Y-12-31 23:59:59')"
+                        },
+                    ),
+                    TemporalGranularity::Quarter => (
+                        "quarter",
+                        "SUBSTR(STRFTIME(b, '%Y'), 3, 2) || ' Q' || CAST(EXTRACT(QUARTER FROM b) AS VARCHAR)".to_string(),
+                        "STRFTIME(b, '%Y年') || ' 第' || CAST(EXTRACT(QUARTER FROM b) AS VARCHAR) || '季度'".to_string(),
+                        if is_pure_date {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 3 MONTH - INTERVAL 1 DAY, '%Y-%m-%d')"
+                        } else {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 3 MONTH - INTERVAL 1 DAY, '%Y-%m-%d 23:59:59')"
+                        },
+                    ),
+                    TemporalGranularity::Month => (
+                        "month",
+                        "STRFTIME(b, '%y-%m')".to_string(),
+                        "STRFTIME(b, '%Y年%m月')".to_string(),
+                        if is_pure_date {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 1 MONTH - INTERVAL 1 DAY, '%Y-%m-%d')"
+                        } else {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 1 MONTH - INTERVAL 1 DAY, '%Y-%m-%d 23:59:59')"
+                        },
+                    ),
+                    TemporalGranularity::Week => (
+                        "week",
+                        "STRFTIME(b, '%m-%d')".to_string(),
+                        "STRFTIME(b, '%Y-%m-%d') || ' ~ ' || STRFTIME(b + INTERVAL 6 DAY, '%m-%d')".to_string(),
+                        if is_pure_date {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 6 DAY, '%Y-%m-%d')"
+                        } else {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b + INTERVAL 6 DAY, '%Y-%m-%d 23:59:59')"
+                        },
+                    ),
+                    TemporalGranularity::Day | TemporalGranularity::Auto => (
+                        "day",
+                        "STRFTIME(b, '%m-%d')".to_string(),
+                        "STRFTIME(b, '%Y-%m-%d')".to_string(),
+                        if is_pure_date {
+                            "'=' || STRFTIME(b, '%Y-%m-%d')"
+                        } else {
+                            "STRFTIME(b, '%Y-%m-%d') || '..' || STRFTIME(b, '%Y-%m-%d 23:59:59')"
+                        },
+                    ),
+                    TemporalGranularity::Hour => (
+                        "hour",
+                        "STRFTIME(b, '%H时')".to_string(),
+                        "STRFTIME(b, '%Y-%m-%d %H:00')".to_string(),
+                        "STRFTIME(b, '%Y-%m-%d %H:00:00') || '..' || STRFTIME(b, '%Y-%m-%d %H:59:59')",
+                    ),
+                };
+
+                let period_count: u64 = self
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(DISTINCT DATE_TRUNC('{trunc_unit}', TRY_CAST({qc} AS TIMESTAMP)))
+                             FROM ({clean_sql}) AS __tp
+                             WHERE TRY_CAST({qc} AS TIMESTAMP) IS NOT NULL"
+                        ),
+                        [],
+                        |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64),
+                    )
+                    .unwrap_or(0);
+
+                let ts_sql = format!(
+                    "WITH grouped AS (
+                        SELECT DATE_TRUNC('{trunc_unit}', TRY_CAST({qc} AS TIMESTAMP)) AS b,
+                               COUNT(*) AS cnt
+                        FROM ({clean_sql}) AS __tb
+                        WHERE TRY_CAST({qc} AS TIMESTAMP) IS NOT NULL
+                        GROUP BY b
+                        ORDER BY b ASC
+                        LIMIT 48
+                     )
+                     SELECT {lbl_sql}, {detail_sql}, cnt, {end_expr_sql}
+                     FROM grouped
+                     ORDER BY b ASC"
+                );
+                let mut peak_label = String::new();
+                let mut peak_count = 0u64;
+                if let Ok(mut stmt) = self.conn.prepare(&ts_sql)
+                    && let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                {
+                    for item in rows.flatten() {
+                        let (short_lbl, detail_lbl, cnt_i, flt_expr) = item;
+                        let cnt = cnt_i.max(0) as u64;
+                        if cnt > peak_count {
+                            peak_count = cnt;
+                            peak_label = detail_lbl.clone();
+                        }
+                        buckets.push(DistributionBucket {
+                            label: short_lbl,
+                            detail: detail_lbl,
+                            count: cnt,
+                            share: (cnt as f64) / (non_null_count.max(1) as f64),
+                            filter_expr: Some(flt_expr),
+                        });
+                    }
+                }
+
+                // 周一(1) ~ 周日(7) 周内分布节律
+                let mut weekday_counts = [0u64; 7];
+                let dow_sql = format!(
+                    "SELECT CAST(EXTRACT(ISODOW FROM TRY_CAST({qc} AS TIMESTAMP)) AS INTEGER) AS d,
+                            COUNT(*) AS cnt
+                     FROM ({clean_sql}) AS __dow
+                     WHERE TRY_CAST({qc} AS TIMESTAMP) IS NOT NULL
+                     GROUP BY d"
+                );
+                if let Ok(mut stmt) = self.conn.prepare(&dow_sql)
+                    && let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?))
+                    })
+                {
+                    for item in rows.flatten() {
+                        let (d, c) = item;
+                        if (1..=7).contains(&d) {
+                            weekday_counts[(d - 1) as usize] = c.max(0) as u64;
+                        }
+                    }
+                }
+
+                temporal = Some(TemporalProfileMetrics {
+                    min_val,
+                    max_val,
+                    requested_granularity: temporal_granularity,
+                    active_granularity,
+                    span_human: format_temporal_span_cn(span_secs),
+                    period_count,
+                    peak_label,
+                    peak_count,
+                    weekday_counts,
+                });
+            }
+            ColumnProfileKind::Temporal
+        } else {
+            if non_null_count > 0 {
+                let (min_c, max_c, avg_c): (i64, i64, f64) = self.conn.query_row(
+                    &format!(
+                        "SELECT
+                            COALESCE(MIN(LENGTH(s)), 0),
+                            COALESCE(MAX(LENGTH(s)), 0),
+                            COALESCE(AVG(LENGTH(s)), 0.0)
+                         FROM (
+                            SELECT CAST({qc} AS VARCHAR) AS s
+                            FROM ({clean_sql}) AS __l
+                            WHERE {qc} IS NOT NULL
+                         )"
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                text_len = Some(TextLengthMetrics {
+                    min_chars: min_c.max(0) as usize,
+                    max_chars: max_c.max(0) as usize,
+                    avg_chars: avg_c,
+                });
+
+                let top_sql = format!(
+                    "SELECT CAST({qc} AS VARCHAR) AS val, COUNT(*) AS cnt
+                     FROM ({clean_sql}) AS __cat
+                     WHERE {qc} IS NOT NULL
+                     GROUP BY val
+                     ORDER BY cnt DESC, val ASC
+                     LIMIT 10"
+                );
+                let mut stmt = self.conn.prepare(&top_sql)?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for item in rows {
+                    let (raw_val, cnt_i) = item?;
+                    let cnt = cnt_i.max(0) as u64;
+                    let filter_expr = if col.sensitivity == SensitivityLevel::Secret {
+                        None
+                    } else {
+                        Some(format!("={}", raw_val))
+                    };
+                    let display_val = if col.sensitivity == SensitivityLevel::Secret {
+                        soften_secret_preview(&raw_val)
+                    } else {
+                        raw_val
+                    };
+                    let short_lbl: String = display_val.chars().take(8).collect();
+                    buckets.push(DistributionBucket {
+                        label: short_lbl,
+                        detail: display_val,
+                        count: cnt,
+                        share: (cnt as f64) / (total_rows.max(1) as f64),
+                        filter_expr,
+                    });
+                }
+            }
+            ColumnProfileKind::Categorical
+        };
+
+        Ok(ColumnProfile {
+            column_name: col.name.clone(),
+            data_type: col.data_type.clone(),
+            kind,
+            sensitivity: col.sensitivity,
+            total_rows,
+            non_null_count,
+            null_count,
+            distinct_count,
+            numeric,
+            temporal,
+            text_len,
+            buckets,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     /// 若输入为针对单张物理表的 `UPDATE` 或 `DELETE`，在影子临时表上执行零副作用预演并返回逐格差异
@@ -1183,6 +1920,262 @@ impl DuckStore {
         Ok(())
     }
 
+    /// M3：将已解析的二维表写入 `temp` 临时预演表（零正式库污染）
+    pub fn stage_parsed_sheet(
+        &self,
+        sheet: &crate::io_import::ParsedRawSheet,
+        header_row_idx: usize,
+        existing_temp_name: Option<&str>,
+        existing_id: Option<&str>,
+        existing_target_name: Option<&str>,
+        existing_schema: Option<&str>,
+        selected: bool,
+    ) -> Result<StagedImportTable> {
+        crate::io_import::stage_parsed_sheet_into_duck(
+            &self.conn,
+            sheet,
+            header_row_idx,
+            existing_temp_name,
+            existing_id,
+            existing_target_name,
+            existing_schema,
+            selected,
+        )
+    }
+
+    /// M3：将 Parquet / JSON 文件通过 DuckDB 静态内嵌引擎载入 `temp` 临时预演表
+    pub fn stage_direct_file(
+        &self,
+        direct: &crate::io_import::DirectDuckFile,
+    ) -> Result<StagedImportTable> {
+        crate::io_import::stage_direct_file_into_duck(&self.conn, direct)
+    }
+
+    /// 清理单张导入暂存表（放弃导入时零残留）
+    pub fn drop_temp_table(&self, temp_name: &str) {
+        let _ = self
+            .conn
+            .execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", quote_ident(temp_name)));
+    }
+
+    /// 判定当前主库某 Schema 下是否已存在同名表
+    pub fn table_exists(&self, schema: &str, name: &str) -> bool {
+        let sc = schema.replace('\'', "''");
+        let nm = name.replace('\'', "''");
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM duckdb_tables()
+                     WHERE database_name = current_database()
+                       AND schema_name = '{}' AND table_name = '{}'",
+                    sc, nm
+                ),
+                [],
+                |r| Ok(r.get::<_, i64>(0).unwrap_or(0) > 0),
+            )
+            .unwrap_or(false)
+    }
+
+    fn resolve_target_table_name(
+        &self,
+        schema: &str,
+        desired: &str,
+        policy: ImportConflictPolicy,
+    ) -> String {
+        let clean = crate::io_import::sanitize_table_name(desired);
+        if policy != ImportConflictPolicy::AutoRename || !self.table_exists(schema, &clean) {
+            return clean;
+        }
+        for idx in 2..=999 {
+            let cand = format!("{}_{}", clean, idx);
+            if !self.table_exists(schema, &cand) {
+                return cand;
+            }
+        }
+        format!("{}_{}", clean, Uuid::new_v4().simple())
+    }
+
+    /// M3：将单张 `temp` 暂存表正式物化为目标 Schema 下的持久/内存表
+    pub fn materialize_staged_table(
+        &mut self,
+        temp_name: &str,
+        target_schema: &str,
+        target_name: &str,
+        policy: ImportConflictPolicy,
+    ) -> Result<TableRef> {
+        let schema = if target_schema.trim().is_empty() {
+            "main"
+        } else {
+            target_schema.trim()
+        };
+        if schema != "main" {
+            self.create_schema(schema)?;
+        }
+        let final_name = self.resolve_target_table_name(schema, target_name, policy);
+        let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
+        let q_temp = format!("temp.{}", quote_ident(temp_name));
+
+        match policy {
+            ImportConflictPolicy::Replace => {
+                self.conn.execute_batch(&format!(
+                    "CREATE OR REPLACE TABLE {} AS SELECT * FROM {};",
+                    q_target, q_temp
+                ))?;
+            }
+            ImportConflictPolicy::Append if self.table_exists(schema, &final_name) => {
+                self.conn.execute_batch(&format!(
+                    "INSERT INTO {} BY NAME SELECT * FROM {};",
+                    q_target, q_temp
+                ))?;
+            }
+            _ => {
+                self.conn.execute_batch(&format!(
+                    "CREATE TABLE {} AS SELECT * FROM {};",
+                    q_target, q_temp
+                ))?;
+            }
+        }
+
+        let catalog = self.primary_catalog().to_string();
+        Ok(TableRef {
+            catalog,
+            schema: schema.to_string(),
+            name: final_name,
+            is_view: false,
+            is_external: false,
+        })
+    }
+
+    /// M3：将多张已勾选的暂存表通过 `UNION ALL BY NAME` 纵向合并为一张统一表
+    pub fn materialize_merged_staged_tables(
+        &mut self,
+        sources: &[(String, String)],
+        target_schema: &str,
+        target_name: &str,
+        add_source_col: bool,
+        policy: ImportConflictPolicy,
+    ) -> Result<TableRef> {
+        if sources.is_empty() {
+            bail!("未选择可合并的暂存表");
+        }
+        let schema = if target_schema.trim().is_empty() {
+            "main"
+        } else {
+            target_schema.trim()
+        };
+        if schema != "main" {
+            self.create_schema(schema)?;
+        }
+        let final_name = self.resolve_target_table_name(schema, target_name, policy);
+        let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
+
+        let parts: Vec<String> = sources
+            .iter()
+            .map(|(temp_tbl, src_lbl)| {
+                if add_source_col {
+                    format!(
+                        "SELECT *, '{}' AS \"来源表\" FROM temp.{}",
+                        src_lbl.replace('\'', "''"),
+                        quote_ident(temp_tbl)
+                    )
+                } else {
+                    format!("SELECT * FROM temp.{}", quote_ident(temp_tbl))
+                }
+            })
+            .collect();
+        let union_sql = parts.join("\nUNION ALL BY NAME\n");
+
+        match policy {
+            ImportConflictPolicy::Replace => {
+                self.conn.execute_batch(&format!(
+                    "CREATE OR REPLACE TABLE {} AS {};",
+                    q_target, union_sql
+                ))?;
+            }
+            ImportConflictPolicy::Append if self.table_exists(schema, &final_name) => {
+                self.conn.execute_batch(&format!(
+                    "INSERT INTO {} BY NAME {};",
+                    q_target, union_sql
+                ))?;
+            }
+            _ => {
+                self.conn.execute_batch(&format!(
+                    "CREATE TABLE {} AS {};",
+                    q_target, union_sql
+                ))?;
+            }
+        }
+
+        let catalog = self.primary_catalog().to_string();
+        Ok(TableRef {
+            catalog,
+            schema: schema.to_string(),
+            name: final_name,
+            is_view: false,
+            is_external: false,
+        })
+    }
+
+    /// M3：多格式防损导出查询结果（XLSX / CSV / Parquet / JSON，自动防科学计数法 + 中文列宽 + 可选涉密脱敏）
+    pub fn export_query_with_options(
+        &self,
+        sql: &str,
+        target_path: &Path,
+        options: &ExportOptions,
+        sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
+    ) -> Result<ExportReceipt> {
+        let preview =
+            self.query_sheet_page(sql, None, 0, 20, Vec::new(), Vec::new(), sens_lookup)?;
+        crate::io_export::export_query_with_options(
+            &self.conn,
+            sql,
+            &preview.columns,
+            target_path,
+            options,
+        )
+    }
+
+    /// M3：将多张表批量导出为同一份多 Sheet Excel 工作簿
+    pub fn export_tables_to_xlsx_workbook(
+        &self,
+        tables: &[TableRef],
+        target_path: &Path,
+        mask_secret_columns: bool,
+        sens_lookup: impl Fn(&TableRef, &str) -> Option<SensitivityLevel>,
+    ) -> Result<ExportReceipt> {
+        let cols_map = self.batch_columns_by_table();
+        let mut pairs = Vec::with_capacity(tables.len());
+        for tbl in tables {
+            let cols = if let Some(raw_cols) =
+                cols_map.get(&(tbl.catalog.clone(), tbl.schema.clone(), tbl.name.clone()))
+            {
+                raw_cols
+                    .iter()
+                    .map(|(cname, dtype)| {
+                        let is_numeric = is_numeric_duck_type(dtype);
+                        let sensitivity = sens_lookup(tbl, cname)
+                            .unwrap_or_else(|| classify_column_sensitivity(cname, &[]));
+                        SheetColumn {
+                            name: cname.clone(),
+                            data_type: dtype.clone(),
+                            is_numeric,
+                            sensitivity,
+                        }
+                    })
+                    .collect()
+            } else {
+                self.describe_columns(tbl, |c| sens_lookup(tbl, c))?
+            };
+            pairs.push((tbl.clone(), cols));
+        }
+        crate::io_export::export_tables_to_xlsx_workbook(
+            &self.conn,
+            &pairs,
+            target_path,
+            mask_secret_columns,
+        )
+    }
+
     /// 将任意查询结果通过 DuckDB 原生向量化引擎导出为 CSV / Parquet / JSON
     pub fn export_query_to_file(&self, sql: &str, target_path: &Path) -> Result<()> {
         let statements = split_sql_statements(sql.trim().trim_end_matches(';'));
@@ -1246,9 +2239,11 @@ impl DuckStore {
     /// 优雅安全关机收尾：清理会话回收站与撤回快照 + 用户库强制 CHECKPOINT 合并 .wal + 内存库粉碎溢写目录
     pub fn graceful_shutdown(&mut self) {
         self.purge_shadow_tables();
-        let _ = self
-            .conn
-            .execute_batch("DROP TABLE IF EXISTS temp.__aurry_pinyin_order;");
+        for i in 0..8 {
+            let _ = self
+                .conn
+                .execute_batch(&format!("DROP TABLE IF EXISTS temp.__aurry_pinyin_order_{};", i));
+        }
         if !self.kind.is_in_memory() {
             let _ = self.conn.execute_batch("CHECKPOINT;");
         }
@@ -1393,7 +2388,7 @@ fn is_text_duck_type(dtype: &str) -> bool {
     u.contains("CHAR") || u.contains("TEXT") || u.contains("STRING")
 }
 
-fn is_select_like_sql(sql: &str) -> bool {
+pub(crate) fn is_select_like_sql(sql: &str) -> bool {
     let upper = sql.trim_start().to_ascii_uppercase();
     upper.starts_with("SELECT")
         || upper.starts_with("WITH")
@@ -1405,7 +2400,7 @@ fn is_select_like_sql(sql: &str) -> bool {
         || upper.starts_with("FROM")
 }
 
-fn strip_leading_sql_comments(mut s: &str) -> &str {
+pub(crate) fn strip_leading_sql_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("--") {
@@ -1520,7 +2515,7 @@ fn value_ref_to_string(v: Option<ValueRef<'_>>) -> Option<String> {
     }
 }
 
-fn split_sql_statements(sql: &str) -> Vec<String> {
+pub(crate) fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -1565,4 +2560,309 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+fn is_temporal_duck_type(dtype: &str) -> bool {
+    let u = dtype.to_ascii_uppercase();
+    u.contains("DATE") || u.contains("TIME") || u.contains("INTERVAL")
+}
+
+fn parse_numeric_literal(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace([',', '_', ' '], "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = cleaned.strip_suffix('万') {
+        return prefix.parse::<f64>().ok().map(|v| v * 10_000.0);
+    }
+    if let Some(prefix) = cleaned.strip_suffix('亿') {
+        return prefix.parse::<f64>().ok().map(|v| v * 100_000_000.0);
+    }
+    cleaned.parse::<f64>().ok()
+}
+
+fn escape_sql_str(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// 智能表头漏斗筛选微语法编译器（按数值 / 时间 / 文本列自动适配）
+pub fn compile_column_filter_predicate(
+    col_name: &str,
+    dtype: &str,
+    raw_expr: &str,
+) -> Result<(String, ActiveColumnFilter)> {
+    let expr = raw_expr.trim();
+    if expr.is_empty() {
+        bail!("筛选条件不能为空");
+    }
+    let q_col = quote_ident(col_name);
+    let lower = expr.to_ascii_lowercase();
+    let is_num = is_numeric_duck_type(dtype);
+    let is_temp = is_temporal_duck_type(dtype);
+
+    // 1. 空值 / 非空快捷语法
+    if matches!(lower.as_str(), "null" | "=null" | "为空" | "空") {
+        return Ok((
+            format!("{} IS NULL", q_col),
+            ActiveColumnFilter {
+                column: col_name.to_string(),
+                raw_expr: expr.to_string(),
+                display_chip: format!("{} IS NULL", col_name),
+            },
+        ));
+    }
+    if matches!(lower.as_str(), "!null" | "!=null" | "非空" | "不为空") {
+        return Ok((
+            format!("{} IS NOT NULL", q_col),
+            ActiveColumnFilter {
+                column: col_name.to_string(),
+                raw_expr: expr.to_string(),
+                display_chip: format!("{} NOT NULL", col_name),
+            },
+        ));
+    }
+
+    // 2. 区间语法 `a..b`
+    if let Some((lhs, rhs)) = expr.split_once("..") {
+        let a = lhs.trim();
+        let b = rhs.trim();
+        if !a.is_empty() && !b.is_empty() {
+            if is_num
+                && let (Some(va), Some(vb)) = (parse_numeric_literal(a), parse_numeric_literal(b))
+            {
+                let (lo, hi) = if va <= vb { (va, vb) } else { (vb, va) };
+                return Ok((
+                    format!("TRY_CAST({} AS DOUBLE) BETWEEN {} AND {}", q_col, lo, hi),
+                    ActiveColumnFilter {
+                        column: col_name.to_string(),
+                        raw_expr: expr.to_string(),
+                        display_chip: format!("{} {}..{}", col_name, a, b),
+                    },
+                ));
+            }
+            return Ok((
+                format!(
+                    "CAST({} AS VARCHAR) BETWEEN '{}' AND '{}'",
+                    q_col,
+                    escape_sql_str(a),
+                    escape_sql_str(b)
+                ),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} {}..{}", col_name, a, b),
+                },
+            ));
+        }
+    }
+
+    // 3. 比较运算符（>=, <=, !=, <>, >, <, =）
+    let ops = [">=", "<=", "!=", "<>", ">", "<", "="];
+    for op in ops {
+        if let Some(rest) = expr.strip_prefix(op) {
+            let rhs = rest.trim();
+            if rhs.is_empty() {
+                bail!("筛选条件「{}」缺少比较值", expr);
+            }
+            let norm_op = if op == "<>" { "!=" } else { op };
+            if is_num {
+                let Some(val) = parse_numeric_literal(rhs) else {
+                    bail!("数值列「{}」无法解析数字：{}", col_name, rhs);
+                };
+                let pred = if norm_op == "!=" {
+                    format!("({} IS NULL OR TRY_CAST({} AS DOUBLE) != {})", q_col, q_col, val)
+                } else {
+                    format!("TRY_CAST({} AS DOUBLE) {} {}", q_col, norm_op, val)
+                };
+                return Ok((
+                    pred,
+                    ActiveColumnFilter {
+                        column: col_name.to_string(),
+                        raw_expr: expr.to_string(),
+                        display_chip: format!("{} {}{}", col_name, norm_op, rhs),
+                    },
+                ));
+            } else if is_temp {
+                let esc = escape_sql_str(rhs);
+                let pred = if norm_op == "!=" {
+                    format!("({} IS NULL OR CAST({} AS VARCHAR) != '{}')", q_col, q_col, esc)
+                } else {
+                    format!("CAST({} AS VARCHAR) {} '{}'", q_col, norm_op, esc)
+                };
+                return Ok((
+                    pred,
+                    ActiveColumnFilter {
+                        column: col_name.to_string(),
+                        raw_expr: expr.to_string(),
+                        display_chip: format!("{} {}{}", col_name, norm_op, rhs),
+                    },
+                ));
+            } else {
+                let esc = escape_sql_str(rhs);
+                let pred = if norm_op == "!=" {
+                    format!("({} IS NULL OR CAST({} AS VARCHAR) != '{}')", q_col, q_col, esc)
+                } else {
+                    format!("CAST({} AS VARCHAR) {} '{}'", q_col, norm_op, esc)
+                };
+                return Ok((
+                    pred,
+                    ActiveColumnFilter {
+                        column: col_name.to_string(),
+                        raw_expr: expr.to_string(),
+                        display_chip: format!("{} {}{}", col_name, norm_op, rhs),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 4. 前缀 ^ / 后缀 $ / 排除 ! / 显式模糊 ~
+    if let Some(rest) = expr.strip_prefix('^') {
+        let kw = rest.trim();
+        if !kw.is_empty() {
+            return Ok((
+                format!("CAST({} AS VARCHAR) ILIKE '{}%'", q_col, escape_sql_str(kw)),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} ^{}", col_name, kw),
+                },
+            ));
+        }
+    }
+    if let Some(rest) = expr.strip_prefix('$') {
+        let kw = rest.trim();
+        if !kw.is_empty() {
+            return Ok((
+                format!("CAST({} AS VARCHAR) ILIKE '%{}'", q_col, escape_sql_str(kw)),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} ${}", col_name, kw),
+                },
+            ));
+        }
+    }
+    if let Some(rest) = expr.strip_prefix('!') {
+        let kw = rest.trim();
+        if !kw.is_empty() {
+            return Ok((
+                format!(
+                    "({} IS NULL OR CAST({} AS VARCHAR) NOT ILIKE '%{}%')",
+                    q_col,
+                    q_col,
+                    escape_sql_str(kw)
+                ),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} !{}", col_name, kw),
+                },
+            ));
+        }
+    }
+    if let Some(rest) = expr.strip_prefix('~') {
+        let kw = rest.trim();
+        if !kw.is_empty() {
+            return Ok((
+                format!(
+                    "CAST({} AS VARCHAR) ILIKE '%{}%'",
+                    q_col,
+                    escape_sql_str(kw)
+                ),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} ~{}", col_name, kw),
+                },
+            ));
+        }
+    }
+
+    // 5. 默认裸输入：数值列若为合法数字则精确匹配（同时可输入 ~123 做模糊）；文本/时间列为包含查询
+    if is_num {
+        if let Some(val) = parse_numeric_literal(expr) {
+            return Ok((
+                format!("TRY_CAST({} AS DOUBLE) = {}", q_col, val),
+                ActiveColumnFilter {
+                    column: col_name.to_string(),
+                    raw_expr: expr.to_string(),
+                    display_chip: format!("{} = {}", col_name, expr),
+                },
+            ));
+        }
+        return Ok((
+            format!(
+                "CAST({} AS VARCHAR) ILIKE '%{}%'",
+                q_col,
+                escape_sql_str(expr)
+            ),
+            ActiveColumnFilter {
+                column: col_name.to_string(),
+                raw_expr: expr.to_string(),
+                display_chip: format!("{} ~{}", col_name, expr),
+            },
+        ));
+    }
+
+    Ok((
+        format!(
+            "CAST({} AS VARCHAR) ILIKE '%{}%'",
+            q_col,
+            escape_sql_str(expr)
+        ),
+        ActiveColumnFilter {
+            column: col_name.to_string(),
+            raw_expr: expr.to_string(),
+            display_chip: format!("{} ~{}", col_name, expr),
+        },
+    ))
+}
+
+fn format_temporal_span_cn(secs: f64) -> String {
+    if secs < 60.0 {
+        return "同一时刻".to_string();
+    }
+    let days = (secs / 86_400.0).floor() as u64;
+    if days >= 365 {
+        let years = days / 365;
+        let months = (days % 365) / 30;
+        if months > 0 {
+            format!("{} 年 {} 个月", years, months)
+        } else {
+            format!("{} 年", years)
+        }
+    } else if days >= 60 {
+        let months = days / 30;
+        let rem_days = days % 30;
+        if rem_days > 0 {
+            format!("{} 个月 {} 天", months, rem_days)
+        } else {
+            format!("{} 个月", months)
+        }
+    } else if days >= 1 {
+        format!("{} 天", days)
+    } else {
+        let hours = (secs / 3600.0).floor() as u64;
+        if hours >= 1 {
+            format!("{} 小时", hours)
+        } else {
+            format!("{} 分钟", (secs / 60.0).round() as u64)
+        }
+    }
+}
+
+fn format_compact_metric(v: f64) -> String {
+    let abs = v.abs();
+    if abs >= 100_000_000.0 {
+        format!("{:.2}亿", v / 100_000_000.0)
+    } else if abs >= 10_000.0 {
+        format!("{:.1}w", v / 10_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{:.1}k", v / 1_000.0)
+    } else if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.2}", v)
+    }
 }

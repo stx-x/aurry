@@ -1,0 +1,329 @@
+name: Release (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.0.0; defaults to v<Cargo.toml version>)"
+        required: false
+        default: ""
+      draft:
+        description: "Publish as draft release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  prepare:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine tag and version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${{ inputs.tag }}"
+            DRAFT="${{ inputs.draft }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+            DRAFT="false"
+          fi
+
+          if [[ -z "${RAW_TAG}" ]]; then
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            RAW_TAG="v${CARGO_VER}"
+          fi
+
+          VERSION="${RAW_TAG#v}"
+          echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "draft=${DRAFT}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: tag=${RAW_TAG}, version=${VERSION}, draft=${DRAFT}"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            os: macos-15
+            target: aarch64-apple-darwin
+            arch_label: macos-arm64
+            platform: macos
+          - label: macOS Intel (x64)
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch_label: macos-x64
+            platform: macos
+          - label: Windows x64 (MSVC)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch_label: windows-x64
+            platform: windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin aurry
+
+      - name: Package macOS .app, .dmg and .zip
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dmg-stage
+
+          APP_DIR="dist/Aurry.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+          cp "target/${TARGET}/release/aurry" "${APP_DIR}/Contents/MacOS/aurry"
+          chmod +x "${APP_DIR}/Contents/MacOS/aurry"
+
+          if [[ -f "crates/aurry-app/assets/icons/AppIcon.icns" ]]; then
+            cp "crates/aurry-app/assets/icons/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+          fi
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>zh_CN</string>
+              <key>CFBundleDisplayName</key>
+              <string>Aurry</string>
+              <key>CFBundleExecutable</key>
+              <string>aurry</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.aurry.workbench</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>Aurry</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION}</string>
+              <key>CFBundleVersion</key>
+              <string>${VERSION}</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.developer-tools</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>13.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSSupportsAutomaticGraphicsSwitching</key>
+              <true/>
+              <key>CFBundleDocumentTypes</key>
+              <array>
+                  <dict>
+                      <key>CFBundleTypeName</key>
+                      <string>DuckDB Database</string>
+                      <key>CFBundleTypeRole</key>
+                      <string>Editor</string>
+                      <key>CFBundleTypeExtensions</key>
+                      <array>
+                          <string>duckdb</string>
+                          <string>ddb</string>
+                      </array>
+                  </dict>
+                  <dict>
+                      <key>CFBundleTypeName</key>
+                      <string>Tabular Data File</string>
+                      <key>CFBundleTypeRole</key>
+                      <string>Viewer</string>
+                      <key>CFBundleTypeExtensions</key>
+                      <array>
+                          <string>csv</string>
+                          <string>tsv</string>
+                          <string>xlsx</string>
+                          <string>xls</string>
+                          <string>parquet</string>
+                      </array>
+                  </dict>
+              </array>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so Apple Silicon macOS executes cleanly
+          codesign --force --deep --sign - "${APP_DIR}"
+
+          ZIP_NAME="Aurry-${VERSION}-${ARCH_LABEL}.zip"
+          DMG_NAME="Aurry-${VERSION}-${ARCH_LABEL}.dmg"
+
+          ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "dist/${ZIP_NAME}"
+
+          cp -R "${APP_DIR}" "dist/dmg-stage/Aurry.app"
+          ln -s /Applications "dist/dmg-stage/Applications"
+
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Aurry ${VERSION}" \
+              -srcfolder "dist/dmg-stage" \
+              -ov -format UDZO \
+              "dist/${DMG_NAME}"; then
+              break
+            fi
+            echo "hdiutil retry ${attempt}..."
+            sleep 3
+          done
+
+          mkdir -p release-assets
+          mv "dist/${ZIP_NAME}" "dist/${DMG_NAME}" release-assets/
+          (
+            cd release-assets
+            shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+            shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256"
+          )
+          ls -lh release-assets
+
+      - name: Package Windows .zip
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $target = $env:TARGET
+          $archLabel = $env:ARCH_LABEL
+
+          $stageRoot = "dist\Aurry-${version}-${archLabel}"
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          Copy-Item "target\${target}\release\aurry.exe" "${stageRoot}\aurry.exe"
+
+          $readme = @"
+          Aurry v${version} (Windows x64)
+          ===============================
+
+          纯 Rust 原生构建（零外部 VC++ 运行库依赖），双击 aurry.exe 即可直接启动。
+
+          常用快捷键：
+          - Ctrl+K      : 聚焦底部指令栏
+          - Ctrl+J      : 切换沉浸式星轨协同对话空间
+          - Ctrl+E      : 展开 / 收起 SQL 编辑器
+          - Ctrl+Enter  : 执行当前 SQL
+          - Ctrl+/      : 切换 SQL 行注释
+          - Ctrl+,      : 打开偏好设置（通用视觉 / 涉密护栏 / 智能助手）
+          - Esc         : 返回上一级视图
+
+          密钥托管：
+          API Key 默认由 Windows 原生凭据管理器安全隔离存储，所有涉密脱敏对照仅驻留本机内存。
+          "@
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stageRoot) "README.txt"), $readme, [System.Text.UTF8Encoding]::new($false))
+
+          $zipName = "Aurry-${version}-${archLabel}.zip"
+          $zipPath = "release-assets\${zipName}"
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "${hash}  ${zipName}" | Set-Content -Encoding ascii -NoNewline "release-assets\${zipName}.sha256"
+          "`n" | Add-Content -Encoding ascii -NoNewline "release-assets\${zipName}.sha256"
+          Get-ChildItem release-assets
+
+      - name: Upload platform release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurry-${{ matrix.arch_label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Aurry ${{ needs.prepare.outputs.tag }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## Aurry ${{ needs.prepare.outputs.tag }}
+
+            纯 Rust + GPUI + DuckDB + SQLite + 内嵌沙箱打造的本地优先 AI-Native 数据工作台。
+
+            ### 下载安装包
+            | 平台 | 架构 | 推荐安装包 |
+            | --- | --- | --- |
+            | **macOS** | Apple Silicon (M1/M2/M3/M4) | `Aurry-${{ needs.prepare.outputs.version }}-macos-arm64.dmg` |
+            | **macOS** | Intel (x86_64) | `Aurry-${{ needs.prepare.outputs.version }}-macos-x64.dmg` |
+            | **Windows** | 64-bit (x64，免安装静态链接) | `Aurry-${{ needs.prepare.outputs.version }}-windows-x64.zip` |
+
+            ### 首次启动提示
+            - **macOS**：当前版本采用 Ad-hoc 签名，首次拖入「应用程序」后若系统提示无法验证开发者，请在终端执行一次：
+              ```bash
+              xattr -cr /Applications/Aurry.app
+              ```
+            - **Windows**：解压后直接双击 `aurry.exe` 即可运行（已静态链接运行库，无需安装 Visual C++ Redistributable）。若触发 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+            - **校验和**：请核对 `SHA256SUMS.txt`。

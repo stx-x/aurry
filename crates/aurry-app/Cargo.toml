@@ -12,9 +12,14 @@ path = "src/main.rs"
 aurry-proto.workspace = true
 aurry-storage.workspace = true
 aurry-core.workspace = true
+aurry-agent.workspace = true
 gpui-kit.workspace = true
 lsp-types.workspace = true
 sqlformat.workspace = true
-rfd.workspace = true
+dirs.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
+similar.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

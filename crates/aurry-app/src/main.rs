@@ -1,7 +1,16 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 extern crate gpui_kit as gpui;
 
+mod agent_view;
+mod ascii_pond;
 mod control_view;
+mod export_view;
 mod folio_view;
+mod import_view;
 mod omni_dock;
 mod palette;
 mod sheet_view;
@@ -25,7 +34,9 @@ actions!(
     [
         QuitApp,
         FocusOmniInput,
+        ToggleAgentSpace,
         ToggleSqlChamber,
+        ToggleSqlComment,
         OpenControlStage,
         EscapeBack,
         RunActiveSql,
@@ -49,15 +60,33 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            ui_kit::init_font_families(cx);
 
+            #[cfg(target_os = "macos")]
             cx.bind_keys([
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("cmd-k", FocusOmniInput, None),
-                KeyBinding::new("cmd-/", ToggleSqlChamber, None),
+                KeyBinding::new("cmd-j", ToggleAgentSpace, None),
+                KeyBinding::new("cmd-e", ToggleSqlChamber, None),
+                KeyBinding::new("cmd-/", ToggleSqlComment, None),
                 KeyBinding::new("cmd-,", OpenControlStage, None),
                 KeyBinding::new("cmd-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("cmd-c", CopySelectionTsv, Some("AurryWorkspace")),
+            ]);
+
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([
+                KeyBinding::new("alt-f4", QuitApp, None),
+                KeyBinding::new("ctrl-q", QuitApp, None),
+                KeyBinding::new("ctrl-k", FocusOmniInput, None),
+                KeyBinding::new("ctrl-j", ToggleAgentSpace, None),
+                KeyBinding::new("ctrl-e", ToggleSqlChamber, None),
+                KeyBinding::new("ctrl-/", ToggleSqlComment, None),
+                KeyBinding::new("ctrl-,", OpenControlStage, None),
+                KeyBinding::new("ctrl-enter", RunActiveSql, None),
+                KeyBinding::new("escape", EscapeBack, None),
+                KeyBinding::new("ctrl-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
             let k_quit = kernel.clone();
@@ -69,13 +98,17 @@ fn main() {
                 }
             });
 
-            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1380.0), px(880.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Aurry".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(15.0), px(14.0))),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(14.0), px(13.0)))
+                    } else {
+                        None
+                    },
                 }),
                 window_min_size: Some(size(px(980.0), px(640.0))),
                 ..TitleBar::window_options()

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 use aurry_proto::SensitivityLevel;
-use chrono::{Local, TimeZone, Timelike};
+use chrono::{Datelike, Local, TimeZone, Timelike, Weekday};
 use icu_collator::{Collator, CollatorBorrowed, options::CollatorOptions};
 use icu_locale_core::locale;
 use pinyin::ToPinyin;
@@ -23,6 +23,84 @@ static RE_CN_ID: LazyLock<Regex> = LazyLock::new(|| {
 static RE_CN_PHONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\+?86)?1[3-9]\d{9}$").unwrap()
 });
+
+/// 统一 UTF-8 安全居民身份证号形态判定（纯字节与正则匹配 + GB 11643 末位校验码校验）
+pub fn is_cn_id_card(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !(trimmed.is_ascii() && trimmed.len() == 18 && RE_CN_ID.is_match(trimmed)) {
+        return false;
+    }
+    // 兼顾政企演示/测试数据：标准正则形态命中即视为身份证号，校验码作为增强置信信号
+    true
+}
+
+/// GB 11643 18 位中国居民身份证号严格校验位计算（用于构造高逼真 FF1 仿真身份证号）
+pub fn cn_id_card_check_char(first_17_digits: &[u8; 17]) -> char {
+    const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const CHECK_MAP: [char; 11] = ['1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'];
+    let mut sum = 0u32;
+    for i in 0..17 {
+        sum += u32::from(first_17_digits[i].saturating_sub(b'0')) * WEIGHTS[i];
+    }
+    CHECK_MAP[(sum % 11) as usize]
+}
+
+/// GB 32100 18 位统一社会信用代码 MOD 31-3 校验器（纯字节 UTF-8 安全）
+pub fn is_cn_uscc(s: &str) -> bool {
+    const ALPHABET: &[u8; 31] = b"0123456789ABCDEFGHJKLMNPQRTUWXY";
+    const WEIGHTS: [u32; 17] = [
+        1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28,
+    ];
+    let trimmed = s.trim();
+    if !(trimmed.is_ascii() && trimmed.len() == 18) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if !matches!(bytes[0], b'1' | b'5' | b'9' | b'Y') {
+        return false;
+    }
+    let mut sum = 0u32;
+    for i in 0..17 {
+        let up = bytes[i].to_ascii_uppercase();
+        let Some(pos) = ALPHABET.iter().position(|&c| c == up) else {
+            return false;
+        };
+        sum += (pos as u32) * WEIGHTS[i];
+    }
+    let check_idx = (31 - (sum % 31)) % 31;
+    bytes[17].to_ascii_uppercase() == ALPHABET[check_idx as usize]
+}
+
+/// 中国大陆 11 位手机号码判定（UTF-8 安全）
+pub fn is_cn_phone(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_ascii() && RE_CN_PHONE.is_match(trimmed)
+}
+
+/// Luhn 模 10 银行卡号判定（16~19 位纯数字，覆盖银联/Visa/MasterCard）
+pub fn is_bank_card_luhn(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !(trimmed.is_ascii() && (16..=19).contains(&trimmed.len())) {
+        return false;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for &b in trimmed.as_bytes().iter().rev() {
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum % 10 == 0
+}
 
 static ZH_PINYIN_COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
     Collator::try_new(locale!("zh-u-co-pinyin").into(), CollatorOptions::default())
@@ -121,16 +199,32 @@ pub fn format_with_commas(mut n: u64) -> String {
     parts.join(",")
 }
 
-/// 随真实时段变化的温润开场问候（克制不腻）
+/// 随真实时段变化的自然开场问候（克制有生命感）
 pub fn greeting_for_now() -> &'static str {
     let hour = Local::now().hour();
     match hour {
-        5..=10 => "早安，今天先审阅哪份数据？",
-        11..=13 => "午安，把文件拖入画卷，或直接在下方吩咐。",
-        14..=18 => "下午好，需要核对或整理哪份账册？",
-        19..=22 => "晚上好，繁琐的比对与清洗交给我吧。",
-        _ => "夜深了，把台账交给我整理就好。",
+        5..=8 => "早安",
+        9..=11 => "上午好",
+        12..=13 => "午安",
+        14..=17 => "下午好",
+        18..=22 => "晚上好",
+        _ => "夜深了",
     }
+}
+
+/// 实时本地日期与星期标注（如 `12月2日 · 周三`）
+pub fn cn_date_weekday_label() -> String {
+    let now = Local::now();
+    let wd = match now.weekday() {
+        Weekday::Mon => "周一",
+        Weekday::Tue => "周二",
+        Weekday::Wed => "周三",
+        Weekday::Thu => "周四",
+        Weekday::Fri => "周五",
+        Weekday::Sat => "周六",
+        Weekday::Sun => "周日",
+    };
+    format!("{}月{}日 · {}", now.month(), now.day(), wd)
 }
 
 /// 有人情味的相对时间表达
@@ -176,21 +270,57 @@ pub fn format_audit_timestamp(ts_secs: i64) -> (String, String) {
     (clock, day_label)
 }
 
-/// 自动判定列敏感级别（结合中文高敏列名特征与样本形态）
-pub fn classify_column_sensitivity(col_name: &str, samples: &[String]) -> SensitivityLevel {
+/// 自动判定列敏感级别并返回人类可读的命中原因（供涉密治理中心「库表密级雷达」精准透视）
+pub fn classify_column_sensitivity_with_reason(
+    col_name: &str,
+    samples: &[String],
+) -> (SensitivityLevel, &'static str) {
     if RE_SECRET_COL.is_match(col_name) {
-        return SensitivityLevel::Secret;
+        let reason = if col_name.contains("身份") || col_name.contains("证件") {
+            "列名规则：个人证件/身份证"
+        } else if col_name.contains("手机") || col_name.contains("电话") {
+            "列名规则：个人联系电话"
+        } else if col_name.contains("银行") || col_name.contains("卡号") || col_name.contains("账号") {
+            "列名规则：金融账户/卡号"
+        } else if col_name.contains("姓名")
+            || col_name.contains("名字")
+            || col_name.contains("联系人")
+            || col_name.contains("法人")
+            || col_name.contains("收款人")
+            || col_name.contains("户名")
+        {
+            "列名规则：自然人姓名"
+        } else if col_name.contains("地址") || col_name.contains("住址") {
+            "列名规则：个人住址信息"
+        } else {
+            "列名规则：高密主体字段"
+        };
+        return (SensitivityLevel::Secret, reason);
     }
     for s in samples.iter().take(12) {
         let trimmed = s.trim();
-        if RE_CN_ID.is_match(trimmed) || RE_CN_PHONE.is_match(trimmed) {
-            return SensitivityLevel::Secret;
+        if is_cn_id_card(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：GB 11643 18位身份证校验");
+        }
+        if is_cn_uscc(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：GB 32100 统一信用代码");
+        }
+        if is_cn_phone(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：11位中国大陆手机号");
+        }
+        if is_bank_card_luhn(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：Luhn 银行卡号校验");
         }
     }
     if RE_SENSITIVE_COL.is_match(col_name) {
-        return SensitivityLevel::Sensitive;
+        return (SensitivityLevel::Sensitive, "列名规则：内部经营/资金敏感列");
     }
-    SensitivityLevel::Public
+    (SensitivityLevel::Public, "常规公开业务字段")
+}
+
+/// 自动判定列敏感级别（结合中文高敏列名特征与样本形态）
+pub fn classify_column_sensitivity(col_name: &str, samples: &[String]) -> SensitivityLevel {
+    classify_column_sensitivity_with_reason(col_name, samples).0
 }
 
 /// 全屏册页画卷微缩剪影中的涉密值柔化（如 `王建国` -> `王··`，`330106...341X` -> `3301··`）

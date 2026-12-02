@@ -1,7 +1,11 @@
 /target
+/dist
 *.duckdb
 *.duckdb.wal
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.log
+*.dmg
 .DS_Store
+Thumbs.db

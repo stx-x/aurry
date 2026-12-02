@@ -1,20 +1,36 @@
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
-    AppSettings, FontScale, LedgerCategory, LedgerEntry, RecentUserDb, SecurityPosture,
-    SensitivityLevel, TableRef, ThemePreference,
+    AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, FolioViewMode,
+    FontScale, LlmConfig, ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel,
+    TableRef, ThemePreference, VaultPasswordItem, WorkspaceMemoryItem,
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-/// 内务与合规审计副核（独立 SQLite，绝不触碰或生成默认业务 DuckDB 库）
+use crate::EphemeralSecret;
+
+const KEYCHAIN_SERVICE: &str = "com.aurry.v4.llm";
+const KEYCHAIN_SENTINEL: &str = "__AURRY_KEYCHAIN_MANAGED__";
+
+/// 内务与 Agent 遥测黑匣子副核（独立 SQLite + 系统原生钥匙串/凭据管理器托管，不生成任何隐式业务 `.duckdb`）
 pub struct MetaStore {
     conn: Connection,
+    use_system_keychain: bool,
 }
 
 impl MetaStore {
     pub fn open(path: Option<&Path>) -> Result<Self> {
+        let use_system_keychain = path.is_some_and(|p| {
+            let s = p.to_string_lossy();
+            let lower = s.to_ascii_lowercase();
+            !s.contains("/var/folders/")
+                && !s.starts_with("/tmp/")
+                && !s.starts_with("/private/tmp/")
+                && !lower.contains("\\temp\\")
+                && !lower.contains("/temp/")
+        });
         let conn = match path {
             Some(p) => {
                 if let Some(parent) = p.parent() {
@@ -39,6 +55,17 @@ impl MetaStore {
                  last_opened_ts INTEGER NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS recent_tables (
+                 db_key TEXT NOT NULL,
+                 catalog_name TEXT NOT NULL,
+                 schema_name TEXT NOT NULL,
+                 table_name TEXT NOT NULL,
+                 is_view INTEGER NOT NULL DEFAULT 0,
+                 is_external INTEGER NOT NULL DEFAULT 0,
+                 last_opened_ts INTEGER NOT NULL,
+                 PRIMARY KEY (db_key, catalog_name, schema_name, table_name)
+             );
+
              CREATE TABLE IF NOT EXISTS table_provenance (
                  db_key TEXT NOT NULL,
                  schema_name TEXT NOT NULL,
@@ -58,17 +85,89 @@ impl MetaStore {
                  PRIMARY KEY (db_key, schema_name, table_name, column_name)
              );
 
-             CREATE TABLE IF NOT EXISTS ledger_logs (
+             CREATE TABLE IF NOT EXISTS agent_telemetry_logs (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  ts INTEGER NOT NULL,
-                 category TEXT NOT NULL,
+                 kind TEXT NOT NULL,
                  actor TEXT NOT NULL,
+                 workspace_key TEXT NOT NULL,
+                 active_table TEXT,
                  summary TEXT NOT NULL,
-                 detail TEXT,
-                 sha256_chain TEXT NOT NULL
+                 sql_or_payload TEXT,
+                 error_detail TEXT,
+                 row_count INTEGER,
+                 elapsed_ms INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS vault_passwords (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 label TEXT NOT NULL,
+                 secret TEXT NOT NULL UNIQUE,
+                 created_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS llm_api_keys (
+                 provider_key TEXT PRIMARY KEY,
+                 api_key TEXT NOT NULL,
+                 updated_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS workspace_memories (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 created_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS procedural_skills (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 trigger TEXT NOT NULL UNIQUE,
+                 description TEXT NOT NULL,
+                 prompt_template TEXT NOT NULL,
+                 created_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS airlock_outbound_logs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 provider TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 posture TEXT NOT NULL,
+                 endpoint TEXT NOT NULL,
+                 blocked INTEGER NOT NULL DEFAULT 0,
+                 block_reason TEXT,
+                 fpe_count INTEGER NOT NULL DEFAULT 0,
+                 entity_count INTEGER NOT NULL DEFAULT 0,
+                 masked_payload_preview TEXT NOT NULL,
+                 prev_hash TEXT NOT NULL,
+                 entry_hash TEXT NOT NULL
              );",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            use_system_keychain,
+        })
+    }
+
+    /// 展示当前密钥托管引擎（生产环境优先使用系统原生钥匙串/凭据管理器，测试与沙箱环境自动隔离）
+    pub fn keychain_backend_label(&self) -> &'static str {
+        if self.use_system_keychain {
+            #[cfg(target_os = "macos")]
+            {
+                "macOS 原生钥匙串 (Keychain)"
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "Windows 原生凭据管理器"
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                "系统原生密钥链"
+            }
+        } else {
+            "本机隔离密钥库 (SQLite)"
+        }
     }
 
     pub fn load_settings(&self) -> Result<AppSettings> {
@@ -106,6 +205,48 @@ impl MetaStore {
     pub fn patch_font_scale(&self, scale: FontScale) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
         s.font_scale = scale;
+        s.ui_font_size = match scale {
+            FontScale::Standard => 13.0,
+            FontScale::Relaxed => 14.5,
+        };
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_ui_font_size(&self, size: f32) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.ui_font_size = size.clamp(11.0, 17.0);
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_editor_font_family(&self, family: String) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        let trimmed = family.trim();
+        if !trimmed.is_empty() {
+            s.editor_font_family = trimmed.to_string();
+        }
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_editor_font_size(&self, size: f32) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.editor_font_size = size.clamp(11.0, 22.0);
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_ambient_pond_enabled(&self, enabled: bool) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.ambient_pond_enabled = enabled;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_folio_view_mode(&self, mode: FolioViewMode) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.folio_view_mode = mode;
         self.save_settings(&s)?;
         Ok(s)
     }
@@ -135,7 +276,7 @@ impl MetaStore {
             let name = p
                 .file_stem()
                 .and_then(|n| n.to_str())
-                .unwrap_or("用户库")
+                .unwrap_or("UNTITLED")
                 .to_string();
             let now = Utc::now().timestamp();
             self.conn.execute(
@@ -170,6 +311,87 @@ impl MetaStore {
         Ok(out)
     }
 
+    /// 记录最近打开的表（按微秒级单调时间戳排序，确保同秒切换顺序依然精准）
+    pub fn record_recent_table(&self, db_key: &str, table: &TableRef) -> Result<()> {
+        let now_micros = Utc::now().timestamp_micros();
+        self.conn.execute(
+            "INSERT INTO recent_tables (db_key, catalog_name, schema_name, table_name, is_view, is_external, last_opened_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(db_key, catalog_name, schema_name, table_name)
+             DO UPDATE SET
+                 is_view = excluded.is_view,
+                 is_external = excluded.is_external,
+                 last_opened_ts = excluded.last_opened_ts",
+            params![
+                db_key,
+                &table.catalog,
+                &table.schema,
+                &table.name,
+                table.is_view as i64,
+                table.is_external as i64,
+                now_micros,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_recent_table(&self, db_key: &str, table: &TableRef) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM recent_tables
+             WHERE db_key = ?1 AND catalog_name = ?2 AND schema_name = ?3 AND table_name = ?4",
+            params![db_key, &table.catalog, &table.schema, &table.name],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_tables(&self, db_key: &str, limit: usize) -> Result<Vec<TableRef>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT catalog_name, schema_name, table_name, is_view, is_external
+             FROM recent_tables
+             WHERE db_key = ?1
+             ORDER BY last_opened_ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![db_key, limit as i64], |r| {
+            Ok(TableRef {
+                catalog: r.get(0)?,
+                schema: r.get(1)?,
+                name: r.get(2)?,
+                is_view: r.get::<_, i64>(3)? != 0,
+                is_external: r.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// 当内存库另存为正式用户库时，无缝迁移最近打开记录与字段密级标记
+    pub fn migrate_memory_marks_to_db(&self, new_db_key: &str, new_catalog: &str) -> Result<()> {
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO table_provenance (db_key, schema_name, table_name, note, updated_ts)
+             SELECT ?1, schema_name, table_name, note, updated_ts
+             FROM table_provenance WHERE db_key = ':memory:'",
+            params![new_db_key],
+        );
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO column_sensitivity_overrides (db_key, schema_name, table_name, column_name, level, updated_ts)
+             SELECT ?1, schema_name, table_name, column_name, level, updated_ts
+             FROM column_sensitivity_overrides WHERE db_key = ':memory:'",
+            params![new_db_key],
+        );
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO recent_tables (db_key, catalog_name, schema_name, table_name, is_view, is_external, last_opened_ts)
+             SELECT ?1, CASE WHEN is_external = 0 THEN ?2 ELSE catalog_name END, schema_name, table_name, is_view, is_external, last_opened_ts
+             FROM recent_tables WHERE db_key = ':memory:'",
+            params![new_db_key, new_catalog],
+        );
+        self.clear_memory_ephemeral_marks()?;
+        Ok(())
+    }
+
     pub fn set_provenance(
         &self,
         db_key: &str,
@@ -199,6 +421,28 @@ impl MetaStore {
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// 一次性批量读取当前库所有表来源备注（避免百表场景 N+1 SQLite 查询）
+    pub fn list_all_provenance(
+        &self,
+        db_key: &str,
+    ) -> std::collections::HashMap<(String, String), String> {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT schema_name, table_name, note FROM table_provenance WHERE db_key = ?1",
+        ) && let Ok(rows) = stmt.query_map(params![db_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (sc, tbl, note) in rows.flatten() {
+                map.insert((sc, tbl), note);
+            }
+        }
+        map
     }
 
     pub fn set_column_sensitivity(
@@ -242,7 +486,34 @@ impl MetaStore {
         serde_json::from_str(&raw).ok()
     }
 
-    /// 清理纯内存工作台退出时的临时内务标记（确保关闭后零残留）
+    /// 一次性批量读取当前库所有列敏感度覆写（百表 × 多列场景从数千次查询骤降为 1 次）
+    pub fn list_all_column_sensitivities(
+        &self,
+        db_key: &str,
+    ) -> std::collections::HashMap<(String, String, String), SensitivityLevel> {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT schema_name, table_name, column_name, level
+             FROM column_sensitivity_overrides
+             WHERE db_key = ?1",
+        ) && let Ok(rows) = stmt.query_map(params![db_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (sc, tbl, col, raw) in rows.flatten() {
+                if let Ok(level) = serde_json::from_str::<SensitivityLevel>(&raw) {
+                    map.insert((sc, tbl, col), level);
+                }
+            }
+        }
+        map
+    }
+
+    /// 清理纯内存工作台退出时的临时内务标记与会话遥测（确保关闭后零残留）
     pub fn clear_memory_ephemeral_marks(&self) -> Result<()> {
         self.conn.execute(
             "DELETE FROM table_provenance WHERE db_key = ':memory:'",
@@ -252,210 +523,598 @@ impl MetaStore {
             "DELETE FROM column_sensitivity_overrides WHERE db_key = ':memory:'",
             [],
         )?;
+        self.conn.execute(
+            "DELETE FROM recent_tables WHERE db_key = ':memory:'",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_telemetry_logs WHERE workspace_key = ':memory:'",
+            [],
+        )?;
         Ok(())
     }
 
-    /// 写入带 SHA-256 防篡改哈希链的运行账本条目（铁闸四）
-    pub fn append_ledger(
+    /// 写入专供后续大模型 / Agent 读取的结构化内部遥测黑匣子日志
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_agent_telemetry(
         &self,
-        category: LedgerCategory,
+        kind: AgentTelemetryKind,
         actor: &str,
+        workspace_key: &str,
+        active_table: Option<&str>,
         summary: &str,
-        detail: Option<&str>,
-    ) -> Result<LedgerEntry> {
-        let prev_hash: String = self
-            .conn
-            .query_row(
-                "SELECT sha256_chain FROM ledger_logs ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "GENESIS_AURRY_V4".to_string());
-
-        let ts = Utc::now().timestamp();
-        let cat_str = serde_json::to_string(&category)?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(prev_hash.as_bytes());
-        hasher.update(ts.to_string().as_bytes());
-        hasher.update(cat_str.as_bytes());
-        hasher.update(actor.as_bytes());
-        hasher.update(summary.as_bytes());
-        if let Some(d) = detail {
-            hasher.update(d.as_bytes());
-        }
-        let digest = format!("{:x}", hasher.finalize());
-        let short_chain = digest[..16].to_string();
-
+        sql_or_payload: Option<&str>,
+        error_detail: Option<&str>,
+        row_count: Option<u64>,
+        elapsed_ms: Option<u64>,
+    ) -> Result<i64> {
+        let ts = Utc::now().timestamp_millis();
+        let kind_json = serde_json::to_string(&kind)?;
         self.conn.execute(
-            "INSERT INTO ledger_logs (ts, category, actor, summary, detail, sha256_chain)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![ts, cat_str, actor, summary, detail, short_chain],
+            "INSERT INTO agent_telemetry_logs (
+                ts, kind, actor, workspace_key, active_table, summary,
+                sql_or_payload, error_detail, row_count, elapsed_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                ts,
+                kind_json,
+                actor,
+                workspace_key,
+                active_table,
+                summary,
+                sql_or_payload,
+                error_detail,
+                row_count.map(|v| v as i64),
+                elapsed_ms.map(|v| v as i64),
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
 
-        Ok(LedgerEntry {
-            id,
-            ts,
-            category,
-            actor: actor.to_string(),
-            summary: summary.to_string(),
-            detail: detail.map(str::to_string),
-            sha256_chain: short_chain,
-        })
+        // 环形水位控制：仅保留最近 4000 条遥测记录，确保内务库恒定轻量
+        if id % 200 == 0 {
+            let _ = self.conn.execute(
+                "DELETE FROM agent_telemetry_logs
+                 WHERE id NOT IN (SELECT id FROM agent_telemetry_logs ORDER BY id DESC LIMIT 4000)",
+                [],
+            );
+        }
+        Ok(id)
     }
 
-    pub fn list_ledger(
+    /// 专供后续 M4 大模型 / Agent 检索最近上下文轨迹与报错现场的内部查询接口
+    pub fn query_agent_telemetry(
         &self,
-        category_filter: Option<LedgerCategory>,
+        workspace_key: Option<&str>,
+        kind_filter: Option<AgentTelemetryKind>,
         limit: usize,
-    ) -> Result<Vec<LedgerEntry>> {
-        self.search_ledger(category_filter, "", limit)
-    }
+    ) -> Result<Vec<AgentTelemetryEntry>> {
+        let mut sql = String::from(
+            "SELECT id, ts, kind, actor, workspace_key, active_table, summary,
+                    sql_or_payload, error_detail, row_count, elapsed_ms
+             FROM agent_telemetry_logs WHERE 1 = 1",
+        );
+        let mut bind_vals: Vec<String> = Vec::new();
+        if let Some(wk) = workspace_key {
+            bind_vals.push(wk.to_string());
+            sql.push_str(&format!(" AND workspace_key = ?{}", bind_vals.len()));
+        }
+        if let Some(kf) = kind_filter {
+            bind_vals.push(serde_json::to_string(&kf)?);
+            sql.push_str(&format!(" AND kind = ?{}", bind_vals.len()));
+        }
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT {}", limit.max(1)));
 
-    pub fn search_ledger(
-        &self,
-        category_filter: Option<LedgerCategory>,
-        keyword: &str,
-        limit: usize,
-    ) -> Result<Vec<LedgerEntry>> {
-        let kw = keyword.trim();
-        let like_pat = format!("%{}%", kw);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params_iter = rusqlite::params_from_iter(bind_vals.iter());
+        let rows = stmt.query_map(params_iter, |r| {
+            let kind_raw: String = r.get(2)?;
+            let kind: AgentTelemetryKind =
+                serde_json::from_str(&kind_raw).unwrap_or(AgentTelemetryKind::WorkspaceLifecycle);
+            Ok(AgentTelemetryEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                kind,
+                actor: r.get(3)?,
+                workspace_key: r.get(4)?,
+                active_table: r.get(5)?,
+                summary: r.get(6)?,
+                sql_or_payload: r.get(7)?,
+                error_detail: r.get(8)?,
+                row_count: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+                elapsed_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            })
+        })?;
         let mut out = Vec::new();
-
-        if let Some(cat) = category_filter {
-            let cat_str = serde_json::to_string(&cat)?;
-            if kw.is_empty() {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, ts, category, actor, summary, detail, sha256_chain
-                     FROM ledger_logs
-                     WHERE category = ?1
-                     ORDER BY id DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![cat_str, limit as i64], Self::map_ledger_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
-            } else {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, ts, category, actor, summary, detail, sha256_chain
-                     FROM ledger_logs
-                     WHERE category = ?1
-                       AND (summary LIKE ?2 OR COALESCE(detail, '') LIKE ?2 OR actor LIKE ?2 OR sha256_chain LIKE ?2)
-                     ORDER BY id DESC
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![cat_str, like_pat, limit as i64],
-                    Self::map_ledger_row,
-                )?;
-                for r in rows {
-                    out.push(r?);
-                }
-            }
-        } else if kw.is_empty() {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, ts, category, actor, summary, detail, sha256_chain
-                 FROM ledger_logs
-                 ORDER BY id DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit as i64], Self::map_ledger_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, ts, category, actor, summary, detail, sha256_chain
-                 FROM ledger_logs
-                 WHERE summary LIKE ?1 OR COALESCE(detail, '') LIKE ?1 OR actor LIKE ?1 OR sha256_chain LIKE ?1
-                 ORDER BY id DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![like_pat, limit as i64], Self::map_ledger_row)?;
-            for r in rows {
-                out.push(r?);
-            }
+        for item in rows {
+            out.push(item?);
         }
         Ok(out)
     }
 
-    /// 逐条重算校验 SHA-256 审计哈希链完整性，返回 `(是否完整无篡改, 总记录数)`
-    pub fn verify_ledger_integrity(&self) -> Result<(bool, usize)> {
+    /// 添加一条本机常用表格解密密码（去重保存；界面仅呈现脱敏掩码）
+    pub fn add_vault_password(&self, label: &str, password: &str) -> Result<()> {
+        let secret = password.trim();
+        if secret.is_empty() {
+            return Ok(());
+        }
+        let clean_label = if label.trim().is_empty() {
+            "常用报表密码"
+        } else {
+            label.trim()
+        };
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO vault_passwords (label, secret, created_ts)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(secret) DO UPDATE SET label = excluded.label, created_ts = excluded.created_ts",
+            params![clean_label, secret, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_vault_password(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM vault_passwords WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 供设置页展示的脱敏密码本清单（绝不暴露明文）
+    pub fn list_vault_passwords_masked(&self) -> Result<Vec<VaultPasswordItem>> {
         let mut stmt = self.conn.prepare(
-            "SELECT ts, category, actor, summary, detail, sha256_chain
-             FROM ledger_logs
+            "SELECT id, label, secret, created_ts
+             FROM vault_passwords
+             ORDER BY created_ts DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw: String = r.get(2)?;
+            let chars: Vec<char> = raw.chars().collect();
+            let masked = if chars.len() <= 2 {
+                "••••".to_string()
+            } else {
+                format!(
+                    "{}••••{}",
+                    chars[0],
+                    chars[chars.len().saturating_sub(1)]
+                )
+            };
+            Ok(VaultPasswordItem {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                masked_preview: masked,
+                created_ts: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// 供纯内存 Excel 试密引擎调用的零残留密码列表（使用完毕析构自动 zeroize 清零）
+    pub fn list_vault_password_secrets(&self) -> Result<Vec<EphemeralSecret>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT secret FROM vault_passwords ORDER BY created_ts DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(EphemeralSecret::new(item?));
+        }
+        Ok(out)
+    }
+
+    // ===== M4：大模型配置、独立密钥隔离存储、业务记忆、个人口令与 SHA-256 出境审计链 =====
+
+    pub fn patch_llm_config(&self, config: LlmConfig) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.llm_config = config;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn add_custom_secret_term(&self, term: &str) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        let clean = term.trim().to_string();
+        if !clean.is_empty() && !s.custom_secret_terms.iter().any(|t| t == &clean) {
+            s.custom_secret_terms.push(clean);
+            self.save_settings(&s)?;
+        }
+        Ok(s)
+    }
+
+    pub fn remove_custom_secret_term(&self, term: &str) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.custom_secret_terms.retain(|t| t != term);
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn set_llm_api_key(&self, provider_key: &str, raw_key: &str) -> Result<()> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return self.clear_llm_api_key(provider_key);
+        }
+        let now = Utc::now().timestamp();
+        let stored_in_keychain = self.use_system_keychain
+            && keyring::Entry::new(KEYCHAIN_SERVICE, provider_key)
+                .and_then(|e| e.set_password(trimmed))
+                .is_ok();
+        let db_val = if stored_in_keychain {
+            KEYCHAIN_SENTINEL
+        } else {
+            trimmed
+        };
+        self.conn.execute(
+            "INSERT INTO llm_api_keys (provider_key, api_key, updated_ts)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider_key) DO UPDATE SET api_key = excluded.api_key, updated_ts = excluded.updated_ts",
+            params![provider_key, db_val, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_llm_api_key(&self, provider_key: &str) -> Result<()> {
+        if self.use_system_keychain
+            && let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, provider_key)
+        {
+            let _ = entry.delete_credential();
+        }
+        self.conn.execute(
+            "DELETE FROM llm_api_keys WHERE provider_key = ?1",
+            params![provider_key],
+        )?;
+        Ok(())
+    }
+
+    /// 获取掩码化 API Key（供 UI 展示，永不暴露明文）
+    pub fn get_llm_api_key_masked(&self, provider_key: &str) -> Option<String> {
+        let secret = self.get_llm_api_key_secret(provider_key)?;
+        let raw = secret.expose();
+        let chars: Vec<char> = raw.chars().collect();
+        if chars.len() <= 6 {
+            Some("••••••".to_string())
+        } else {
+            let head: String = chars.iter().take(4).collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            Some(format!("{}••••{}", head, tail))
+        }
+    }
+
+    /// 供 `aurry-agent` 发起请求前读取零残留密钥（析构即 zeroize 清零；优先从 macOS 原生钥匙串读取）
+    pub fn get_llm_api_key_secret(&self, provider_key: &str) -> Option<EphemeralSecret> {
+        let db_val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT api_key FROM llm_api_keys WHERE provider_key = ?1",
+                params![provider_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        if self.use_system_keychain
+            && matches!(db_val.as_deref(), Some(KEYCHAIN_SENTINEL) | None)
+            && let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, provider_key)
+            && let Ok(pwd) = entry.get_password()
+            && !pwd.trim().is_empty()
+        {
+            return Some(EphemeralSecret::new(pwd));
+        }
+
+        let raw = db_val?;
+        if raw == KEYCHAIN_SENTINEL || raw.trim().is_empty() {
+            None
+        } else {
+            Some(EphemeralSecret::new(raw))
+        }
+    }
+
+    pub fn add_workspace_memory(&self, scope: &str, title: &str, content: &str) -> Result<i64> {
+        let clean_title = title.trim();
+        let clean_content = content.trim();
+        if clean_content.is_empty() {
+            anyhow::bail!("记忆内容不能为空");
+        }
+        let final_title = if clean_title.is_empty() {
+            "业务口径"
+        } else {
+            clean_title
+        };
+        let final_scope = if scope.trim().is_empty() {
+            "global"
+        } else {
+            scope.trim()
+        };
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO workspace_memories (scope, title, content, created_ts)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![final_scope, final_title, clean_content, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn remove_workspace_memory(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM workspace_memories WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 列出对当前工作区生效的记忆（当前库专属 + 全局记忆）
+    pub fn list_workspace_memories(&self, db_key: &str) -> Result<Vec<WorkspaceMemoryItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scope, title, content, created_ts
+             FROM workspace_memories
+             WHERE scope = 'global' OR scope = ?1
+             ORDER BY created_ts DESC, id DESC
+             LIMIT 60",
+        )?;
+        let rows = stmt.query_map(params![db_key], |r| {
+            Ok(WorkspaceMemoryItem {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                created_ts: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_procedural_skill(
+        &self,
+        trigger: &str,
+        description: &str,
+        prompt_template: &str,
+    ) -> Result<()> {
+        let raw_trig = trigger.trim();
+        if raw_trig.is_empty() || prompt_template.trim().is_empty() {
+            anyhow::bail!("口令名称与指令模板均不能为空");
+        }
+        let clean_trigger = if raw_trig.starts_with('/') {
+            raw_trig.to_string()
+        } else {
+            format!("/{}", raw_trig)
+        };
+        let clean_desc = if description.trim().is_empty() {
+            "个人定制工作流口令"
+        } else {
+            description.trim()
+        };
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO procedural_skills (trigger, description, prompt_template, created_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(trigger) DO UPDATE SET
+                 description = excluded.description,
+                 prompt_template = excluded.prompt_template,
+                 created_ts = excluded.created_ts",
+            params![clean_trigger, clean_desc, prompt_template.trim(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_procedural_skill(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM procedural_skills WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_procedural_skills(&self) -> Result<Vec<ProceduralSkill>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, trigger, description, prompt_template, created_ts
+             FROM procedural_skills
+             ORDER BY created_ts DESC, id DESC
+             LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProceduralSkill {
+                id: r.get(0)?,
+                trigger: r.get(1)?,
+                description: r.get(2)?,
+                prompt_template: r.get(3)?,
+                created_ts: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    fn compute_airlock_hash(
+        prev_hash: &str,
+        ts: i64,
+        provider: &str,
+        model: &str,
+        posture_json: &str,
+        endpoint: &str,
+        blocked: bool,
+        fpe_count: usize,
+        entity_count: usize,
+        masked_preview: &str,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(ts.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(provider.as_bytes());
+        hasher.update(b"|");
+        hasher.update(model.as_bytes());
+        hasher.update(b"|");
+        hasher.update(posture_json.as_bytes());
+        hasher.update(b"|");
+        hasher.update(endpoint.as_bytes());
+        hasher.update(b"|");
+        hasher.update(if blocked { b"1" } else { b"0" });
+        hasher.update(b"|");
+        hasher.update(fpe_count.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(entity_count.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(masked_preview.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        hex
+    }
+
+    /// 写入第四道铁闸 SHA-256 防篡改出境透视记录
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_airlock_audit(
+        &self,
+        provider: &str,
+        model: &str,
+        posture: SecurityPosture,
+        endpoint: &str,
+        blocked: bool,
+        block_reason: Option<&str>,
+        fpe_count: usize,
+        entity_count: usize,
+        masked_payload_preview: &str,
+    ) -> Result<AirlockAuditRecord> {
+        let ts = Utc::now().timestamp_millis();
+        let posture_json = serde_json::to_string(&posture)?;
+        let prev_hash: String = self
+            .conn
+            .query_row(
+                "SELECT entry_hash FROM airlock_outbound_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "GENESIS".to_string());
+
+        // 安全截断载荷预览（按字符边界截断至最多 1600 字符，严禁字节切片）
+        let bounded_preview: String = masked_payload_preview.chars().take(1600).collect();
+        let entry_hash = Self::compute_airlock_hash(
+            &prev_hash,
+            ts,
+            provider,
+            model,
+            &posture_json,
+            endpoint,
+            blocked,
+            fpe_count,
+            entity_count,
+            &bounded_preview,
+        );
+
+        self.conn.execute(
+            "INSERT INTO airlock_outbound_logs (
+                 ts, provider, model, posture, endpoint, blocked, block_reason,
+                 fpe_count, entity_count, masked_payload_preview, prev_hash, entry_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                ts,
+                provider,
+                model,
+                posture_json,
+                endpoint,
+                blocked as i64,
+                block_reason,
+                fpe_count as i64,
+                entity_count as i64,
+                bounded_preview,
+                prev_hash,
+                entry_hash,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(AirlockAuditRecord {
+            id,
+            ts,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            posture,
+            endpoint: endpoint.to_string(),
+            blocked,
+            block_reason: block_reason.map(str::to_string),
+            fpe_count,
+            entity_count,
+            masked_payload_preview: bounded_preview,
+            prev_hash,
+            entry_hash,
+        })
+    }
+
+    /// 查询最近出境报文透视记录并同步校验整条 SHA-256 哈希链是否完整未被篡改
+    pub fn list_airlock_audit_logs(&self, limit: usize) -> Result<(Vec<AirlockAuditRecord>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, provider, model, posture, endpoint, blocked, block_reason,
+                    fpe_count, entity_count, masked_payload_preview, prev_hash, entry_hash
+             FROM airlock_outbound_logs
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let posture_raw: String = r.get(4)?;
+            let posture: SecurityPosture =
+                serde_json::from_str(&posture_raw).unwrap_or(SecurityPosture::PublicAirlock);
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
+                AirlockAuditRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    provider: r.get(2)?,
+                    model: r.get(3)?,
+                    posture,
+                    endpoint: r.get(5)?,
+                    blocked: r.get::<_, i64>(6)? != 0,
+                    block_reason: r.get(7)?,
+                    fpe_count: r.get::<_, i64>(8)?.max(0) as usize,
+                    entity_count: r.get::<_, i64>(9)?.max(0) as usize,
+                    masked_payload_preview: r.get(10)?,
+                    prev_hash: r.get(11)?,
+                    entry_hash: r.get(12)?,
+                },
+                posture_raw,
             ))
         })?;
 
-        let mut prev_hash = "GENESIS_AURRY_V4".to_string();
-        let mut total = 0usize;
+        let mut all = Vec::new();
+        let mut expected_prev = "GENESIS".to_string();
+        let mut chain_ok = true;
         for row in rows {
-            let (ts, cat_str, actor, summary, detail, stored_chain) = row?;
-            let mut hasher = Sha256::new();
-            hasher.update(prev_hash.as_bytes());
-            hasher.update(ts.to_string().as_bytes());
-            hasher.update(cat_str.as_bytes());
-            hasher.update(actor.as_bytes());
-            hasher.update(summary.as_bytes());
-            if let Some(ref d) = detail {
-                hasher.update(d.as_bytes());
+            let (rec, posture_raw) = row?;
+            if rec.prev_hash != expected_prev {
+                chain_ok = false;
             }
-            let digest = format!("{:x}", hasher.finalize());
-            let expected = &digest[..16];
-            if expected != stored_chain {
-                return Ok((false, total));
+            let recomputed = Self::compute_airlock_hash(
+                &rec.prev_hash,
+                rec.ts,
+                &rec.provider,
+                &rec.model,
+                &posture_raw,
+                &rec.endpoint,
+                rec.blocked,
+                rec.fpe_count,
+                rec.entity_count,
+                &rec.masked_payload_preview,
+            );
+            if recomputed != rec.entry_hash {
+                chain_ok = false;
             }
-            prev_hash = stored_chain;
-            total += 1;
+            expected_prev = rec.entry_hash.clone();
+            all.push(rec);
         }
-        Ok((true, total))
+
+        all.reverse();
+        all.truncate(limit.max(1));
+        Ok((all, chain_ok))
     }
 
-    /// 导出完整带防篡改哈希链的审计报告 JSON
-    pub fn export_ledger_json(&self, target_path: &Path) -> Result<usize> {
-        let entries = self.search_ledger(None, "", 10_000)?;
-        let (chain_valid, total_count) = self.verify_ledger_integrity()?;
-        let payload = serde_json::json!({
-            "product": "Aurry v4 Sovereign Audit Report",
-            "exported_at_utc": Utc::now().to_rfc3339(),
-            "sha256_chain_intact": chain_valid,
-            "total_records": total_count,
-            "entries": entries,
-        });
-        if let Some(parent) = target_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(target_path, serde_json::to_string_pretty(&payload)?)?;
-        Ok(entries.len())
-    }
-
-    fn map_ledger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
-        let cat_raw: String = r.get(2)?;
-        let category: LedgerCategory =
-            serde_json::from_str(&cat_raw).unwrap_or(LedgerCategory::DataChange);
-        Ok(LedgerEntry {
-            id: r.get(0)?,
-            ts: r.get(1)?,
-            category,
-            actor: r.get(3)?,
-            summary: r.get(4)?,
-            detail: r.get(5)?,
-            sha256_chain: r.get(6)?,
-        })
+    pub fn clear_airlock_audit_logs(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM airlock_outbound_logs", [])?;
+        Ok(())
     }
 }
