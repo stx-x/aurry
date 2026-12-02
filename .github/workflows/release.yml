@@ -76,11 +76,12 @@ jobs:
             target: aarch64-apple-darwin
             arch_label: macos-arm64
             platform: macos
-          - label: macOS Intel (x64)
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            arch_label: macos-x64
-            platform: macos
+          # 暂时不构建 macOS Intel (x64)，需要时取消注释即可恢复
+          # - label: macOS Intel (x64)
+          #   os: macos-15-intel
+          #   target: x86_64-apple-darwin
+          #   arch_label: macos-x64
+          #   platform: macos
           - label: Windows x64 (MSVC)
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -317,7 +318,6 @@ jobs:
             | 平台 | 架构 | 推荐安装包 |
             | --- | --- | --- |
             | **macOS** | Apple Silicon (M1/M2/M3/M4) | `Aurry-${{ needs.prepare.outputs.version }}-macos-arm64.dmg` |
-            | **macOS** | Intel (x86_64) | `Aurry-${{ needs.prepare.outputs.version }}-macos-x64.dmg` |
             | **Windows** | 64-bit (x64，免安装静态链接) | `Aurry-${{ needs.prepare.outputs.version }}-windows-x64.zip` |
 
             ### 首次启动提示
