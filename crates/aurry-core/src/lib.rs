@@ -41,6 +41,8 @@ pub struct WorkbenchSnapshot {
     pub attached_databases: Vec<AttachedDatabaseInfo>,
     pub focused_table: Option<TableRef>,
     pub sheet_page: Option<SheetPage>,
+    /// 当前视图剥离筛选/排序前的原始基表 SQL（供前端流式全表筛选反复切换关键词零叠套）
+    pub active_base_sql: Option<String>,
     pub pending_mutation: Option<MutationPreview>,
     /// M3：当前活跃的零向导导入预演会话（一级待导画卷 ⇄ 二级单表深看）
     pub import_session: Option<ImportSession>,
@@ -1001,6 +1003,40 @@ impl WorkbenchKernel {
                     self.global_search_filter = prev;
                     return Err(err);
                 }
+            }
+            WorkbenchAction::AdoptGlobalTableFilterResult {
+                query,
+                filtered_sql,
+                total_rows,
+                initial_rows,
+                elapsed_ms,
+            } => {
+                let cleaned = query.trim().to_string();
+                if cleaned.is_empty() {
+                    return Ok(());
+                }
+                self.global_search_filter = Some(cleaned.clone());
+                if let Some(ref mut page) = self.sheet_page {
+                    page.sql = filtered_sql.clone();
+                    page.global_search_query = Some(cleaned.clone());
+                    page.total_rows = total_rows;
+                    page.rows = initial_rows;
+                    page.offset = 0;
+                    page.elapsed_ms = elapsed_ms;
+                    page.direct_table_sql = None;
+                    page.view_rid_table = None;
+                    page.row_count_estimated = false;
+                }
+                self.pending_mutation = None;
+                self.log_telemetry(
+                    AgentTelemetryKind::FilterOrSort,
+                    actor,
+                    &format!("全表流式筛选 [{}]", cleaned),
+                    Some(&filtered_sql),
+                    None,
+                    Some(total_rows),
+                    Some(elapsed_ms),
+                );
             }
             WorkbenchAction::ClearColumnFilters => {
                 if !self.active_filters.is_empty() || self.global_search_filter.is_some() {
@@ -2044,6 +2080,7 @@ impl WorkbenchKernel {
             attached_databases,
             focused_table: self.focused_table.clone(),
             sheet_page: self.sheet_page.clone(),
+            active_base_sql: self.active_base_sql.clone(),
             pending_mutation: self.pending_mutation.clone(),
             import_session: self.import_session.clone(),
             import_inspect_page: self.import_inspect_page.clone(),
@@ -2750,6 +2787,9 @@ fn describe_human_action(action: &WorkbenchAction) -> Option<String> {
             Some(q) if !q.trim().is_empty() => Some(format!("全表放大镜过滤 [{}]", q.trim())),
             _ => Some("清除全表放大镜过滤".to_string()),
         },
+        WorkbenchAction::AdoptGlobalTableFilterResult { query, .. } => {
+            Some(format!("全表流式筛选 [{}]", query.trim()))
+        }
         WorkbenchAction::ClearColumnFilters => Some("清空全部筛选".to_string()),
         WorkbenchAction::PromoteShadowTable {
             table,

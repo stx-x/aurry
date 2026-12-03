@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::airlock::AirlockSession;
-use crate::llm::{ChatMessage, stream_llm_with_airlock, test_llm_connectivity};
+use crate::llm::{
+    ChatMessage, probe_llm_endpoint_and_models, stream_llm_with_airlock, test_llm_connectivity,
+};
 use crate::tools::{
     AgentArtifactPayload, AskUserArgs, build_unified_tool_definitions,
     execute_tool_call_cancellable,
@@ -326,6 +328,30 @@ impl AgentRuntime {
             .build()
             .expect("初始化 Aurry Agent 异步运行时失败");
         Self { rt }
+    }
+
+    /// 异步执行偏好设置页「一键探测模型与能力」（真实拉取模型清单 + 窗口元数据 + 连通延迟，全无锁零阻塞）
+    pub fn spawn_llm_probe(
+        &self,
+        kernel: KernelHandle,
+    ) -> oneshot::Receiver<Result<aurry_proto::LlmProbeReport, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let snap = kernel.latest_snapshot();
+            let cfg = snap.settings.llm_config.clone();
+            let posture = snap.settings.security_posture;
+            let api_key = kernel.active_llm_api_key_secret();
+            let res = probe_llm_endpoint_and_models(
+                &cfg,
+                api_key.as_ref().map(|s| s.expose()),
+                posture,
+                &kernel,
+            )
+            .await
+            .map_err(|e| format!("{}", e));
+            let _ = tx.send(res);
+        });
+        rx
     }
 
     /// 异步执行偏好设置页「一键连通测试」（全链路无锁读取最新配置与密钥，绝不排队等写队列）
@@ -691,7 +717,8 @@ async fn run_agent_loop(
     // 本地 Ollama / 内网 vLLM / TrustedIntranet 下放开上下文配额，释放全量分析深度
     let local_trusted_context =
         posture == SecurityPosture::TrustedIntranet || cfg.is_active_local_or_intranet();
-    let token_budget = if local_trusted_context { 48_000 } else { 22_000 };
+    // 按模型真实上下文窗口（实测/档案/手动）动态计算 70% 历史压缩阈值，彻底告别硬编码 22K/48K！
+    let token_budget = cfg.effective_history_token_budget();
 
     // 2. 取出并同步会话级持久空气锁（跨轮复用同一 AES-FF1 密钥与实体代号 ⟨人名_01⟩）
     let (mut airlock_guard, mut messages) = {
@@ -1289,7 +1316,7 @@ pub fn build_context_lens_snapshot(
         armed_secret_terms: snap.settings.custom_secret_terms.len(),
         armed_secret_columns,
         estimated_prompt_tokens,
-        token_budget: 32_000,
+        token_budget: snap.settings.llm_config.effective_context_window(),
     }
 }
 

@@ -665,7 +665,8 @@ fn default_llm_max_steps() -> usize {
 }
 
 fn default_llm_max_output_tokens() -> u32 {
-    8192
+    // 0 = 不限（不人为截断模型单次输出，由大模型原生最大输出能力决定）
+    0
 }
 
 fn default_context_table_limit() -> usize {
@@ -808,6 +809,102 @@ impl AssistantStyle {
     }
 }
 
+/// 探测或内置档案识别出的单个模型能力画像
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbedModelInfo {
+    pub id: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub supports_reasoning: bool,
+    pub supports_tools: bool,
+    /// 数据来源标记（如 `API 实测` / `Ollama 元数据` / `内置档案`）
+    pub source: String,
+}
+
+/// 大模型接口「一键探测」结果报告（真实拉取模型列表 + 窗口元数据 + 连通延迟）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProbeReport {
+    pub latency_ms: u64,
+    pub summary: String,
+    pub active_model: ProbedModelInfo,
+    pub available_models: Vec<ProbedModelInfo>,
+}
+
+/// 将 Token 数量格式化为紧凑可读标签（如 `32K` / `128K` / `1M`）
+pub fn format_token_count_short(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        let m = (tokens as f64) / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{:.0}M", m)
+        } else {
+            format!("{:.1}M", m)
+        }
+    } else if tokens >= 1_000 {
+        let k = (tokens as f64) / 1_000.0;
+        if (k - k.round()).abs() < 0.05 || k >= 100.0 {
+            format!("{:.0}K", k)
+        } else {
+            format!("{:.1}K", k)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// 内置主流模型能力档案（当接口 `/models` 不返回窗口字段时自动精准补全，绝不拍脑袋硬限 22K）
+pub fn infer_model_capabilities(model_id: &str, provider: LlmProviderPreset) -> ProbedModelInfo {
+    let m = model_id.trim().to_ascii_lowercase();
+    let (ctx, out, reasoning, tools) = if m.contains("gemini-2.5")
+        || m.contains("gemini-2.0")
+        || m.contains("gemini-3")
+        || m.contains("gemini-1.5")
+    {
+        (1_048_576, 65_536, m.contains("2.5") || m.contains("3") || m.contains("thinking"), true)
+    } else if m.contains("claude-sonnet-4")
+        || m.contains("claude-opus-4")
+        || m.contains("claude-4")
+        || m.contains("claude-3-7")
+        || m.contains("claude-3.7")
+    {
+        (200_000, 32_768, true, true)
+    } else if m.contains("claude-3") {
+        (200_000, 8_192, false, true)
+    } else if m.contains("gpt-5") {
+        (400_000, 32_768, true, true)
+    } else if m.contains("gpt-4.1") {
+        (1_048_576, 32_768, false, true)
+    } else if m.starts_with("o3") || m.starts_with("o4") || m.starts_with("o1") || m.contains("/o3") || m.contains("/o4") {
+        (200_000, 32_768, true, true)
+    } else if m.contains("gpt-4o") || m.contains("gpt-4-turbo") {
+        (128_000, 16_384, false, true)
+    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+        (128_000, 16_384, true, true)
+    } else if m.contains("deepseek") {
+        (128_000, 8_192, m.contains("v3.2") || m.contains("thinking"), true)
+    } else if m.contains("qwq") || m.contains("qwen3") || m.contains("qwen-3") {
+        (128_000, 16_384, true, true)
+    } else if m.contains("qwen") {
+        (128_000, 8_192, m.contains("thinking"), true)
+    } else if m.contains("kimi-k2") || m.contains("moonshot-v1-128k") || m.contains("kimi") {
+        (256_000, 16_384, m.contains("thinking") || m.contains("k2"), true)
+    } else if m.contains("glm-4") || m.contains("glm-z1") || m.contains("doubao") || m.contains("minimax") || m.contains("hunyuan") {
+        (128_000, 8_192, m.contains("z1") || m.contains("thinking") || m.contains("r1"), true)
+    } else if provider == LlmProviderPreset::Ollama || provider == LlmProviderPreset::IntranetVllm {
+        (32_768, 8_192, m.contains("r1") || m.contains("qwq") || m.contains("qwen3"), true)
+    } else {
+        (128_000, 8_192, m.contains("reasoner") || m.contains("thinking"), true)
+    };
+
+    ProbedModelInfo {
+        id: model_id.trim().to_string(),
+        context_window: Some(ctx),
+        max_output_tokens: Some(out),
+        supports_reasoning: reasoning,
+        supports_tools: tools,
+        source: "内置档案".to_string(),
+    }
+}
+
 /// 每个模型供应商独立记忆的端点与模型名（切换供应商或重开设置时永不重置用户自定义模型）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmProviderSavedProfile {
@@ -841,6 +938,9 @@ pub struct LlmConfig {
     pub reasoning_effort: ReasoningEffort,
     #[serde(default = "default_llm_max_output_tokens")]
     pub max_output_tokens: u32,
+    /// 模型上下文窗口上限（0 = 自动按探测结果/内置档案自适应，>0 = 实测或用户手动指定）
+    #[serde(default)]
+    pub context_window_tokens: u32,
     #[serde(default = "default_context_table_limit")]
     pub context_table_limit: usize,
     #[serde(default)]
@@ -869,6 +969,7 @@ impl Default for LlmConfig {
             max_steps: default_llm_max_steps(),
             reasoning_effort: ReasoningEffort::Medium,
             max_output_tokens: default_llm_max_output_tokens(),
+            context_window_tokens: 0,
             context_table_limit: default_context_table_limit(),
             tool_approval_mode: ToolApprovalMode::Standard,
             assistant_style: AssistantStyle::Analyst,
@@ -941,6 +1042,28 @@ impl LlmConfig {
     /// 当前活跃引擎是否默认需要 API Key
     pub fn active_requires_api_key(&self) -> bool {
         !self.is_active_local_or_intranet()
+    }
+
+    /// 当前模型有效上下文窗口（优先采用实测/手动指定值，否则按模型名智能识别，告别硬编码 22K/32K）
+    pub fn effective_context_window(&self) -> usize {
+        if self.context_window_tokens > 0 {
+            return (self.context_window_tokens as usize).clamp(4_096, 2_000_000);
+        }
+        infer_model_capabilities(&self.model, self.provider)
+            .context_window
+            .unwrap_or(64_000) as usize
+    }
+
+    /// 当前会话历史自动压缩阈值（按有效上下文窗口的 70% 动态分配并预留输出空间，安全且不浪费长窗口）
+    pub fn effective_history_token_budget(&self) -> usize {
+        let win = self.effective_context_window();
+        let reserved_out = if self.max_output_tokens == 0 {
+            (win / 8).min(16_384)
+        } else {
+            (self.max_output_tokens as usize).min(win / 4)
+        };
+        let usable = win.saturating_sub(reserved_out);
+        ((usable * 7) / 10).clamp(6_000, 650_000)
     }
 }
 
@@ -1458,6 +1581,14 @@ pub enum WorkbenchAction {
     },
     /// 设置或清除全表放大镜跨列过滤关键词（无需指定列名，原地仅筛选出命中行，支持叠加列筛选与排序）
     SetGlobalTableFilter { query: Option<String> },
+    /// 采纳前端流式全表筛选的已扫结果（零重复扫描：直接同步过滤 SQL、首屏命中行与精准总行数）
+    AdoptGlobalTableFilterResult {
+        query: String,
+        filtered_sql: String,
+        total_rows: u64,
+        initial_rows: Vec<Vec<Option<String>>>,
+        elapsed_ms: u64,
+    },
     /// 清空当前所有列头漏斗筛选条件（含全局放大镜过滤）
     ClearColumnFilters,
     /// 手动切换列敏感分级（公开 / 敏感 / 涉密）并持久化至内务库

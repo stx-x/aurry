@@ -5,7 +5,8 @@ pub mod io_import;
 pub mod meta_store;
 
 pub use duck_store::{
-    DuckReadConnections, DuckStore, GlobalSheetSearchHit, GlobalSheetSearchResult, quote_ident,
+    DuckReadConnections, DuckStore, GlobalSheetSearchHit, GlobalSheetSearchResult,
+    LiveGlobalFilterEvent, quote_ident,
 };
 pub use io_import::{
     BIG_CSV_NATIVE_THRESHOLD_BYTES, DirectDuckFile, DiscoveredImportSource, ParsedRawSheet,

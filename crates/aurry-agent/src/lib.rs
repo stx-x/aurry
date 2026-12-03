@@ -15,7 +15,10 @@ pub use harness::{
     UserDecisionRequest, build_context_lens_snapshot, compute_contextual_chips,
     estimate_cjk_tokens, infer_chart_spec_from_table, parse_ai_suggestion_chips,
 };
-pub use llm::{ChatMessage, LlmStreamOutput, ToolCallItem, ToolDefinition, test_llm_connectivity};
+pub use llm::{
+    ChatMessage, LlmStreamOutput, ToolCallItem, ToolDefinition, probe_llm_endpoint_and_models,
+    test_llm_connectivity,
+};
 pub use python_bridge::{
     BridgeActionRecord, PythonSyntaxDiagnostic, PythonWorkbenchConfig, PythonWorkbenchOutput,
     SHADOW_STAGE_SCHEMA, check_python_syntax_with_ruff, run_workbench_script,

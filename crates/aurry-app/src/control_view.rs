@@ -2,6 +2,7 @@ use aurry_agent::simulate_airlock_mask;
 use aurry_proto::{
     AssistantStyle, FolioViewMode, LlmProviderPreset, ReasoningEffort, SecurityPosture,
     SensitivityLevel, SpatialStage, ThemePreference, ToolApprovalMode, WorkbenchAction,
+    format_token_count_short,
 };
 use aurry_storage::cn_format::{format_audit_timestamp, matches_pinyin_query};
 use gpui_kit::assets::IconName;
@@ -3145,7 +3146,7 @@ impl AurryWorkspace {
                                     .flex()
                                     .gap(px(2.0))
                                     .children(
-                                        [(4096u32, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")]
+                                        [(0u32, "不限"), (8192, "8K"), (32768, "32K"), (65536, "64K")]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(i, (tok, lbl))| {
@@ -3340,6 +3341,104 @@ impl AurryWorkspace {
                             ),
                     ),
             )
+            .child(div().h(px(1.0)).w_full().bg(pal.hairline))
+            // 3b. 上下文窗口自适应档位（默认跟随探测/内置档案自动适配，也可手动覆盖）
+            .child({
+                let eff_win = format_token_count_short(cfg.effective_context_window());
+                let eff_hist = format_token_count_short(cfg.effective_history_token_budget());
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(
+                                div()
+                                    .text_size(ts.body)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.ink_primary)
+                                    .child("上下文窗口上限"),
+                            )
+                            .child(
+                                div()
+                                    .font_features(tabular_nums())
+                                    .text_size(ts.micro)
+                                    .text_color(pal.ink_muted)
+                                    .child(format!(
+                                        "当前生效窗口 {} · 自动历史压缩阈值约 {}",
+                                        eff_win, eff_hist
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(3.0))
+                            .rounded_full()
+                            .bg(pal.glass_pill)
+                            .border_1()
+                            .border_color(pal.glass_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .children(
+                                [
+                                    (0u32, "自动"),
+                                    (32_768, "32K"),
+                                    (128_000, "128K"),
+                                    (200_000, "200K"),
+                                    (1_048_576, "1M"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (win_tok, lbl))| {
+                                    let on = cfg.context_window_tokens == win_tok;
+                                    div()
+                                        .id(("pro-ctxwin", i))
+                                        .cursor_pointer()
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(if on {
+                                            pal.accent_soft
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .font_family(mono_font_family())
+                                        .text_size(px(10.5))
+                                        .font_weight(if on {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if on {
+                                            pal.accent
+                                        } else {
+                                            pal.ink_muted
+                                        })
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            let mut next =
+                                                this.snapshot.settings.llm_config.clone();
+                                            next.context_window_tokens = win_tok;
+                                            this.apply_action(
+                                                WorkbenchAction::UpdateLlmConfig {
+                                                    config: next,
+                                                    api_key: None,
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ),
+                    )
+            })
             .child(div().h(px(1.0)).w_full().bg(pal.hairline))
             // 4. 工具执行审批 + 表达风格
             .child(
@@ -4107,7 +4206,7 @@ impl AurryWorkspace {
                                         }
                                     }))
                                     .child(vec_icon(IconName::Sparkles, 12.5, pal.pulse))
-                                    .child(if testing { "检测中…" } else { "连通测试" }),
+                                    .child(if testing { "探测中…" } else { "探测模型与连通" }),
                             ),
                     )
                     .when_some(test_status, |el, (ok, msg)| {
@@ -4138,6 +4237,197 @@ impl AurryWorkspace {
                                     if ok { pal.jade_ok } else { pal.amber_warn },
                                 ))
                                 .child(msg),
+                        )
+                    })
+                    .when_some(self.llm_probe_report.clone(), |el, rep| {
+                        let cur_model = self.snapshot.settings.llm_config.model.clone();
+                        let active_ctx = format_token_count_short(
+                            rep.active_model.context_window.unwrap_or(128_000) as usize,
+                        );
+                        let active_out = format_token_count_short(
+                            rep.active_model.max_output_tokens.unwrap_or(8_192) as usize,
+                        );
+                        let models = rep.available_models.clone();
+                        el.child(
+                            div()
+                                .w_full()
+                                .p(px(13.0))
+                                .rounded(px(11.0))
+                                .bg(pal.surface_subtle)
+                                .border_1()
+                                .border_color(pal.hairline)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .font_family(mono_font_family())
+                                                .font_features(tabular_nums())
+                                                .text_size(px(10.5))
+                                                .child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(2.5))
+                                                        .rounded_full()
+                                                        .bg(pal.accent_soft)
+                                                        .text_color(pal.accent)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(format!(
+                                                            "上下文 {} · {}",
+                                                            active_ctx, rep.active_model.source
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(2.5))
+                                                        .rounded_full()
+                                                        .bg(pal.glass_pill)
+                                                        .text_color(pal.ink_secondary)
+                                                        .child(format!("输出 {}", active_out)),
+                                                )
+                                                .when(rep.active_model.supports_reasoning, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(2.5))
+                                                            .rounded_full()
+                                                            .bg(pal.pulse_soft)
+                                                            .text_color(pal.pulse)
+                                                            .child("支持深度思考"),
+                                                    )
+                                                })
+                                                .when(rep.active_model.supports_tools, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(2.5))
+                                                            .rounded_full()
+                                                            .bg(pal.jade_soft)
+                                                            .text_color(pal.jade_ok)
+                                                            .child("支持工具调度"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono_font_family())
+                                                .font_features(tabular_nums())
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_faint)
+                                                .child(format!("{} ms", rep.latency_ms)),
+                                        ),
+                                )
+                                .when(!models.is_empty(), |box_el| {
+                                    box_el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(pal.ink_muted)
+                                                    .child(format!(
+                                                        "接口发现 {} 个模型（点选即切换）",
+                                                        models.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("probed-models-scroll")
+                                                    .max_h(px(140.0))
+                                                    .overflow_y_scrollbar()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(6.0))
+                                                    .children(
+                                                        models.into_iter().take(60).enumerate().map(
+                                                            |(mi, info)| {
+                                                                let is_sel = info
+                                                                    .id
+                                                                    .eq_ignore_ascii_case(
+                                                                        &cur_model,
+                                                                    );
+                                                                let ctx_tag = info
+                                                                    .context_window
+                                                                    .map(|c| {
+                                                                        format_token_count_short(
+                                                                            c as usize,
+                                                                        )
+                                                                    });
+                                                                let info_click = info.clone();
+                                                                div()
+                                                                    .id(("probed-model-chip", mi))
+                                                                    .cursor_pointer()
+                                                                    .px(px(9.5))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(7.0))
+                                                                    .border_1()
+                                                                    .when(is_sel, |d| {
+                                                                        d.bg(pal.pulse_soft)
+                                                                            .border_color(pal.pulse)
+                                                                            .text_color(pal.pulse)
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                    })
+                                                                    .when(!is_sel, |d| {
+                                                                        d.bg(pal.surface)
+                                                                            .border_color(pal.border)
+                                                                            .text_color(
+                                                                                pal.ink_secondary,
+                                                                            )
+                                                                            .hover(|s| {
+                                                                                s.border_color(
+                                                                                    pal.accent_border,
+                                                                                )
+                                                                                .text_color(
+                                                                                    pal.ink_primary,
+                                                                                )
+                                                                            })
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .font_family(mono_font_family())
+                                                                    .text_size(px(10.5))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, win, cx| {
+                                                                            this.select_probed_llm_model(
+                                                                                info_click.clone(),
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(info.id)
+                                                                    .when_some(ctx_tag, |d, ct| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .text_size(px(9.0))
+                                                                                .text_color(
+                                                                                    pal.ink_faint,
+                                                                                )
+                                                                                .child(ct),
+                                                                        )
+                                                                    })
+                                                            },
+                                                        ),
+                                                    ),
+                                            ),
+                                    )
+                                }),
                         )
                     }),
             )

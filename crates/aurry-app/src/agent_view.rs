@@ -4,12 +4,12 @@ use std::time::Duration;
 use aurry_agent::build_context_lens_snapshot;
 use aurry_proto::{
     AgentChartKind, AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint,
-    InlineTweakSpan, ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel,
-    WorkbenchAction,
+    InlineTweakSpan, LlmProviderPreset, ReasoningEffort, SecurityPosture, SpatialStage,
+    ToolRiskLevel, WorkbenchAction, format_token_count_short,
 };
 use aurry_storage::cn_format::{format_cn_rows, format_cn_table_rows, matches_pinyin_query};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::chart::{BarChart, LineChart};
+use gpui_kit::component::chart::{AreaChart, BarChart};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
@@ -1067,7 +1067,8 @@ impl AurryWorkspace {
         let llm_cfg = &self.snapshot.settings.llm_config;
         let effort = llm_cfg.reasoning_effort;
         let effort_col = reasoning_effort_color(effort, pal);
-        let model_badge = format!("{} · {}", llm_cfg.provider.label_cn(), llm_cfg.model);
+        let ctx_tag = format_token_count_short(llm_cfg.effective_context_window());
+        let model_badge = format!("{} · {} · {}", llm_cfg.active_display_name(), llm_cfg.model, ctx_tag);
         let is_streaming = self.agent_streaming_cancel.is_some();
         let right_open = self.agent_right_pane_open;
         let sess_open = self.agent_session_menu_open;
@@ -1302,10 +1303,12 @@ impl AurryWorkspace {
                             .text_size(ts.micro)
                             .text_color(pal.ink_secondary)
                             .tooltip(|window, cx| {
-                                Tooltip::new("前往「设置 → 智能助手」配置模型与能力").build(window, cx)
+                                Tooltip::new("快捷切换大模型引擎 / 探测模型清单").build(window, cx)
                             })
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.open_preferences_section(ControlSection::Assistant, win, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_model_menu_open = !this.agent_model_menu_open;
+                                this.agent_session_menu_open = false;
+                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -1313,7 +1316,8 @@ impl AurryWorkspace {
                                     .rounded_full()
                                     .bg(if is_streaming { pal.pulse } else { pal.jade_ok }),
                             )
-                            .child(model_badge),
+                            .child(model_badge)
+                            .child(vec_icon(IconName::ChevronDown, 10.5, pal.ink_faint)),
                     )
                     // 对话正文字号即时微调胶囊（A- / 当前字号 / A+，与设置项双向持久化同步）
                     .child({
@@ -1579,7 +1583,343 @@ impl AurryWorkspace {
             .when(sess_menu_open, |el| {
                 el.child(self.render_agent_session_popover(pal, ts, cx))
             })
+            // 按需呼出的悬浮毛玻璃快捷切模型浮窗
+            .when(self.agent_model_menu_open, |el| {
+                el.child(self.render_agent_model_switcher_popover(pal, ts, cx))
+            })
             .into_any_element()
+    }
+
+    /// 沉浸式对话顶栏「快捷切模型」悬浮毛玻璃浮窗（支持一键切换预设、自定义接口与探测出的可用模型）
+    fn render_agent_model_switcher_popover(
+        &self,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cfg = self.snapshot.settings.llm_config.clone();
+        let active_custom_id = cfg.active_custom_endpoint_id.clone();
+        let cur_preset = cfg.provider;
+        let cur_model = cfg.model.clone();
+        let probed_models = self
+            .llm_probe_report
+            .as_ref()
+            .map(|r| r.available_models.clone())
+            .unwrap_or_default();
+        let custom_eps = cfg.custom_endpoints.clone();
+        let testing = self.llm_testing;
+
+        div()
+            .id("agent-model-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_model_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("agent-model-popover")
+                    .occlude()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(140.0))
+                    .w(px(336.0))
+                    .max_h(px(460.0))
+                    .rounded(px(14.0))
+                    .bg(pal.glass_panel)
+                    .border_1()
+                    .border_color(pal.glass_border)
+                    .shadow(pal.glass_panel_shadow(Some(pal.pulse)))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(11.0))
+                            .border_b_1()
+                            .border_color(pal.hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(vec_icon(IconName::Sparkles, 12.5, pal.pulse))
+                                    .child(
+                                        div()
+                                            .text_size(ts.caption)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child("切换推理模型"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("agent-quick-probe-btn")
+                                    .cursor_pointer()
+                                    .px(px(8.5))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(pal.pulse_soft)
+                                    .hover(|s| s.opacity(0.85))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.pulse)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if !this.llm_testing {
+                                            this.run_llm_connectivity_test(win, cx);
+                                        }
+                                    }))
+                                    .child(if testing { "探测中…" } else { "探测模型" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-model-popover-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(356.0))
+                            .overflow_y_scrollbar()
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .when(!probed_models.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_faint)
+                                                .child(format!(
+                                                    "当前接口探测模型 ({})",
+                                                    probed_models.len()
+                                                )),
+                                        )
+                                        .children(probed_models.into_iter().take(24).enumerate().map(
+                                            |(mi, info)| {
+                                                let active =
+                                                    info.id.eq_ignore_ascii_case(&cur_model);
+                                                let ctx_s = info.context_window.map(|c| {
+                                                    format_token_count_short(c as usize)
+                                                });
+                                                let info_c = info.clone();
+                                                div()
+                                                    .id(("quick-probed-m", mi))
+                                                    .cursor_pointer()
+                                                    .px(px(9.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(if active {
+                                                        pal.pulse_soft
+                                                    } else {
+                                                        Hsla::transparent_black()
+                                                    })
+                                                    .hover(|s| s.bg(pal.surface_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            this.select_probed_llm_model(
+                                                                info_c.clone(),
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .font_family(mono_font_family())
+                                                            .text_size(px(11.0))
+                                                            .font_weight(if active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if active {
+                                                                pal.pulse
+                                                            } else {
+                                                                pal.ink_primary
+                                                            })
+                                                            .child(info.id),
+                                                    )
+                                                    .when_some(ctx_s, |d, cs| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .font_family(mono_font_family())
+                                                                .text_size(px(9.5))
+                                                                .text_color(pal.ink_faint)
+                                                                .child(cs),
+                                                        )
+                                                    })
+                                            },
+                                        )),
+                                )
+                            })
+                            .when(!custom_eps.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_faint)
+                                                .child("自定义接口"),
+                                        )
+                                        .children(custom_eps.into_iter().enumerate().map(|(ci, ep)| {
+                                            let is_on = active_custom_id.as_deref() == Some(&ep.id);
+                                            let ep_id = ep.id.clone();
+                                            div()
+                                                .id(("quick-custom-ep", ci))
+                                                .cursor_pointer()
+                                                .px(px(9.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(if is_on {
+                                                    pal.accent_soft
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .on_click(cx.listener(move |this, _, win, cx| {
+                                                    this.agent_model_menu_open = false;
+                                                    this.select_custom_llm_endpoint(
+                                                        ep_id.clone(),
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(ts.caption)
+                                                        .font_weight(if is_on {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_on {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.ink_primary
+                                                        })
+                                                        .child(ep.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font_family())
+                                                        .text_size(px(9.5))
+                                                        .text_color(pal.ink_faint)
+                                                        .child(ep.model),
+                                                )
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .text_size(px(10.0))
+                                            .text_color(pal.ink_faint)
+                                            .child("内置引擎预设"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .children(LlmProviderPreset::ALL.into_iter().enumerate().map(
+                                                |(pi, p)| {
+                                                    let is_on = active_custom_id.is_none()
+                                                        && cur_preset == p;
+                                                    div()
+                                                        .id(("quick-preset-m", pi))
+                                                        .cursor_pointer()
+                                                        .px(px(9.0))
+                                                        .py(px(4.5))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(if is_on {
+                                                            pal.pulse
+                                                        } else {
+                                                            pal.border
+                                                        })
+                                                        .bg(if is_on {
+                                                            pal.pulse_soft
+                                                        } else {
+                                                            pal.surface_subtle
+                                                        })
+                                                        .hover(|s| s.border_color(pal.accent_border))
+                                                        .text_size(px(10.5))
+                                                        .text_color(if is_on {
+                                                            pal.pulse
+                                                        } else {
+                                                            pal.ink_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, win, cx| {
+                                                                this.agent_model_menu_open = false;
+                                                                this.select_llm_preset(p, win, cx);
+                                                            },
+                                                        ))
+                                                        .child(p.label_cn())
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-open-full-llm-prefs")
+                            .cursor_pointer()
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .bg(pal.surface_subtle)
+                            .border_t_1()
+                            .border_color(pal.hairline)
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(pal.accent)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                this.agent_model_menu_open = false;
+                                this.open_preferences_section(ControlSection::Assistant, win, cx);
+                            }))
+                            .child("完整接口、密钥与上下文设置")
+                            .child(vec_icon(IconName::ArrowRight, 11.5, pal.accent)),
+                    ),
+            )
     }
 
     /// 悬浮毛玻璃轻量会话切换浮窗（零常驻占位，按需优雅呼出）
@@ -3292,9 +3632,11 @@ impl AurryWorkspace {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(bar_col)
                                             .child(format!(
-                                                "{} / {} tok ({}%)",
-                                                live_lens.estimated_prompt_tokens,
-                                                token_budget,
+                                                "{} / {} ({}%)",
+                                                format_token_count_short(
+                                                    live_lens.estimated_prompt_tokens
+                                                ),
+                                                format_token_count_short(token_budget),
                                                 pct
                                             )),
                                     ),
@@ -4630,6 +4972,24 @@ impl AurryWorkspace {
         }
     }
 
+    fn fmt_chart_metric(v: f64) -> String {
+        if !v.is_finite() {
+            return "—".to_string();
+        }
+        let abs = v.abs();
+        if abs >= 1e8 {
+            format!("{:.2}亿", v / 1e8)
+        } else if abs >= 1e4 {
+            format!("{:.2}万", v / 1e4)
+        } else if (v - v.round()).abs() < 1e-6 && abs < 1e9 {
+            format!("{}", v.round() as i64)
+        } else if abs >= 100.0 {
+            format!("{:.1}", v)
+        } else {
+            format!("{:.2}", v)
+        }
+    }
+
     fn render_native_gpu_chart_card(
         &self,
         turn_id: usize,
@@ -4652,23 +5012,42 @@ impl AurryWorkspace {
         let mode_items = [
             (ArtifactChartMode::Auto, "智能"),
             (ArtifactChartMode::Bar, "柱状"),
-            (ArtifactChartMode::Line, "折线"),
+            (ArtifactChartMode::Line, "趋势"),
             (ArtifactChartMode::TableOnly, "收起"),
         ];
 
+        // 计算三联 KPI 摘要指标（峰值 / 均值 / 合计），供图表顶部一瞥洞察
+        let count_f = points.len().max(1) as f64;
+        let sum_val: f64 = points
+            .iter()
+            .map(|p| if p.value.is_finite() { p.value } else { 0.0 })
+            .sum();
+        let avg_val = sum_val / count_f;
+        let peak_pt = points
+            .iter()
+            .filter(|p| p.value.is_finite())
+            .max_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal))
+            .cloned();
+        let positive_sum: f64 = points
+            .iter()
+            .filter(|p| p.value.is_finite() && p.value > 0.0)
+            .map(|p| p.value)
+            .sum();
+
         div()
             .w_full()
-            .rounded(px(14.0))
+            .rounded(px(16.0))
             .bg(pal.glass_panel_soft)
             .border_1()
             .border_color(pal.glass_border)
+            .shadow(pal.glass_panel_shadow(None))
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .px(px(15.0))
-                    .py(px(11.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .border_b_1()
                     .border_color(pal.hairline)
                     .flex()
@@ -4681,7 +5060,7 @@ impl AurryWorkspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(2.5))
                             .child(
                                 div()
                                     .overflow_hidden()
@@ -4694,18 +5073,18 @@ impl AurryWorkspace {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(10.5))
                                     .text_color(pal.ink_faint)
                                     .child(match &spec.subtitle {
                                         Some(sub) => format!(
-                                            "{} · {} × {}（{} 组数据）",
+                                            "{} · {} × {} · {} 组",
                                             sub,
                                             spec.x_label,
                                             spec.y_label,
                                             points.len()
                                         ),
                                         None => format!(
-                                            "{} × {}（{} 组数据）",
+                                            "{} × {} · {} 组",
                                             spec.x_label,
                                             spec.y_label,
                                             points.len()
@@ -4729,13 +5108,20 @@ impl AurryWorkspace {
                                 div()
                                     .id(("chart-mode-btn", turn_id * 10 + m as usize))
                                     .cursor_pointer()
-                                    .px(px(8.5))
+                                    .px(px(9.0))
                                     .py(px(3.0))
                                     .rounded_full()
                                     .bg(if on {
-                                        pal.accent_soft
+                                        pal.accent
                                     } else {
                                         rgba(0x00000000).into()
+                                    })
+                                    .hover(|s| {
+                                        if on {
+                                            s
+                                        } else {
+                                            s.bg(pal.surface_hover)
+                                        }
                                     })
                                     .text_size(px(10.5))
                                     .font_weight(if on {
@@ -4743,7 +5129,11 @@ impl AurryWorkspace {
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if on { pal.accent } else { pal.ink_muted })
+                                    .text_color(if on {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.ink_muted
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.agent_chart_mode = m;
                                         cx.notify();
@@ -4752,6 +5142,116 @@ impl AurryWorkspace {
                             })),
                     ),
             )
+            // 三联 KPI 摘要条（峰值 / 均值 / 合计）
+            .when(resolved_mode != ArtifactChartMode::TableOnly && !points.is_empty(), |el| {
+                let peak_val_text = peak_pt
+                    .as_ref()
+                    .map(|p| Self::fmt_chart_metric(p.value))
+                    .unwrap_or_else(|| "—".to_string());
+                let peak_label_short: Option<String> = peak_pt.as_ref().map(|p| {
+                    let s: String = p.label.chars().take(10).collect();
+                    if p.label.chars().count() > 10 {
+                        format!("{}…", s)
+                    } else {
+                        s
+                    }
+                });
+                el.child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(9.0))
+                        .bg(pal.surface_subtle)
+                        .border_b_1()
+                        .border_color(pal.hairline)
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(10.0))
+                                        .text_color(pal.ink_faint)
+                                        .child("峰值")
+                                        .when_some(peak_label_short, |d, lbl| {
+                                            d.child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_color(pal.ink_muted)
+                                                    .child(format!("· {}", lbl)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .font_features(tabular_nums())
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent)
+                                        .child(peak_val_text),
+                                ),
+                        )
+                        .child(div().w(px(1.0)).h(px(24.0)).bg(pal.hairline))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(pal.ink_faint)
+                                        .child("均值"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .font_features(tabular_nums())
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.ink_primary)
+                                        .child(Self::fmt_chart_metric(avg_val)),
+                                ),
+                        )
+                        .child(div().w(px(1.0)).h(px(24.0)).bg(pal.hairline))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(pal.ink_faint)
+                                        .child("合计"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .font_features(tabular_nums())
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.ink_primary)
+                                        .child(Self::fmt_chart_metric(sum_val)),
+                                ),
+                        ),
+                )
+            })
             .when(resolved_mode != ArtifactChartMode::TableOnly && !points.is_empty(), |el| {
                 let y_name = spec.y_label.clone();
                 let chart_body: AnyElement = match resolved_mode {
@@ -4761,34 +5261,76 @@ impl AurryWorkspace {
                         .band(|d: &ChartDataPoint| d.label.clone())
                         .value(|d: &ChartDataPoint| d.value)
                         .value_axis(true)
+                        .value_tick_count(4)
+                        .value_tick_format(Self::fmt_chart_metric)
+                        .band_tick_count(6)
                         .grid(true)
+                        .grid_dashed(true)
                         .corner_radii(Corners {
-                            top_left: px(5.0),
-                            top_right: px(5.0),
+                            top_left: px(6.0),
+                            top_right: px(6.0),
                             bottom_left: px(0.0),
                             bottom_right: px(0.0),
                         })
                         .fill_gradient(move |_, _, _| {
                             [
-                                linear_color_stop(accent.opacity(0.30), 0.0),
+                                linear_color_stop(accent.opacity(0.24), 0.0),
                                 linear_color_stop(accent, 1.0),
                             ]
                         })
+                        .tooltip_title(|d: &ChartDataPoint| SharedString::from(d.label.clone()))
+                        .tooltip_value(move |_, v| {
+                            if positive_sum > 0.0 && v >= 0.0 {
+                                SharedString::from(format!(
+                                    "{}（占比 {:.1}%）",
+                                    Self::fmt_chart_metric(v),
+                                    (v / positive_sum) * 100.0
+                                ))
+                            } else {
+                                SharedString::from(Self::fmt_chart_metric(v))
+                            }
+                        })
                         .into_any_element(),
-                    ArtifactChartMode::Line => LineChart::new(points)
-                        .id(("agent-gpu-line", turn_id))
-                        .name(y_name)
+                    ArtifactChartMode::Line => AreaChart::new(points)
+                        .id(("agent-gpu-area", turn_id))
                         .x(|d: &ChartDataPoint| d.label.clone())
                         .y(|d: &ChartDataPoint| d.value)
                         .natural()
-                        .dot()
                         .stroke(pulse)
+                        .fill(linear_gradient(
+                            180.0,
+                            linear_color_stop(pulse.opacity(0.32), 0.0),
+                            linear_color_stop(pulse.opacity(0.02), 1.0),
+                        ))
+                        .name(y_name)
                         .y_axis(true)
+                        .y_tick_count(4)
+                        .y_tick_format(Self::fmt_chart_metric)
                         .grid(true)
+                        .grid_dashed(true)
+                        .tooltip_title(|d: &ChartDataPoint| SharedString::from(d.label.clone()))
+                        .tooltip_value(move |_, _, v| {
+                            if positive_sum > 0.0 && v >= 0.0 {
+                                SharedString::from(format!(
+                                    "{}（占比 {:.1}%）",
+                                    Self::fmt_chart_metric(v),
+                                    (v / positive_sum) * 100.0
+                                ))
+                            } else {
+                                SharedString::from(Self::fmt_chart_metric(v))
+                            }
+                        })
                         .into_any_element(),
                     ArtifactChartMode::TableOnly => div().into_any_element(),
                 };
-                el.child(div().w_full().h(px(244.0)).p(px(16.0)).child(chart_body))
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(248.0))
+                        .px(px(18.0))
+                        .py(px(16.0))
+                        .child(chart_body),
+                )
             })
     }
 

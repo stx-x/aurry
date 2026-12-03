@@ -211,6 +211,25 @@ pub struct DuckReadConnections {
     view_accel_max_cells: u64,
 }
 
+/// 实时流式全表筛选事件：发现第 1 行即刻零延迟推送触发光学放大镜聚焦，后续行逐批流式抵达
+#[derive(Debug, Clone)]
+pub enum LiveGlobalFilterEvent {
+    Batch {
+        rows: Vec<Vec<Option<String>>>,
+        total_matched: u64,
+    },
+    Progress {
+        total_matched: u64,
+    },
+    Done {
+        filtered_sql: String,
+        total_matched: u64,
+        elapsed_ms: u64,
+        cancelled: bool,
+    },
+    Error(String),
+}
+
 impl DuckReadConnections {
     pub fn from_primary(primary: &Connection) -> Result<Self> {
         let profile = DuckRuntimeProfile::for_host();
@@ -569,6 +588,196 @@ impl DuckReadConnections {
             }
         }
         Ok((exact, accelerated))
+    }
+
+    /// 实时流式全表筛选（运行于独立 `ui_conn`，完全不阻塞 UI 主线程与 `KernelActor`）：
+    /// - 命中第 1 行即刻 0ms 推送（供界面在首行触发科幻光学放大镜聚焦动效）；
+    /// - 第 2~16 行逐行/极速推送，后续按 28ms 节流批量抵达（首屏缓冲 `max_buffered_rows` 行）；
+    /// - 超出首屏缓冲行数后停止字符串分配，继续在 DuckDB 游标内精准累计 `total_matched`；
+    /// - 随时响应 `cancel_flag` 与 `interrupt_ui()` 毫秒级无损中断。
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_global_filter_on_pool(
+        &self,
+        base_sql: &str,
+        raw_filters: &[(String, String)],
+        sort_reqs: &[(String, bool)],
+        query: &str,
+        max_buffered_rows: usize,
+        cancel_flag: &std::sync::atomic::AtomicBool,
+        mut on_event: impl FnMut(LiveGlobalFilterEvent),
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let started = Instant::now();
+        let statements = split_sql_statements(base_sql.trim().trim_end_matches(';'));
+        let last_raw = statements
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or(base_sql)
+            .trim()
+            .trim_end_matches(';');
+        let clean_base = strip_leading_sql_comments(last_raw);
+        if !is_select_like_sql(clean_base) {
+            bail!("当前数据视图不支持流式全表筛选");
+        }
+
+        let conn = self.ui_conn.lock();
+        if cancel_flag.load(Ordering::Relaxed) {
+            on_event(LiveGlobalFilterEvent::Done {
+                filtered_sql: clean_base.to_string(),
+                total_matched: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: true,
+            });
+            return Ok(());
+        }
+
+        let mut desc_stmt = conn.prepare(&format!("DESCRIBE ({})", clean_base))?;
+        let cols: Vec<(String, String)> = desc_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let col_len = cols.len();
+        if col_len == 0 {
+            on_event(LiveGlobalFilterEvent::Done {
+                filtered_sql: clean_base.to_string(),
+                total_matched: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: false,
+            });
+            return Ok(());
+        }
+
+        let mut predicates = Vec::new();
+        for (col_name, expr) in raw_filters {
+            let trimmed = expr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((_, dtype)) = cols.iter().find(|(n, _)| n == col_name) else {
+                continue;
+            };
+            let (pred_sql, _) = compile_column_filter_predicate(col_name, dtype, trimmed)?;
+            predicates.push(pred_sql);
+        }
+        let g_pred = build_global_filter_predicate(&cols, query);
+        predicates.push(g_pred);
+
+        let where_sql = predicates.join(" AND ");
+        let filtered_base = format!("SELECT * FROM ({}) AS __flt WHERE {}", clean_base, where_sql);
+        let order_terms: Vec<String> = sort_reqs
+            .iter()
+            .filter(|(c, _)| cols.iter().any(|(n, _)| n == c))
+            .map(|(c, desc)| {
+                format!(
+                    "{} {} NULLS LAST",
+                    quote_ident(c),
+                    if *desc { "DESC" } else { "ASC" }
+                )
+            })
+            .collect();
+        let final_sql = if order_terms.is_empty() {
+            filtered_base
+        } else {
+            format!(
+                "SELECT * FROM ({}) AS __ord ORDER BY {}",
+                filtered_base,
+                order_terms.join(", ")
+            )
+        };
+
+        let mut stmt = conn.prepare(&final_sql)?;
+        let mut raw_rows = match stmt.query([]) {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    on_event(LiveGlobalFilterEvent::Done {
+                        filtered_sql: final_sql,
+                        total_matched: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        cancelled: true,
+                    });
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+        };
+
+        let mut total_matched: u64 = 0;
+        let mut pending_batch: Vec<Vec<Option<String>>> = Vec::new();
+        let mut last_flush = Instant::now();
+        let mut cancelled = false;
+
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let next_res = raw_rows.next();
+            let row_opt = match next_res {
+                Ok(r) => r,
+                Err(e) => {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    return Err(e.into());
+                }
+            };
+            let Some(r) = row_opt else {
+                break;
+            };
+            total_matched += 1;
+
+            if (total_matched as usize) <= max_buffered_rows {
+                let mut row_vals = Vec::with_capacity(col_len);
+                for i in 0..col_len {
+                    row_vals.push(value_ref_to_string(r.get_ref(i).ok()));
+                }
+                pending_batch.push(row_vals);
+
+                // 第 1 行零延迟立即送达（触发首行光学放大镜聚焦）；前 16 行高频逐行入表，后续按 28ms 批量丝滑送达
+                let should_flush = total_matched == 1
+                    || (total_matched <= 16 && last_flush.elapsed() >= Duration::from_millis(14))
+                    || total_matched <= 6
+                    || pending_batch.len() >= 24
+                    || last_flush.elapsed() >= Duration::from_millis(28);
+                if should_flush {
+                    let batch = std::mem::take(&mut pending_batch);
+                    on_event(LiveGlobalFilterEvent::Batch {
+                        rows: batch,
+                        total_matched,
+                    });
+                    last_flush = Instant::now();
+                }
+            } else {
+                if !pending_batch.is_empty() {
+                    let batch = std::mem::take(&mut pending_batch);
+                    on_event(LiveGlobalFilterEvent::Batch {
+                        rows: batch,
+                        total_matched,
+                    });
+                    last_flush = Instant::now();
+                } else if last_flush.elapsed() >= Duration::from_millis(75) {
+                    on_event(LiveGlobalFilterEvent::Progress { total_matched });
+                    last_flush = Instant::now();
+                }
+            }
+        }
+
+        if !pending_batch.is_empty() {
+            on_event(LiveGlobalFilterEvent::Batch {
+                rows: pending_batch,
+                total_matched,
+            });
+        }
+        on_event(LiveGlobalFilterEvent::Done {
+            filtered_sql: final_sql,
+            total_matched,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled,
+        });
+        Ok(())
     }
 
     /// 后台异步精确校准查询总行数（运行于 `ui_conn`，完全不阻断主线程开表）
@@ -5440,5 +5649,61 @@ mod value_formatting_tests {
         assert_eq!(r_rid.hits.len(), 1);
         assert_eq!(r_rid.hits[0].row_idx, 3, "按 id DESC 排序后 id=1 应位于第 3 行 (0-based)");
         assert_eq!(r_rid.hits[0].col_idx, 2);
+    }
+
+    #[test]
+    fn stream_global_filter_emits_first_row_immediately_and_streams_cleanly() {
+        let store = DuckStore::open_in_memory().expect("open memory duckdb");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE t_stream_live AS
+                 SELECT i AS id,
+                        CASE WHEN i % 10 = 0 THEN '华东_星海_' || CAST(i AS VARCHAR) ELSE '普通_' || CAST(i AS VARCHAR) END AS title
+                 FROM range(1, 201) AS r(i);",
+            )
+            .expect("seed stream table");
+
+        let pool = store.read_pool().load_full();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut first_batch_len = None;
+        let mut collected = Vec::new();
+        let mut done_total = None;
+
+        pool.stream_global_filter_on_pool(
+            "SELECT * FROM \"main\".\"t_stream_live\"",
+            &[],
+            &[],
+            "星海",
+            512,
+            &cancel,
+            |ev| match ev {
+                LiveGlobalFilterEvent::Batch {
+                    rows,
+                    total_matched,
+                } => {
+                    if first_batch_len.is_none() {
+                        first_batch_len = Some((rows.len(), total_matched));
+                    }
+                    collected.extend(rows);
+                }
+                LiveGlobalFilterEvent::Done {
+                    total_matched,
+                    cancelled,
+                    ..
+                } => {
+                    assert!(!cancelled);
+                    done_total = Some(total_matched);
+                }
+                LiveGlobalFilterEvent::Progress { .. } => {}
+                LiveGlobalFilterEvent::Error(e) => panic!("unexpected stream error: {e}"),
+            },
+        )
+        .expect("stream global filter");
+
+        // 第 1 行必须零延迟单独即时送达（用于触发前端首行科幻光学放大镜聚焦）
+        assert_eq!(first_batch_len, Some((1, 1)));
+        assert_eq!(collected.len(), 20);
+        assert_eq!(done_total, Some(20));
     }
 }

@@ -12,8 +12,9 @@ use aurry_core::{KernelHandle, WorkbenchSnapshot};
 use aurry_proto::{
     AirlockDiffReport, AppSettings, AssetClassificationItem, ColumnProfile, ContextualChip,
     CustomLlmEndpoint, ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, LlmConfig,
-    LlmProviderPreset, LlmProviderSavedProfile, LlmWireFormat, SchemaCompletionItem, SheetPage,
-    SpatialStage, TableRef, TemporalGranularity, ThemePreference, WorkbenchAction, WorkspaceKind,
+    LlmProbeReport, LlmProviderPreset, LlmProviderSavedProfile, LlmWireFormat, ProbedModelInfo,
+    SchemaCompletionItem, SheetPage, SpatialStage, TableRef, TemporalGranularity, ThemePreference,
+    WorkbenchAction, WorkspaceKind, format_token_count_short,
 };
 use aurry_storage::cn_format::{format_audit_timestamp, format_cn_rows};
 use aurry_storage::{is_supported_tabular_path, quote_ident};
@@ -88,6 +89,19 @@ pub(crate) struct ActiveHeavyOp {
     pub(crate) label: String,
     pub(crate) started_at: Instant,
     pub(crate) kind: HeavyOpKind,
+}
+
+/// 实时流式全表筛选态（回车瞬间清空表格 -> 命中一行即加入一行 -> 首行抵达触发科幻光学放大镜聚焦）
+pub(crate) struct LiveGlobalFilterState {
+    pub seq: u64,
+    pub query: String,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub total_matched: u64,
+    pub scanning: bool,
+    pub stopped_early: bool,
+    pub started_at: Instant,
+    pub elapsed_ms: u64,
+    pub cancel_flag: Arc<AtomicBool>,
 }
 
 pub struct AurryWorkspace {
@@ -168,14 +182,20 @@ pub struct AurryWorkspace {
     /// 点击行号列 / 表头高亮整行或整列（支持交叉十字焦点）
     pub(crate) highlighted_sheet_row: Option<u64>,
     pub(crate) highlighted_sheet_col: Option<usize>,
-    /// 宽表「列位定位器」悬浮毛玻璃搜列面板（支持拼音/列名/列号秒跳并自动高亮整列）
+    /// 极光统一筛选与找列浮窗（由左上角 `#` 入口或 ⌘F 唤起，回车执行筛选后自动收起）
     pub(crate) column_spotlight_open: bool,
     pub(crate) column_spotlight_input: Entity<InputState>,
-    /// 全局放大镜：跨全表任意列向量化原地行过滤（无需指定列名，智能类型剪枝 + 实时仅展示命中行）
     pub(crate) sheet_search_open: bool,
     pub(crate) sheet_search_input: Entity<InputState>,
-    pub(crate) sheet_search_loading: bool,
-    pub(crate) sheet_search_seq: u64,
+    /// 每次从关闭态唤起浮窗递增，用于驱动 120Hz 光学放大镜弹出动效
+    pub(crate) spotlight_anim_epoch: u64,
+    /// 流式全表筛选实时态与首行科幻光学放大镜动效
+    pub(crate) live_filter: Option<LiveGlobalFilterState>,
+    pub(crate) live_filter_task: Option<Task<()>>,
+    pub(crate) live_filter_seq: u64,
+    pub(crate) first_row_fx_epoch: u64,
+    pub(crate) first_row_fx_active: bool,
+    pub(crate) first_row_fx_task: Option<Task<()>>,
     pub(crate) sheet_viewport_top_row: u64,
     pub(crate) sheet_viewport_sub_px: f32,
     pub(crate) sheet_viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
@@ -219,7 +239,9 @@ pub struct AurryWorkspace {
     pub(crate) llm_model_input: Entity<InputState>,
     pub(crate) llm_api_key_input: Entity<InputState>,
     pub(crate) llm_test_status: Option<(bool, String)>,
+    pub(crate) llm_probe_report: Option<LlmProbeReport>,
     pub(crate) llm_testing: bool,
+    pub(crate) agent_model_menu_open: bool,
     pub(crate) secret_term_input: Entity<InputState>,
     pub(crate) memory_title_input: Entity<InputState>,
     pub(crate) memory_content_input: Entity<InputState>,
@@ -279,7 +301,6 @@ pub struct AurryWorkspace {
     pub(crate) action_task: Option<Task<()>>,
     pub(crate) view_accel_task: Option<Task<()>>,
     pub(crate) sheet_tile_task: Option<Task<()>>,
-    pub(crate) sheet_search_task: Option<Task<()>>,
     pub(crate) profile_task: Option<Task<()>>,
     pub(crate) export_task: Option<Task<()>>,
     pub(crate) agent_task: Option<Task<()>>,
@@ -320,7 +341,7 @@ impl AurryWorkspace {
             InputState::new(window, cx).placeholder("搜列名、拼音首字母或列号（如 #120）…")
         });
         let sheet_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("全表过滤任意字段值（回车立即筛选，清空恢复全表）…")
+            InputState::new(window, cx).placeholder("输入关键词全表筛选，回车执行…")
         });
 
         let font_search_input = cx.new(|cx| {
@@ -573,7 +594,8 @@ impl AurryWorkspace {
                     this.apply_sheet_global_filter_now(window, cx);
                 }
                 InputEvent::Change => {
-                    this.schedule_sheet_global_filter(window, cx);
+                    // 仅刷新输入态（不实时触发重筛，按回车后才执行并自动关闭）
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -1076,8 +1098,13 @@ impl AurryWorkspace {
             column_spotlight_input,
             sheet_search_open: false,
             sheet_search_input,
-            sheet_search_loading: false,
-            sheet_search_seq: 0,
+            spotlight_anim_epoch: 0,
+            live_filter: None,
+            live_filter_task: None,
+            live_filter_seq: 0,
+            first_row_fx_epoch: 0,
+            first_row_fx_active: false,
+            first_row_fx_task: None,
             sheet_viewport_top_row: 0,
             sheet_viewport_sub_px: 0.0,
             sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
@@ -1117,7 +1144,9 @@ impl AurryWorkspace {
             llm_model_input,
             llm_api_key_input,
             llm_test_status: None,
+            llm_probe_report: None,
             llm_testing: false,
+            agent_model_menu_open: false,
             secret_term_input,
             memory_title_input,
             memory_content_input,
@@ -1164,7 +1193,6 @@ impl AurryWorkspace {
             action_task: None,
             view_accel_task: None,
             sheet_tile_task: None,
-            sheet_search_task: None,
             profile_task: None,
             export_task: None,
             agent_task: None,
@@ -1618,6 +1646,7 @@ impl AurryWorkspace {
             return;
         }
 
+        let is_adopt_global = matches!(action, WorkbenchAction::AdoptGlobalTableFilterResult { .. });
         let resets_scroll = matches!(
             action,
             WorkbenchAction::FocusTable { .. }
@@ -1639,6 +1668,9 @@ impl AurryWorkspace {
                 | WorkbenchAction::OpenMemoryWorkspace
                 | WorkbenchAction::OpenUserDatabase { .. }
         );
+        if !is_adopt_global && (resets_scroll || clears_profile) {
+            self.cancel_live_global_filter(cx);
+        }
         let clears_ai_suggest_cache = matches!(
             action,
             WorkbenchAction::OpenMemoryWorkspace
@@ -1673,6 +1705,7 @@ impl AurryWorkspace {
                 | WorkbenchAction::SortByColumn { .. }
                 | WorkbenchAction::SetColumnFilter { .. }
                 | WorkbenchAction::SetGlobalTableFilter { .. }
+                | WorkbenchAction::AdoptGlobalTableFilterResult { .. }
                 | WorkbenchAction::ClearColumnFilters
                 | WorkbenchAction::FocusTable { .. }
         );
@@ -1724,6 +1757,7 @@ impl AurryWorkspace {
                 this.finish_apply_action(
                     res.map(|(snap, _pool)| snap),
                     resets_scroll,
+                    is_adopt_global,
                     clears_profile,
                     clears_ai_suggest_cache,
                     triggers_ai_suggest,
@@ -1740,6 +1774,7 @@ impl AurryWorkspace {
         &mut self,
         res: anyhow::Result<WorkbenchSnapshot>,
         resets_scroll: bool,
+        is_adopt_global: bool,
         clears_profile: bool,
         clears_ai_suggest_cache: bool,
         triggers_ai_suggest: bool,
@@ -1786,14 +1821,15 @@ impl AurryWorkspace {
                     self.sheet_export_full_table = false;
                     self.focused_sheet_column = None;
                     self.sheet_search_open = false;
-                    self.sheet_search_loading = false;
-                    self.sheet_search_task = None;
                     self.sheet_search_input
                         .update(cx, |inp, cx| inp.set_value("", window, cx));
                 }
 
                 if resets_scroll {
                     self.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
+                } else if is_adopt_global {
+                    // 零闪烁无缝接管：将已流式扫出的首屏命中行写入瓦片缓存并移除流式覆盖层，保留当前滚动位零跳动
+                    self.adopt_live_filter_into_sheet_cache(next_snap.sheet_page.as_ref());
                 }
 
                 if let Some(ref preview) = next_snap.pending_mutation {
@@ -2405,6 +2441,83 @@ impl AurryWorkspace {
         }));
     }
 
+    /// 原地格式化 SQL / Python 编辑器：
+    /// - 若内容无变化直接保持原位；
+    /// - 使用 `replace_all` 保留 `⌘Z` 撤销栈；
+    /// - 智能锚定格式化前所在行与列位置并同步恢复视口滚动偏移，绝不跳回第一行！
+    pub(crate) fn format_editor_in_place(
+        &mut self,
+        editor: &Entity<EditorState>,
+        formatter: impl FnOnce(&str) -> String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        editor.update(cx, |ed, cx| {
+            let raw = ed.value().to_string();
+            let formatted = formatter(&raw);
+            if formatted == raw {
+                ed.focus(window, cx);
+                return;
+            }
+
+            let prev_pos = ed.cursor_position();
+            let prev_scroll = ed.scroll_offset();
+            let prev_scroll_y = ed.scroll_y_f64();
+            let line_h = ed
+                .line_height()
+                .map(|h| f64::from(f32::from(h)))
+                .unwrap_or(0.0);
+
+            let old_lines: Vec<&str> = raw.split('\n').collect();
+            let new_lines: Vec<&str> = formatted.split('\n').collect();
+            let old_line_idx = (prev_pos.line as usize).min(old_lines.len().saturating_sub(1));
+            let old_trimmed = old_lines
+                .get(old_line_idx)
+                .map(|l| l.trim())
+                .unwrap_or("");
+
+            // 优先在原行号附近 ±24 行内锚定相同代码行（抵消格式化增删空行导致的漂移）
+            let mut target_line = old_line_idx.min(new_lines.len().saturating_sub(1));
+            if !old_trimmed.is_empty() && !new_lines.is_empty() {
+                for delta in 0..=24usize {
+                    if let Some(up) = old_line_idx.checked_sub(delta)
+                        && up < new_lines.len()
+                        && new_lines[up].trim() == old_trimmed
+                    {
+                        target_line = up;
+                        break;
+                    }
+                    let down = old_line_idx.saturating_add(delta);
+                    if delta > 0 && down < new_lines.len() && new_lines[down].trim() == old_trimmed
+                    {
+                        target_line = down;
+                        break;
+                    }
+                }
+            }
+
+            let max_col = new_lines
+                .get(target_line)
+                .map(|l| l.encode_utf16().count() as u32)
+                .unwrap_or(0);
+            let mut target_pos = prev_pos;
+            target_pos.line = target_line as u32;
+            target_pos.character = prev_pos.character.min(max_col);
+
+            let line_delta = (target_line as isize) - (old_line_idx as isize);
+            let next_scroll_y = if line_h > 0.5 {
+                (prev_scroll_y - (line_delta as f64) * line_h).min(0.0)
+            } else {
+                prev_scroll_y.min(0.0)
+            };
+
+            ed.replace_all(formatted, window, cx);
+            ed.set_cursor_position(target_pos, window, cx);
+            ed.set_scroll_offset(point(prev_scroll.x, px(next_scroll_y as f32)), cx);
+            ed.set_scroll_y_f64(next_scroll_y, cx);
+        });
+    }
+
     pub(crate) fn toggle_python_line_comments(
         &mut self,
         window: &mut Window,
@@ -2454,11 +2567,15 @@ impl AurryWorkspace {
                 })
                 .collect();
 
+            let prev_scroll = ed.scroll_offset();
+            let prev_scroll_y = ed.scroll_y_f64();
             let replacement = toggled.join("\n");
             let next_full = format!("{}{}{}", &text[..line_start], replacement, &text[line_end..]);
             let next_sel_end = line_start + replacement.len();
-            ed.set_value(next_full, window, cx);
+            ed.replace_all(next_full, window, cx);
             ed.set_selected_range(line_start..next_sel_end, cx);
+            ed.set_scroll_offset(prev_scroll, cx);
+            ed.set_scroll_y_f64(prev_scroll_y, cx);
             ed.focus(window, cx);
         });
         cx.notify();
@@ -2535,11 +2652,15 @@ impl AurryWorkspace {
                 })
                 .collect();
 
+            let prev_scroll = ed.scroll_offset();
+            let prev_scroll_y = ed.scroll_y_f64();
             let replacement = toggled.join("\n");
             let next_full = format!("{}{}{}", &text[..line_start], replacement, &text[line_end..]);
             let next_sel_end = line_start + replacement.len();
-            ed.set_value(next_full, window, cx);
+            ed.replace_all(next_full, window, cx);
             ed.set_selected_range(line_start..next_sel_end, cx);
+            ed.set_scroll_offset(prev_scroll, cx);
+            ed.set_scroll_y_f64(prev_scroll_y, cx);
             ed.focus(window, cx);
         });
         cx.notify();
@@ -2944,6 +3065,7 @@ impl AurryWorkspace {
         self.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.llm_test_status = None;
+        self.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -2994,6 +3116,7 @@ impl AurryWorkspace {
         self.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.llm_test_status = None;
+        self.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -3040,6 +3163,7 @@ impl AurryWorkspace {
         self.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.llm_test_status = None;
+        self.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -3127,6 +3251,8 @@ impl AurryWorkspace {
                 .update(cx, |s, cx| s.set_value(m, window, cx));
             self.llm_api_key_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.llm_test_status = None;
+            self.llm_probe_report = None;
         }
 
         self.apply_action(
@@ -3231,7 +3357,56 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("模型引擎配置已保存", cx);
     }
 
-    /// 偏好页异步一键连通测试（完整经由四道涉密铁闸校验，并刷新出境透视记录）
+    /// 从探测结果清单中一键点选模型（自动填充模型名、持久化配置，并同步实测上下文窗口）
+    pub(crate) fn select_probed_llm_model(
+        &mut self,
+        info: ProbedModelInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        cfg.model = info.id.clone();
+        cfg.context_window_tokens = if info.source.contains("实测") {
+            info.context_window.unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(active_id) = cfg.active_custom_endpoint_id.clone() {
+            if let Some(ep) = cfg.custom_endpoints.iter_mut().find(|e| e.id == active_id) {
+                ep.model = cfg.model.clone();
+            }
+        } else {
+            cfg.provider_profiles.insert(
+                cfg.provider.key().to_string(),
+                LlmProviderSavedProfile {
+                    base_url: cfg.base_url.clone(),
+                    model: cfg.model.clone(),
+                },
+            );
+        }
+        let ctx_short = format_token_count_short(cfg.effective_context_window());
+        self.llm_model_input
+            .update(cx, |s, cx| s.set_value(info.id.clone(), window, cx));
+        if let Some(ref mut rep) = self.llm_probe_report {
+            rep.active_model = info.clone();
+        }
+        self.agent_model_menu_open = false;
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast(
+            format!("已切换模型：{}（上下文 {}）", info.id, ctx_short),
+            cx,
+        );
+    }
+
+    /// 偏好页异步「一键探测模型与连通」（真实拉取模型清单 + 窗口元数据 + 连通延迟）
     pub(crate) fn run_llm_connectivity_test(
         &mut self,
         window: &mut Window,
@@ -3243,16 +3418,35 @@ impl AurryWorkspace {
         cx.notify();
 
         let kernel = self.kernel.clone();
-        let rx = self.agent_runtime.spawn_connectivity_test(kernel.clone());
-        cx.spawn(async move |this, cx| {
+        let rx = self.agent_runtime.spawn_llm_probe(kernel.clone());
+        cx.spawn_in(window, async move |this, cx| {
             match rx.await {
                 Ok(result) => {
                     let next_snap = kernel.snapshot().await.ok();
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, win, cx| {
                         this.llm_testing = false;
                         match result {
-                            Ok((msg, ms)) => {
-                                this.llm_test_status = Some((true, format!("{} · {} ms", msg, ms)));
+                            Ok(report) => {
+                                let status_line =
+                                    format!("{} · {} ms", report.summary, report.latency_ms);
+                                this.llm_test_status = Some((true, status_line));
+                                if this.snapshot.settings.llm_config.context_window_tokens == 0
+                                    && report.active_model.source.contains("实测")
+                                    && let Some(real_ctx) = report.active_model.context_window
+                                {
+                                    let mut next_cfg = this.snapshot.settings.llm_config.clone();
+                                    next_cfg.context_window_tokens = real_ctx;
+                                    this.apply_action(
+                                        WorkbenchAction::UpdateLlmConfig {
+                                            config: next_cfg,
+                                            api_key: None,
+                                        },
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                }
+                                this.llm_probe_report = Some(report);
                             }
                             Err(err) => {
                                 this.llm_test_status = Some((false, err));
@@ -4725,6 +4919,7 @@ impl AurryWorkspace {
                             this.finish_apply_action(
                                 Ok(snap),
                                 true,
+                                false,
                                 true,
                                 false,
                                 false,
@@ -5259,6 +5454,7 @@ impl AurryWorkspace {
                     Ok((snap, mounted, partial_err)) => {
                         this.finish_apply_action(
                             Ok(snap),
+                            false,
                             false,
                             false,
                             true,
@@ -5964,8 +6160,13 @@ impl Render for AurryWorkspace {
                 if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
-                } else if this.sheet_search_open {
+                } else if this.sheet_search_open || this.column_spotlight_open {
                     this.close_sheet_search(cx);
+                } else if this.live_filter.as_ref().is_some_and(|lf| lf.scanning) {
+                    this.stop_live_global_filter_keep_rows(cx);
+                } else if this.agent_model_menu_open {
+                    this.agent_model_menu_open = false;
+                    cx.notify();
                 } else if this.agent_session_menu_open {
                     this.agent_session_menu_open = false;
                     cx.notify();

@@ -1,12 +1,14 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use aurry_core::DEFAULT_SHEET_WINDOW;
 use aurry_proto::{
     ColumnProfile, ColumnProfileKind, ExportFormat, MutationKind, MutationPreview,
     SensitivityLevel, SheetColumn, SheetPage, SpatialStage, TemporalGranularity, WorkbenchAction,
 };
+use aurry_storage::LiveGlobalFilterEvent;
 use aurry_storage::cn_format::{format_cn_rows, matches_pinyin_text, visual_char_width};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::chart::{BarChart, PieChart};
@@ -22,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{format_python_code, format_sql_standard};
 use crate::ui_kit::{mono_font_family, resolve_editor_font_family, tabular_nums, vec_icon};
-use crate::workspace::{AurryWorkspace, CodeChamberMode};
+use crate::workspace::{AurryWorkspace, CodeChamberMode, LiveGlobalFilterState};
 
 pub(crate) const ROW_NUM_GUTTER_WIDTH: f32 = 62.0;
 pub(crate) const COL_CHUNK_SIZE: usize = 24;
@@ -144,7 +146,6 @@ impl AurryWorkspace {
         self.highlighted_sheet_row = None;
         self.highlighted_sheet_col = None;
         self.column_spotlight_open = false;
-        self.sheet_search_loading = false;
 
         if let Some(p) = page {
             seed_initial_tiles_into_cache(&self.sheet_tile_cache, p);
@@ -823,24 +824,22 @@ impl AurryWorkspace {
                         };
 
                         div()
-                            .h(px(26.0))
+                            .h(px(28.0))
                             .pl(px(3.0))
-                            .pr(if sql_open { px(12.0) } else { px(3.0) })
+                            .pr(if sql_open { px(6.0) } else { px(3.0) })
                             .rounded_full()
                             .bg(if sql_open {
                                 if pal.is_dark {
-                                    rgba(0x131D2EFF)
+                                    rgba(0x131D2EFF).into()
                                 } else {
-                                    rgba(0xEFF6FFFF)
+                                    rgba(0xEFF6FFFF).into()
                                 }
-                            } else if pal.is_dark {
-                                rgba(0x141D2EFF)
                             } else {
-                                rgba(0xF1F5F9FF)
+                                pal.glass_pill
                             })
                             .border_1()
                             .border_color(if py_active {
-                                pal.pulse.opacity(0.62)
+                                pal.pulse.opacity(0.58)
                             } else if sql_active {
                                 pal.accent_border
                             } else {
@@ -849,7 +848,7 @@ impl AurryWorkspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            // SQL 与 Python 标志性纯图标双开关（再点已激活图标即收起，点另一图标即无缝切换）
+                            // SQL 与 Python 精工钛金徽标双开关（标志性图标 + 等宽字标，再点即收起，互点秒切）
                             .child(
                                 div()
                                     .flex()
@@ -859,8 +858,8 @@ impl AurryWorkspace {
                                         div()
                                             .id("top-chamber-mode-sql")
                                             .cursor_pointer()
-                                            .h(px(20.0))
-                                            .px(px(8.0))
+                                            .h(px(22.0))
+                                            .px(px(9.0))
                                             .rounded_full()
                                             .when(sql_active, |d| {
                                                 d.bg(pal.accent)
@@ -872,6 +871,7 @@ impl AurryWorkspace {
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .gap(px(4.5))
                                             .tooltip(move |window, cx| {
                                                 let tip = if sql_active {
                                                     "收起 DuckDB SQL 编辑器"
@@ -895,20 +895,32 @@ impl AurryWorkspace {
                                             }))
                                             .child(vec_icon(
                                                 IconName::Database,
-                                                12.5,
+                                                11.5,
                                                 if sql_active {
                                                     pal.accent_fg
                                                 } else {
                                                     pal.accent
                                                 },
-                                            )),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if sql_active {
+                                                        pal.accent_fg
+                                                    } else {
+                                                        pal.ink_secondary
+                                                    })
+                                                    .child("SQL"),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("top-chamber-mode-py")
                                             .cursor_pointer()
-                                            .h(px(20.0))
-                                            .px(px(8.0))
+                                            .h(px(22.0))
+                                            .px(px(9.0))
                                             .rounded_full()
                                             .when(py_active, |d| {
                                                 d.bg(pal.pulse)
@@ -920,6 +932,7 @@ impl AurryWorkspace {
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .gap(px(4.5))
                                             .tooltip(move |window, cx| {
                                                 let tip = if py_active {
                                                     "收起 Python 编辑器"
@@ -944,21 +957,33 @@ impl AurryWorkspace {
                                                 cx.notify();
                                             }))
                                             .child(vec_icon(
-                                                IconName::FileCode,
-                                                12.5,
+                                                IconName::CodeXml,
+                                                12.0,
                                                 if py_active {
                                                     pal.accent_fg
                                                 } else {
                                                     pal.pulse
                                                 },
-                                            )),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if py_active {
+                                                        pal.accent_fg
+                                                    } else {
+                                                        pal.ink_secondary
+                                                    })
+                                                    .child("PY"),
+                                            ),
                                     ),
                             )
-                            // 展开态自然延伸：细隔线 + 运行 / 格式化（SQL & Python 双支持） / 注释纯图标
+                            // 展开态自然延伸：发丝分隔线 + 圆形触感悬浮槽（运行 / 格式化 / 注释）
                             .when(sql_open, |pill| {
                                 pill.child(
                                     div()
-                                        .mx(px(9.0))
+                                        .mx(px(6.5))
                                         .w(px(1.0))
                                         .h(px(12.0))
                                         .bg(pal.border_strong),
@@ -967,15 +992,15 @@ impl AurryWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(14.0))
-                                        // 1. 运行（翡翠绿纯图标）
+                                        .gap(px(3.0))
+                                        // 1. 运行（翡翠绿圆形触感槽）
                                         .child(
                                             div()
                                                 .id("top-run-sql-icon")
                                                 .cursor_pointer()
-                                                .px(px(2.0))
-                                                .py(px(2.0))
-                                                .hover(|s| s.opacity(0.72))
+                                                .size(px(22.0))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(pal.jade_soft))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -985,16 +1010,16 @@ impl AurryWorkspace {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.run_active_code_editor(window, cx);
                                                 }))
-                                                .child(vec_icon(IconName::Play, 13.5, pal.jade_ok)),
+                                                .child(vec_icon(IconName::Play, 12.5, pal.jade_ok)),
                                         )
-                                        // 2. 格式化（SQL 与 Python 均支持）
+                                        // 2. 格式化（SQL 与 Python 均支持原地无跳转格式化）
                                         .child(
                                             div()
                                                 .id("top-fmt-sql-icon")
                                                 .cursor_pointer()
-                                                .px(px(2.0))
-                                                .py(px(2.0))
-                                                .hover(|s| s.opacity(0.72))
+                                                .size(px(22.0))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(pal.accent_soft))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -1004,33 +1029,19 @@ impl AurryWorkspace {
                                                 .on_click(cx.listener(|this, _, win, cx| {
                                                     match this.code_chamber_mode {
                                                         CodeChamberMode::Sql => {
-                                                            this.sql_editor.update(
+                                                            this.format_editor_in_place(
+                                                                &this.sql_editor.clone(),
+                                                                format_sql_standard,
+                                                                win,
                                                                 cx,
-                                                                |ed, cx| {
-                                                                    let formatted =
-                                                                        format_sql_standard(
-                                                                            &ed.value().to_string(),
-                                                                        );
-                                                                    ed.set_value(
-                                                                        formatted, win, cx,
-                                                                    );
-                                                                    ed.focus(win, cx);
-                                                                },
                                                             );
                                                         }
                                                         CodeChamberMode::Python => {
-                                                            this.python_editor.update(
+                                                            this.format_editor_in_place(
+                                                                &this.python_editor.clone(),
+                                                                format_python_code,
+                                                                win,
                                                                 cx,
-                                                                |ed, cx| {
-                                                                    let formatted =
-                                                                        format_python_code(
-                                                                            &ed.value().to_string(),
-                                                                        );
-                                                                    ed.set_value(
-                                                                        formatted, win, cx,
-                                                                    );
-                                                                    ed.focus(win, cx);
-                                                                },
                                                             );
                                                         }
                                                     }
@@ -1038,18 +1049,18 @@ impl AurryWorkspace {
                                                 }))
                                                 .child(vec_icon(
                                                     IconName::WandSparkles,
-                                                    13.5,
+                                                    12.5,
                                                     pal.pulse,
                                                 )),
                                         )
-                                        // 3. 注释（暖琥珀金纯图标，SQL 用 -- / Python 用 #）
+                                        // 3. 注释（暖琥珀金圆形触感槽，SQL 用 -- / Python 用 #）
                                         .child(
                                             div()
                                                 .id("top-comment-sql-icon")
                                                 .cursor_pointer()
-                                                .px(px(2.0))
-                                                .py(px(2.0))
-                                                .hover(|s| s.opacity(0.72))
+                                                .size(px(22.0))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(pal.amber_soft))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -1062,7 +1073,7 @@ impl AurryWorkspace {
                                                 }))
                                                 .child(vec_icon(
                                                     IconName::MessageSquareCode,
-                                                    13.5,
+                                                    12.5,
                                                     pal.amber_warn,
                                                 )),
                                         ),
@@ -1071,62 +1082,6 @@ impl AurryWorkspace {
                     })
                     // 与导出/偏好药丸之间的清晰空间隔离竖线
                     .child(div().w(px(1.0)).h(px(14.0)).bg(pal.border))
-                    // 全局放大镜精工纯图标药丸（Cmd/Ctrl+F 全表跨列原地过滤，极简不喧宾夺主）
-                    .when(page_opt.is_some() && !has_pending_mut, |el| {
-                        let search_open = self.sheet_search_open;
-                        let has_global_filter = page_opt
-                            .as_ref()
-                            .and_then(|p| p.global_search_query.as_ref())
-                            .is_some();
-                        let search_lit = search_open || has_global_filter;
-                        let shortcut_tip = if cfg!(target_os = "macos") {
-                            "全表放大镜过滤：无需指定列，仅筛出命中行 (⌘F)"
-                        } else {
-                            "全表放大镜过滤：无需指定列，仅筛出命中行 (Ctrl+F)"
-                        };
-                        el.child(
-                            div()
-                                .id("sheet-global-search-pill-btn")
-                                .cursor_pointer()
-                                .h(px(26.0))
-                                .px(px(11.0))
-                                .rounded_full()
-                                .border_1()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(search_lit, |d| {
-                                    d.bg(pal.accent)
-                                        .border_color(pal.accent)
-                                        .shadow(pal.hud_glow_shadow(false))
-                                })
-                                .when(!search_lit, |d| {
-                                    d.bg(pal.surface_subtle)
-                                        .border_color(pal.border_strong)
-                                        .hover(|s| s.border_color(pal.accent_border).bg(pal.accent_soft))
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(shortcut_tip).build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    if this.sheet_search_open {
-                                        this.close_sheet_search(cx);
-                                    } else {
-                                        this.open_sheet_search(win, cx);
-                                    }
-                                }))
-                                .child(vec_icon(
-                                    IconName::Search,
-                                    12.5,
-                                    if search_lit {
-                                        pal.accent_fg
-                                    } else {
-                                        pal.accent
-                                    },
-                                )),
-                        )
-                    })
                     // 共轭纯箭头导出药丸（↑_ 与库表导入 ↓_ 严格对称，无多余文字）
                     .when(page_opt.is_some() && !has_pending_mut, |el| {
                         let exp_open = self.export_popover_open;
@@ -1246,14 +1201,10 @@ impl AurryWorkspace {
                 |el, page| el.child(self.render_export_format_popover(page, pal, ts, cx)),
             )
             .when_some(
-                page_opt
-                    .clone()
-                    .filter(|_| pending_mut.is_none() && self.column_spotlight_open),
-                |el, page| el.child(self.render_column_spotlight_popover(page, pal, ts, cx)),
-            )
-            .when_some(
-                page_opt.filter(|_| pending_mut.is_none() && self.sheet_search_open),
-                |el, page| el.child(self.render_sheet_global_search_popover(page, pal, ts, cx)),
+                page_opt.filter(|_| {
+                    pending_mut.is_none() && (self.sheet_search_open || self.column_spotlight_open)
+                }),
+                |el, page| el.child(self.render_sheet_spotlight_bar(page, pal, ts, cx)),
             )
     }
 
@@ -1262,8 +1213,13 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_any_open = self.sheet_search_open || self.column_spotlight_open;
         self.column_spotlight_open = !self.column_spotlight_open;
         if self.column_spotlight_open {
+            if !was_any_open {
+                self.spotlight_anim_epoch = self.spotlight_anim_epoch.wrapping_add(1);
+            }
+            self.sheet_search_open = false;
             self.export_popover_open = false;
             self.db_menu_open = false;
             self.open_filter_column = None;
@@ -1337,231 +1293,483 @@ impl AurryWorkspace {
         }
     }
 
-    /// 宽表「列位定位器」悬浮毛玻璃浮窗（支持列名/拼音首字母/#列号即时定位，选中自动水平滚动并高亮整列）
-    fn render_column_spotlight_popover(
+    /// 极光光学定位舱（Unified Sheet Spotlight）：
+    /// 由表头左上角 `#`（或 ⌘F）唤起，居中偏下悬浮呈现，带 120Hz 光学放大镜缩放弹出动效；
+    /// 回车执行筛选并自动收起，筛选结果如普通筛选般纯净展示、零单元格高亮干扰。
+    fn render_sheet_spotlight_bar(
         &self,
         page: SheetPage,
         pal: InkPalette,
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let query = self.column_spotlight_input.read(cx).value().to_string();
+        let is_col_mode = self.column_spotlight_open && !self.sheet_search_open;
+        let anim_epoch = self.spotlight_anim_epoch;
+
+        // 过滤行模式状态（纯输入态，按回车才真正触发筛选并自动收起）
+        let search_input_val = self.sheet_search_input.read(cx).value().to_string();
+        let search_trimmed = search_input_val.trim().to_string();
+        let applied_q = page.global_search_query.clone();
+        let has_typed = !search_trimmed.is_empty();
+        let is_filtered = applied_q.is_some();
+
+        // 定位列模式状态
+        let col_query = self.column_spotlight_input.read(cx).value().to_string();
         let total_cols = page.columns.len();
         let hi_col = self.highlighted_sheet_col;
-        let matched: Vec<(usize, SheetColumn)> = page
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(ci, col)| Self::column_matches_spotlight_query(*ci, col, &query))
-            .map(|(ci, col)| (ci, col.clone()))
-            .collect();
-        let matched_count = matched.len();
+        let matched_cols: Vec<(usize, SheetColumn)> = if is_col_mode {
+            page.columns
+                .iter()
+                .enumerate()
+                .filter(|(ci, col)| Self::column_matches_spotlight_query(*ci, col, &col_query))
+                .map(|(ci, col)| (ci, col.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let matched_col_count = matched_cols.len();
 
-        div()
-            .id("col-spotlight-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.column_spotlight_open = false;
-                    cx.notify();
-                }),
-            )
+        // 光学放大镜轻柔弹性曲线（easeOutBack：约 2.8% 微幅光学聚焦回弹，120Hz 丝滑落位）
+        let loupe_spring = |t: f32| -> f32 {
+            let c1: f32 = 1.15;
+            let c3: f32 = c1 + 1.0;
+            let u = t.clamp(0.0, 1.0) - 1.0;
+            1.0 + c3 * u * u * u + c1 * u * u
+        };
+        let veil_base: Hsla = if pal.is_dark {
+            rgba(0x02061724).into()
+        } else {
+            rgba(0x0F172A12).into()
+        };
+        let accent = pal.accent;
+        let rest_border = if is_filtered || is_col_mode {
+            pal.accent_border
+        } else {
+            pal.glass_border
+        };
+        let is_dark = pal.is_dark;
+
+        // 核心放大镜指令胶囊（顶部居中偏下 116px，黄金视觉落点）
+        let spotlight_card = div()
+            .id("sheet-unified-spotlight-panel")
+            .occlude()
+            .rounded(px(20.0))
+            .bg(pal.glass_panel)
+            .border_1()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 顶层精工指令栏：左端光学放大镜徽章 + 宽阔无边框输入 + 右侧动作与「过滤行 | 定位列」分段器
             .child(
                 div()
-                    .id("col-spotlight-panel")
-                    .occlude()
-                    .absolute()
-                    .left(px(14.0))
-                    .bottom(px(34.0))
-                    .w(px(320.0))
-                    .max_h(px(400.0))
-                    .rounded(px(14.0))
-                    .bg(pal.glass_panel)
-                    .border_1()
-                    .border_color(pal.glass_border)
-                    .shadow(pal.glass_panel_shadow(Some(pal.accent)))
-                    .overflow_hidden()
+                    .h(px(56.0))
+                    .px(px(14.0))
                     .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // 顶部搜索栏
+                    .items_center()
+                    .gap(px(12.0))
+                    // 光学放大镜透镜徽章（随弹出动画微幅聚焦闪耀）
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .border_b_1()
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(vec_icon(
+                                if is_col_mode {
+                                    IconName::Columns3
+                                } else {
+                                    IconName::Search
+                                },
+                                15.5,
+                                pal.accent,
+                            )),
+                    )
+                    // 零干扰无边框主输入框
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.5))
+                            .child(if is_col_mode {
+                                Input::new(&self.column_spotlight_input).appearance(false)
+                            } else {
+                                Input::new(&self.sheet_search_input).appearance(false)
+                            }),
+                    )
+                    // 右侧紧凑状态/回车确认/清除（按需现身，平时绝对静谧）
+                    .when(is_col_mode, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.5))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(pal.surface_subtle)
+                                .border_1()
+                                .border_color(pal.hairline)
+                                .font_family(mono_font_family())
+                                .font_features(tabular_nums())
+                                .text_size(px(10.5))
+                                .text_color(pal.ink_muted)
+                                .child(format!("{} / {}", matched_col_count, total_cols)),
+                        )
+                    })
+                    .when(!is_col_mode && is_filtered, |d| {
+                        d.child(
+                            div()
+                                .id("sheet-search-clear-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(px(8.5))
+                                .py(px(3.5))
+                                .rounded_full()
+                                .bg(pal.surface_subtle)
+                                .hover(|s| {
+                                    s.bg(pal.surface_hover).text_color(pal.ink_primary)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(pal.ink_secondary)
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("清除当前全表筛选并恢复全部行")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.clear_sheet_global_filter(win, cx);
+                                }))
+                                .child("清除"),
+                        )
+                    })
+                    .when(!is_col_mode && has_typed, |d| {
+                        d.child(
+                            div()
+                                .id("sheet-search-confirm-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(pal.accent)
+                                .hover(|s| s.opacity(0.9))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.apply_sheet_global_filter_now(win, cx);
+                                }))
+                                .child("↵ 筛选"),
+                        )
+                    })
+                    // 右侧嵌入式双模式分段胶囊（过滤行 | 定位列）
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .p(px(2.5))
+                            .rounded_full()
+                            .bg(pal.surface_subtle)
+                            .border_1()
                             .border_color(pal.hairline)
                             .flex()
-                            .flex_col()
-                            .gap(px(7.0))
+                            .items_center()
+                            .gap(px(2.0))
                             .child(
                                 div()
+                                    .id("spotlight-tab-filter-rows")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(9.5))
+                                    .rounded_full()
+                                    .when(!is_col_mode, |d| {
+                                        d.bg(pal.surface)
+                                            .border_1()
+                                            .border_color(pal.border_strong)
+                                    })
+                                    .when(is_col_mode, |d| {
+                                        d.hover(|s| s.bg(pal.surface_hover))
+                                    })
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(vec_icon(IconName::Search, 11.5, pal.accent))
-                                            .child(
-                                                div()
-                                                    .text_size(ts.caption)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.ink_primary)
-                                                    .child("列位定位器"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_features(tabular_nums())
-                                            .text_size(px(10.0))
-                                            .text_color(pal.ink_faint)
-                                            .child(format!("{} / {} 列 · 回车直达", matched_count, total_cols)),
-                                    ),
+                                    .text_size(px(11.0))
+                                    .font_weight(if !is_col_mode {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if !is_col_mode {
+                                        pal.ink_primary
+                                    } else {
+                                        pal.ink_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.open_sheet_search(win, cx);
+                                    }))
+                                    .child("过滤行"),
                             )
                             .child(
                                 div()
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface)
-                                    .border_1()
-                                    .border_color(pal.border_strong)
+                                    .id("spotlight-tab-jump-cols")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(9.5))
+                                    .rounded_full()
+                                    .when(is_col_mode, |d| {
+                                        d.bg(pal.surface)
+                                            .border_1()
+                                            .border_color(pal.border_strong)
+                                    })
+                                    .when(!is_col_mode, |d| {
+                                        d.hover(|s| s.bg(pal.surface_hover))
+                                    })
                                     .flex()
                                     .items_center()
-                                    .text_size(ts.caption)
-                                    .child(
-                                        Input::new(&self.column_spotlight_input)
-                                            .appearance(false),
-                                    ),
+                                    .text_size(px(11.0))
+                                    .font_weight(if is_col_mode {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_col_mode {
+                                        pal.ink_primary
+                                    } else {
+                                        pal.ink_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if !this.column_spotlight_open {
+                                            this.toggle_column_spotlight(win, cx);
+                                        } else {
+                                            this.sheet_search_open = false;
+                                            this.column_spotlight_input
+                                                .update(cx, |inp, cx| inp.focus(win, cx));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("定位列"),
                             ),
-                    )
-                    // 匹配列列表
-                    .child(
-                        div()
-                            .id("col-spotlight-list")
-                            .flex_1()
-                            .min_h_0()
-                            .max_h(px(306.0))
-                            .overflow_y_scrollbar()
-                            .p(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .when(matched.is_empty(), |el| {
-                                el.child(
+                    ),
+            )
+            // 定位列模式：精致 2 列语义色点卡片矩阵（点击即跳至目标列并自动收起）
+            .when(is_col_mode, |panel| {
+                let pairs: Vec<Vec<(usize, SheetColumn)>> = matched_cols
+                    .into_iter()
+                    .take(240)
+                    .collect::<Vec<_>>()
+                    .chunks(2)
+                    .map(|c| c.to_vec())
+                    .collect();
+                panel.child(
+                    div()
+                        .id("col-spotlight-grid")
+                        .w_full()
+                        .max_h(px(336.0))
+                        .overflow_y_scrollbar()
+                        .border_t_1()
+                        .border_color(pal.hairline)
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .when(pairs.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(ts.caption)
+                                    .text_color(pal.ink_faint)
+                                    .child("未找到匹配的列"),
+                            )
+                        })
+                        .children(pairs.into_iter().enumerate().map(|(row_i, pair)| {
+                            let needs_spacer = pair.len() == 1;
+                            div()
+                                .id(("col-spot-row", row_i))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(pair.into_iter().map(|(ci, col)| {
+                                    let is_hi = hi_col == Some(ci);
+                                    let dot_color = match col.sensitivity {
+                                        SensitivityLevel::Secret => pal.cinnabar_danger,
+                                        SensitivityLevel::Sensitive => pal.amber_warn,
+                                        _ => {
+                                            if col.is_numeric {
+                                                pal.accent
+                                            } else if col.is_temporal() {
+                                                pal.jade_ok
+                                            } else if col.short_type_badge() == "布尔" {
+                                                pal.pulse
+                                            } else {
+                                                pal.ink_faint
+                                            }
+                                        }
+                                    };
                                     div()
-                                        .py(px(24.0))
+                                        .id(("col-spot-item", ci))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .h(px(36.0))
+                                        .px(px(10.0))
+                                        .rounded(px(10.0))
+                                        .bg(if is_hi {
+                                            pal.accent_soft
+                                        } else {
+                                            pal.surface_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if is_hi {
+                                            pal.accent_border
+                                        } else {
+                                            pal.hairline
+                                        })
+                                        .hover(|s| {
+                                            s.bg(pal.surface_hover)
+                                                .border_color(pal.border_strong)
+                                        })
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .text_size(ts.caption)
-                                        .text_color(pal.ink_faint)
-                                        .child("未找到匹配的列"),
-                                )
-                            })
-                            .children(matched.into_iter().take(240).map(|(ci, col)| {
-                                let is_hi = hi_col == Some(ci);
-                                let is_secret = col.sensitivity == SensitivityLevel::Secret;
-                                let is_sens = col.sensitivity == SensitivityLevel::Sensitive;
-                                div()
-                                    .id(("col-spot-item", ci))
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.5))
-                                    .bg(if is_hi {
-                                        pal.accent_soft
-                                    } else {
-                                        Hsla::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.jump_sheet_to_column(ci, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .child(
-                                                div()
-                                                    .w(px(30.0))
-                                                    .flex_shrink_0()
-                                                    .font_family(mono_font_family())
-                                                    .font_features(tabular_nums())
-                                                    .text_size(px(10.0))
-                                                    .text_color(if is_hi {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.ink_faint
-                                                    })
-                                                    .child(format!("#{}", ci + 1)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(ts.caption)
-                                                    .font_weight(if is_hi {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if is_hi {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.ink_primary
-                                                    })
-                                                    .child(col.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .when(is_secret || is_sens, |d| {
-                                                d.child(
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_sheet_to_column(ci, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
                                                     div()
-                                                        .size(px(5.5))
+                                                        .size(px(6.5))
+                                                        .flex_shrink_0()
                                                         .rounded_full()
-                                                        .bg(if is_secret {
-                                                            pal.cinnabar_danger
-                                                        } else {
-                                                            pal.amber_warn
-                                                        }),
+                                                        .bg(dot_color),
                                                 )
-                                            })
-                                            .child(
-                                                div()
-                                                    .px(px(5.5))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(pal.surface_subtle)
-                                                    .text_size(px(9.5))
-                                                    .text_color(pal.ink_muted)
-                                                    .child(col.short_type_badge()),
-                                            ),
-                                    )
-                            })),
-                    ),
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(mono_font_family())
+                                                        .font_features(tabular_nums())
+                                                        .text_size(px(10.0))
+                                                        .text_color(if is_hi {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.ink_faint
+                                                        })
+                                                        .child(format!("#{:02}", ci + 1)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(ts.caption)
+                                                        .font_weight(if is_hi {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if is_hi {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.ink_primary
+                                                        })
+                                                        .child(col.name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(9.5))
+                                                .text_color(pal.ink_faint)
+                                                .child(col.short_type_badge()),
+                                        )
+                                }))
+                                .when(needs_spacer, |row| row.child(div().flex_1().min_w_0()))
+                        })),
+                )
+            })
+            .with_animation(
+                ("sheet-spotlight-loupe-card", anim_epoch),
+                Animation::new(Duration::from_millis(260)).with_easing(loupe_spring),
+                move |card, delta| {
+                    let clamped = delta.clamp(0.0, 1.0);
+                    // 光学放大镜对称扩幅：436px -> 572px（带 2.8% 微幅聚焦回弹）
+                    let width_px = 436.0 + 136.0 * delta;
+                    // 轻柔落焦位移与折射光晕收束
+                    let lift_px = -16.0 * (1.0 - clamped);
+                    let glow_alpha = (0.34 * (1.0 - clamped * 0.55)).max(0.10) * clamped;
+                    let drop_alpha = if is_dark { 0.48 } else { 0.14 } * clamped;
+                    let rim = if clamped < 0.85 {
+                        accent.opacity(0.62 * clamped + 0.18)
+                    } else {
+                        rest_border
+                    };
+                    card.w(px(width_px))
+                        .mt(px(lift_px))
+                        .opacity(clamped)
+                        .border_color(rim)
+                        .shadow(vec![
+                            BoxShadow {
+                                color: hsla(0.0, 0.0, 0.0, drop_alpha),
+                                offset: point(px(0.0), px(18.0 * clamped)),
+                                blur_radius: px(42.0 * clamped),
+                                spread_radius: px(-6.0),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: accent.opacity(glow_alpha),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(22.0 * delta.max(0.0)),
+                                spread_radius: px(1.0),
+                                inset: false,
+                            },
+                        ])
+                },
+            );
+
+        // 轻薄光学景深幕布：点击空白处即收起，框体居中偏下 116px（黄金视觉聚焦区）
+        div()
+            .id("sheet-spotlight-backdrop")
+            .absolute()
+            .inset_0()
+            .pt(px(116.0))
+            .flex()
+            .items_start()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_sheet_search(cx);
+                }),
+            )
+            .child(spotlight_card)
+            .with_animation(
+                ("sheet-spotlight-veil", anim_epoch),
+                Animation::new(Duration::from_millis(180)),
+                move |veil, t| veil.bg(veil_base.opacity(t.clamp(0.0, 1.0))),
             )
     }
 
     pub(crate) fn open_sheet_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_any_open = self.sheet_search_open || self.column_spotlight_open;
+        if !was_any_open {
+            self.spotlight_anim_epoch = self.spotlight_anim_epoch.wrapping_add(1);
+        }
         self.sheet_search_open = true;
         self.column_spotlight_open = false;
         self.export_popover_open = false;
@@ -1589,20 +1797,60 @@ impl AurryWorkspace {
 
     pub(crate) fn close_sheet_search(&mut self, cx: &mut Context<Self>) {
         self.sheet_search_open = false;
-        self.sheet_search_task = None;
-        self.sheet_search_seq = self.sheet_search_seq.wrapping_add(1);
+        self.column_spotlight_open = false;
         cx.notify();
     }
 
-    /// 清除全表放大镜过滤并立刻恢复完整数据表
+    /// 中断并清空当前流式全表筛选（切换表/重新排序/取消筛选时调用，零任务残留）
+    pub(crate) fn cancel_live_global_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref lf) = self.live_filter {
+            lf.cancel_flag.store(true, Ordering::Relaxed);
+            self.kernel.interrupt_ui();
+        }
+        self.live_filter_seq = self.live_filter_seq.wrapping_add(1);
+        self.live_filter_task = None;
+        self.live_filter = None;
+        self.first_row_fx_active = false;
+        self.first_row_fx_task = None;
+        cx.notify();
+    }
+
+    /// 中途手动停止流式扫描，保留截至目前已扫出的全部命中行供浏览
+    pub(crate) fn stop_live_global_filter_keep_rows(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut lf) = self.live_filter {
+            lf.cancel_flag.store(true, Ordering::Relaxed);
+            lf.scanning = false;
+            lf.stopped_early = true;
+            lf.elapsed_ms = lf.started_at.elapsed().as_millis() as u64;
+            self.kernel.interrupt_ui();
+        }
+        self.live_filter_task = None;
+        cx.notify();
+    }
+
+    /// 零闪烁无缝接管：流式筛选完成后把 `KernelActor` 采纳的页结果直接注入 2D 瓦片缓存，不跳滚动条
+    pub(crate) fn adopt_live_filter_into_sheet_cache(&mut self, page: Option<&SheetPage>) {
+        self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
+        self.sheet_tile_task = None;
+        self.sheet_tile_cache.invalidate_all();
+        self.sheet_fetch_in_flight = false;
+        self.sheet_desired_tiles.clear();
+        if let Some(p) = page {
+            seed_initial_tiles_into_cache(&self.sheet_tile_cache, p);
+        }
+        self.live_filter = None;
+        self.live_filter_task = None;
+    }
+
+    /// 清除全表筛选、恢复完整数据表并自动收起浮窗
     pub(crate) fn clear_sheet_global_filter(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_search_seq = self.sheet_search_seq.wrapping_add(1);
-        self.sheet_search_task = None;
-        self.sheet_search_loading = false;
+        self.sheet_search_open = false;
+        self.column_spotlight_open = false;
+        self.cancel_live_global_filter(cx);
         self.sheet_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         let has_active = self
@@ -1623,228 +1871,661 @@ impl AurryWorkspace {
         }
     }
 
-    /// 立即执行全表放大镜跨列过滤（回车触发，或清空输入框时立即恢复）
+    /// 回车触发流式全表筛选并自动收起浮窗：
+    /// 瞬间清空表格 -> 后台 DuckDB 游标命中一行即加入一行 -> 首行抵达触发科幻光学放大镜聚焦
     pub(crate) fn apply_sheet_global_filter_now(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_search_seq = self.sheet_search_seq.wrapping_add(1);
-        self.sheet_search_task = None;
         let raw = self.sheet_search_input.read(cx).value().trim().to_string();
-        let next_q = if raw.is_empty() { None } else { Some(raw) };
-        let current_q = self
-            .snapshot
-            .sheet_page
-            .as_ref()
-            .and_then(|p| p.global_search_query.clone());
-        if next_q == current_q {
-            self.sheet_search_loading = false;
-            cx.notify();
+        self.sheet_search_open = false;
+        self.column_spotlight_open = false;
+        if raw.is_empty() {
+            self.clear_sheet_global_filter(window, cx);
             return;
         }
-        self.sheet_search_loading = next_q.is_some();
-        self.apply_action(
-            WorkbenchAction::SetGlobalTableFilter { query: next_q },
-            "用户",
-            window,
-            cx,
-        );
+        self.start_streaming_global_filter(raw, window, cx);
     }
 
-    /// 防抖调度全表放大镜跨列过滤（键入停顿 280ms 自动过滤；清空时 0ms 立即恢复全表）
-    pub(crate) fn schedule_sheet_global_filter(
+    /// 启动真正的逐行流式全表筛选（运行于独立 `ui_conn`，完全不阻塞主线程与 `KernelActor`）
+    pub(crate) fn start_streaming_global_filter(
         &mut self,
+        query: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_search_seq = self.sheet_search_seq.wrapping_add(1);
-        let seq = self.sheet_search_seq;
-        self.sheet_search_task = None;
-
-        let raw = self.sheet_search_input.read(cx).value().trim().to_string();
-        if raw.is_empty() {
-            self.apply_sheet_global_filter_now(window, cx);
+        let Some(page) = self.snapshot.sheet_page.clone() else {
             return;
-        }
+        };
+        let base_sql = self
+            .snapshot
+            .active_base_sql
+            .clone()
+            .unwrap_or_else(|| page.sql.clone());
+        let raw_filters: Vec<(String, String)> = page
+            .active_filters
+            .iter()
+            .map(|f| (f.column.clone(), f.raw_expr.clone()))
+            .collect();
+        let sort_reqs: Vec<(String, bool)> = page
+            .sort_states
+            .iter()
+            .map(|s| (s.column.clone(), s.descending))
+            .collect();
 
-        self.sheet_search_loading = true;
+        // 中断旧任务并立刻将表格清空至 0 行（零旧数据残留，静待首行抵达）
+        if let Some(ref prev) = self.live_filter {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        self.sheet_tile_task = None;
+        self.view_accel_task = None;
+        self.kernel.interrupt_ui();
+
+        self.live_filter_seq = self.live_filter_seq.wrapping_add(1);
+        let seq = self.live_filter_seq;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_worker = cancel_flag.clone();
+
+        self.sheet_viewport_top_row = 0;
+        self.sheet_viewport_sub_px = 0.0;
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        self.highlighted_sheet_row = None;
+        self.first_row_fx_active = false;
+        self.first_row_fx_task = None;
+
+        self.live_filter = Some(LiveGlobalFilterState {
+            seq,
+            query: query.clone(),
+            rows: Vec::new(),
+            total_matched: 0,
+            scanning: true,
+            stopped_early: false,
+            started_at: Instant::now(),
+            elapsed_ms: 0,
+            cancel_flag,
+        });
         cx.notify();
 
-        self.sheet_search_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(280))
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.sheet_search_seq != seq || !this.sheet_search_open {
-                    return;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LiveGlobalFilterEvent>();
+        let pool = self.kernel.read_pool();
+        let query_worker = query.clone();
+        let max_buf = (DEFAULT_SHEET_WINDOW as usize).max(512);
+
+        // 在独立 OS 线程运行 DuckDB 游标流式扫描（零 Tokio reactor 依赖，绝不阻塞 GPUI 主线程）
+        std::thread::spawn(move || {
+            let tx_err = tx.clone();
+            if let Err(err) = pool.stream_global_filter_on_pool(
+                &base_sql,
+                &raw_filters,
+                &sort_reqs,
+                &query_worker,
+                max_buf,
+                &cancel_for_worker,
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            ) {
+                let _ = tx_err.send(LiveGlobalFilterEvent::Error(format!("{}", err)));
+            }
+        });
+
+        // 轻量 GPUI 原生计时心跳：扫描中每 100ms 刷新一次计时数字，扫描结束或切换即自动退出
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if let Some(ref mut lf) = this.live_filter
+                            && lf.seq == seq
+                            && lf.scanning
+                        {
+                            lf.elapsed_ms = lf.started_at.elapsed().as_millis() as u64;
+                            cx.notify();
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
-                this.apply_sheet_global_filter_now(window, cx);
-            });
+            }
+        })
+        .detach();
+
+        let query_done = query;
+        self.live_filter_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(first_ev) = rx.recv().await {
+                // 合并同一帧内已就绪的所有事件，确保 120FPS 流畅不卡顿
+                let mut events = vec![first_ev];
+                while let Ok(more) = rx.try_recv() {
+                    events.push(more);
+                }
+                let mut finished = false;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.live_filter_seq != seq {
+                        finished = true;
+                        return;
+                    }
+                    for ev in events {
+                        match ev {
+                            LiveGlobalFilterEvent::Batch {
+                                rows,
+                                total_matched,
+                            } => {
+                                let mut trigger_first_row_fx = false;
+                                if let Some(ref mut lf) = this.live_filter
+                                    && lf.seq == seq
+                                {
+                                    let was_empty = lf.rows.is_empty();
+                                    lf.rows.extend(rows);
+                                    lf.total_matched = total_matched;
+                                    lf.elapsed_ms = lf.started_at.elapsed().as_millis() as u64;
+                                    if was_empty && !lf.rows.is_empty() {
+                                        trigger_first_row_fx = true;
+                                    }
+                                }
+                                if trigger_first_row_fx {
+                                    // 首行抵达瞬间 -> 点燃科幻光学放大镜聚焦动效（860ms 后自动优雅消隐）
+                                    this.first_row_fx_epoch =
+                                        this.first_row_fx_epoch.wrapping_add(1);
+                                    let fx_epoch = this.first_row_fx_epoch;
+                                    this.first_row_fx_active = true;
+                                    this.first_row_fx_task = Some(cx.spawn(async move |this, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(860))
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            if this.first_row_fx_epoch == fx_epoch {
+                                                this.first_row_fx_active = false;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }));
+                                }
+                                cx.notify();
+                            }
+                            LiveGlobalFilterEvent::Progress { total_matched } => {
+                                if let Some(ref mut lf) = this.live_filter
+                                    && lf.seq == seq
+                                {
+                                    lf.total_matched = total_matched;
+                                    lf.elapsed_ms = lf.started_at.elapsed().as_millis() as u64;
+                                    cx.notify();
+                                }
+                            }
+                            LiveGlobalFilterEvent::Done {
+                                filtered_sql,
+                                total_matched,
+                                elapsed_ms,
+                                cancelled,
+                            } => {
+                                finished = true;
+                                let mut adopted_rows: Option<Vec<Vec<Option<String>>>> = None;
+                                if let Some(ref mut lf) = this.live_filter
+                                    && lf.seq == seq
+                                {
+                                    lf.scanning = false;
+                                    lf.stopped_early = cancelled;
+                                    lf.total_matched = total_matched;
+                                    lf.elapsed_ms = elapsed_ms;
+                                    if !cancelled {
+                                        adopted_rows = Some(lf.rows.clone());
+                                    }
+                                }
+                                if let Some(initial_rows) = adopted_rows {
+                                    this.apply_action(
+                                        WorkbenchAction::AdoptGlobalTableFilterResult {
+                                            query: query_done.clone(),
+                                            filtered_sql,
+                                            total_rows: total_matched,
+                                            initial_rows,
+                                            elapsed_ms,
+                                        },
+                                        "用户",
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                            LiveGlobalFilterEvent::Error(msg) => {
+                                finished = true;
+                                this.live_filter = None;
+                                this.show_ephemeral_toast(format!("全表筛选失败：{}", msg), cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+                if finished {
+                    break;
+                }
+            }
         }));
     }
 
-    /// 悬浮磨砂玻璃「全局放大镜」过滤胶囊（右上角非模态停靠，原地全表跨列筛选仅保留命中行）
-    fn render_sheet_global_search_popover(
+    /// 首行抵达瞬间触发的「科幻光学放大镜聚焦 + 横向光子扫描刃」120Hz GPU 动效叠加层（非阻塞，820ms 自动消隐，零永久高亮）
+    fn render_first_row_scifi_magnifier_overlay(
         &self,
-        page: SheetPage,
+        row_h_px: f32,
         pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let input_val = self.sheet_search_input.read(cx).value().to_string();
-        let trimmed = input_val.trim().to_string();
-        let applied_q = page.global_search_query.clone();
-        let loading = self.sheet_search_loading;
-        let has_input = !trimmed.is_empty() || applied_q.is_some();
-        let is_filtered = applied_q.is_some();
-        let is_zero = is_filtered && page.total_rows == 0 && !loading;
-
-        let badge_label = if loading {
-            "筛选中…".to_string()
-        } else if is_filtered {
-            if page.total_rows == 0 {
-                "0 命中".to_string()
-            } else {
-                format!("命中 {}", format_cn_rows(page.total_rows))
-            }
-        } else if cfg!(target_os = "macos") {
-            "⌘F".to_string()
-        } else {
-            "Ctrl+F".to_string()
-        };
+        let fx_epoch = self.first_row_fx_epoch;
+        let cyan: Hsla = rgb(0x38BDF8).into();
+        let ice: Hsla = rgb(0xE0F2FE).into();
+        let accent = pal.accent;
+        let is_dark = pal.is_dark;
 
         div()
-            .id("sheet-global-search-panel")
-            .occlude()
+            .id(("first-row-scifi-root", fx_epoch))
             .absolute()
-            .top(px(12.0))
-            .right(px(20.0))
-            .w(px(418.0))
-            .rounded(px(14.0))
-            .bg(pal.glass_panel)
-            .border_1()
-            .border_color(if is_filtered {
-                pal.accent_border
-            } else {
-                pal.glass_border
-            })
-            .shadow(pal.glass_panel_shadow(Some(pal.accent)))
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(row_h_px + 34.0))
             .overflow_hidden()
+            .with_animation(
+                ("first-row-scifi-magnifier", fx_epoch),
+                Animation::new(Duration::from_millis(820)),
+                move |root, t| {
+                    let t = t.clamp(0.0, 1.0);
+                    // 三段式光学编排：
+                    // 0.00..0.28 超空间光学聚焦锁入 | 0.28..0.68 锁定微光 + 光子刃横扫 | 0.68..1.00 全息消隐
+                    let lock_p = (t / 0.28).clamp(0.0, 1.0);
+                    let lock_ease = 1.0 - (1.0 - lock_p).powi(3);
+                    let fade_out = if t > 0.66 {
+                        1.0 - ((t - 0.66) / 0.34).clamp(0.0, 1.0).powi(2)
+                    } else {
+                        1.0
+                    };
+                    let master_alpha = (lock_ease * 1.15).min(1.0) * fade_out;
+
+                    // 横向光子扫描刃（0.04..0.66 从左至右切过整条第 1 行）
+                    let sweep_p = ((t - 0.04) / 0.62).clamp(0.0, 1.0);
+                    let sweep_ease = 1.0 - (1.0 - sweep_p).powi(2);
+                    let sweep_alpha = if sweep_p <= 0.0 || sweep_p >= 1.0 {
+                        0.0
+                    } else {
+                        (sweep_p * 4.5).min(1.0) * ((1.0 - sweep_p) * 3.0).min(1.0)
+                    };
+
+                    // 首行柔和全息光雾与上下等离激元发丝边线（迅速亮起并彻底消退）
+                    let wash_alpha =
+                        (if is_dark { 0.14 } else { 0.09 }) * master_alpha * (1.0 - t * 0.45);
+                    let hairline_alpha = 0.85 * master_alpha;
+
+                    // 光学放大镜圆环尺寸：88px -> 44px 极速锁焦 -> 消隐期微扩至 56px
+                    let dissolve_expand = if t > 0.66 {
+                        ((t - 0.66) / 0.34) * 12.0
+                    } else {
+                        0.0
+                    };
+                    let ring_size = 88.0 - 44.0 * lock_ease + dissolve_expand;
+                    let bracket_pad = 16.0 * (1.0 - lock_ease) + 2.0 + dissolve_expand * 0.6;
+                    let reticle_box = ring_size + bracket_pad * 2.0;
+                    let reticle_center_x =
+                        ROW_NUM_GUTTER_WIDTH + 34.0 + 36.0 * sweep_ease * (1.0 - t * 0.35);
+                    let reticle_center_y = row_h_px * 0.5 + 1.0;
+
+                    root
+                        // 1. 第 1 行瞬态全息薄雾 + 上下等离激元发光发丝线
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(row_h_px))
+                                .bg(cyan.opacity(wash_alpha))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(1.5))
+                                        .bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(cyan.opacity(hairline_alpha), 0.0),
+                                            linear_color_stop(
+                                                accent.opacity(hairline_alpha * 0.25),
+                                                1.0,
+                                            ),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(1.5))
+                                        .bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(cyan.opacity(hairline_alpha), 0.0),
+                                            linear_color_stop(
+                                                accent.opacity(hairline_alpha * 0.25),
+                                                1.0,
+                                            ),
+                                        )),
+                                )
+                                // 2. 横向光子扫描光刃（从左至右划破第 1 行）
+                                .when(sweep_alpha > 0.01, |row_fx| {
+                                    row_fx.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(relative(-0.14 + sweep_ease * 1.18))
+                                            .w(px(210.0))
+                                            .bg(linear_gradient(
+                                                90.0,
+                                                linear_color_stop(cyan.opacity(0.0), 0.0),
+                                                linear_color_stop(
+                                                    ice.opacity(0.58 * sweep_alpha),
+                                                    0.72,
+                                                ),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .right_0()
+                                                    .w(px(3.0))
+                                                    .bg(ice.opacity(0.95 * sweep_alpha))
+                                                    .shadow(vec![BoxShadow {
+                                                        color: cyan.opacity(0.85 * sweep_alpha),
+                                                        offset: point(px(0.0), px(0.0)),
+                                                        blur_radius: px(16.0),
+                                                        spread_radius: px(2.0),
+                                                        inset: false,
+                                                    }]),
+                                            ),
+                                    )
+                                }),
+                        )
+                        // 3. 科幻光学放大镜瞄准透镜（4 角 HUD 锁定括弧 + 双层光学晶体环 + 高光反光点）
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px((reticle_center_x - reticle_box * 0.5).max(8.0)))
+                                .top(px((reticle_center_y - reticle_box * 0.5).max(-12.0)))
+                                .size(px(reticle_box))
+                                .opacity(master_alpha)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                // 四角 HUD 光学锁定括弧
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size(px(9.0))
+                                        .border_t_2()
+                                        .border_l_2()
+                                        .border_color(cyan),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .size(px(9.0))
+                                        .border_t_2()
+                                        .border_r_2()
+                                        .border_color(cyan),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .size(px(9.0))
+                                        .border_b_2()
+                                        .border_l_2()
+                                        .border_color(cyan),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .right_0()
+                                        .size(px(9.0))
+                                        .border_b_2()
+                                        .border_r_2()
+                                        .border_color(cyan),
+                                )
+                                // 光学玻璃放大镜圆环 + 晶体内核 + 左上角反光星点
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size(px(ring_size))
+                                        .rounded_full()
+                                        .bg(if is_dark {
+                                            rgba(0x0EA5E928)
+                                        } else {
+                                            rgba(0x38BDF824)
+                                        })
+                                        .border_2()
+                                        .border_color(ice.opacity(0.92))
+                                        .shadow(vec![
+                                            BoxShadow {
+                                                color: cyan.opacity(0.75 * master_alpha),
+                                                offset: point(px(0.0), px(0.0)),
+                                                blur_radius: px(24.0),
+                                                spread_radius: px(2.0),
+                                                inset: false,
+                                            },
+                                            BoxShadow {
+                                                color: accent.opacity(0.55 * master_alpha),
+                                                offset: point(px(0.0), px(0.0)),
+                                                blur_radius: px(10.0),
+                                                spread_radius: px(0.0),
+                                                inset: true,
+                                            },
+                                        ])
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        // 曲面光学镜片左上角高光反光点
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(ring_size * 0.17))
+                                                .left(px(ring_size * 0.21))
+                                                .size(px(5.0))
+                                                .rounded_full()
+                                                .bg(ice.opacity(0.85)),
+                                        )
+                                        .child(vec_icon(
+                                            IconName::Search,
+                                            17.0,
+                                            if is_dark { ice } else { accent },
+                                        )),
+                                ),
+                        )
+                        // 4. 透镜右侧极简全息锁定角标（LOCKED · #1）
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(reticle_center_x + reticle_box * 0.5 + 8.0))
+                                .top(px((reticle_center_y - 9.5).max(3.0)))
+                                .opacity(master_alpha * lock_ease)
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(if is_dark {
+                                    rgba(0x0C4A6ECC)
+                                } else {
+                                    rgba(0xE0F2FEE6)
+                                })
+                                .border_1()
+                                .border_color(cyan.opacity(0.85))
+                                .font_family(mono_font_family())
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_dark { ice } else { accent })
+                                .child("LOCKED · #1"),
+                        )
+                },
+            )
+    }
+
+    /// 表格清空等待首行抵达期间的「量子激光雷达扫描」空画布态
+    fn render_live_filter_empty_stage(
+        &self,
+        lf: &LiveGlobalFilterState,
+        pal: InkPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cyan: Hsla = rgb(0x38BDF8).into();
+        let ice: Hsla = rgb(0xE0F2FE).into();
+        let query_short: String = lf.query.chars().take(18).collect();
+        let elapsed_s = (lf.elapsed_ms as f32) / 1000.0;
+        let scanning = lf.scanning;
+        let seq = lf.seq;
+
+        div()
+            .absolute()
+            .inset_0()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 1. 顶部精工放大镜输入胶囊
+            .items_center()
+            // 扫描中：顶部横贯一条 2px 科幻激光雷达往返光束
+            .when(scanning, |stage| {
+                stage.child(
+                    div()
+                        .w_full()
+                        .h(px(2.5))
+                        .relative()
+                        .overflow_hidden()
+                        .bg(cyan.opacity(0.10))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(240.0))
+                                .bg(linear_gradient(
+                                    90.0,
+                                    linear_color_stop(cyan.opacity(0.0), 0.0),
+                                    linear_color_stop(ice.opacity(0.95), 0.5),
+                                ))
+                                .with_animation(
+                                    ("live-filter-radar-beam", seq),
+                                    Animation::new(Duration::from_millis(1150)).repeat(),
+                                    |beam, t| beam.left(relative(-0.22 + t * 1.28)),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .h(px(42.0))
-                    .px(px(12.0))
+                    .pt(px(96.0))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(vec_icon(IconName::Search, 13.5, pal.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(ts.body)
-                            .child(Input::new(&self.sheet_search_input).appearance(false)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(if is_zero {
-                                pal.amber_soft
-                            } else if is_filtered || loading {
-                                pal.accent_soft
-                            } else {
-                                pal.surface_subtle
-                            })
-                            .font_family(mono_font_family())
-                            .font_features(tabular_nums())
-                            .text_size(px(10.5))
-                            .font_weight(if is_filtered || loading {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_zero {
-                                pal.amber_warn
-                            } else if is_filtered || loading {
-                                pal.accent
-                            } else {
-                                pal.ink_faint
-                            })
-                            .child(badge_label),
-                    )
-                    .when(has_input, |d| {
+                    .gap(px(12.0))
+                    .when(scanning, |d| {
                         d.child(
                             div()
-                                .id("sheet-search-clear-btn")
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .rounded_full()
+                                .bg(pal.glass_panel)
+                                .border_1()
+                                .border_color(cyan.opacity(0.50))
+                                .shadow(pal.glass_panel_shadow(Some(cyan)))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .bg(cyan)
+                                        .shadow(vec![BoxShadow {
+                                            color: cyan.opacity(0.85),
+                                            offset: point(px(0.0), px(0.0)),
+                                            blur_radius: px(10.0),
+                                            spread_radius: px(1.0),
+                                            inset: false,
+                                        }]),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink_primary)
+                                        .child(format!("正在检索「{}」…", query_short)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .font_features(tabular_nums())
+                                        .text_size(px(11.0))
+                                        .text_color(pal.ink_muted)
+                                        .child(format!("{:.1}s", elapsed_s)),
+                                )
+                                .child(
+                                    div()
+                                        .id("live-filter-stop-empty-btn")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(pal.cinnabar_soft)
+                                        .border_1()
+                                        .border_color(pal.cinnabar_danger.opacity(0.45))
+                                        .hover(|s| {
+                                            s.bg(pal.cinnabar_danger)
+                                                .text_color(pal.cinnabar_fg)
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.cinnabar_danger)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.clear_sheet_global_filter(win, cx);
+                                        }))
+                                        .child("停止"),
+                                ),
+                        )
+                    })
+                    .when(!scanning, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(pal.ink_muted)
+                                .child(format!("未找到包含「{}」的记录", query_short)),
+                        )
+                        .child(
+                            div()
+                                .id("live-filter-restore-all-btn")
                                 .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(pal.surface_subtle)
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
-                                .text_size(px(10.5))
-                                .text_color(pal.ink_secondary)
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("清除过滤并恢复完整数据表").build(window, cx)
-                                })
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(pal.accent_soft)
+                                .border_1()
+                                .border_color(pal.accent_border)
+                                .hover(|s| s.bg(pal.accent).text_color(pal.accent_fg))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent)
                                 .on_click(cx.listener(|this, _, win, cx| {
                                     this.clear_sheet_global_filter(win, cx);
                                 }))
-                                .child("清除"),
+                                .child("恢复全部行"),
                         )
-                    })
-                    .child(div().h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(pal.hairline))
-                    .child(
-                        div()
-                            .id("sheet-search-close-btn")
-                            .cursor_pointer()
-                            .size(px(22.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(|window, cx| {
-                                Tooltip::new("收起浮窗（保持当前过滤结果 · Esc）").build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_sheet_search(cx);
-                            }))
-                            .child(vec_icon(IconName::X, 12.0, pal.ink_muted)),
-                    ),
-            )
-            // 2. 极简微遥测底栏（清晰呈现当前过滤态、智能剪枝与快捷键）
-            .child(
-                div()
-                    .h(px(25.0))
-                    .px(px(12.0))
-                    .bg(pal.surface_subtle)
-                    .border_t_1()
-                    .border_color(pal.hairline)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .font_features(tabular_nums())
-                    .text_size(px(10.0))
-                    .text_color(pal.ink_faint)
-                    .child(if let Some(ref gq) = applied_q {
-                        format!(
-                            "全表跨列过滤「{}」· {}ms · 可叠加排序/导出",
-                            gq.chars().take(12).collect::<String>(),
-                            page.elapsed_ms
-                        )
-                    } else {
-                        "无需指定列 · 智能类型剪枝跨全表过滤命中行".to_string()
-                    })
-                    .child("↵ 立即过滤 · Esc 收起"),
+                    }),
             )
     }
 
@@ -2933,7 +3614,12 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let cols = page.columns.clone();
         let col_count = cols.len();
-        let total_rows_u64 = page.total_rows;
+        let is_live_filtering = self.live_filter.is_some();
+        let total_rows_u64 = self
+            .live_filter
+            .as_ref()
+            .map(|lf| lf.rows.len() as u64)
+            .unwrap_or(page.total_rows);
         let sort_states = page.sort_states.clone();
         let active_filters = page.active_filters.clone();
         let focused_tbl = self.snapshot.focused_table.clone();
@@ -3368,7 +4054,7 @@ impl AurryWorkspace {
             .saturating_add(visible_slots)
             .min(total_rows_u64.saturating_add(BOTTOM_OVERSCROLL_ROWS as u64));
 
-        if top_row < vis_end_data && col_start < col_end {
+        if !is_live_filtering && top_row < vis_end_data && col_start < col_end {
             self.ensure_visible_tiles_loaded(
                 top_row,
                 vis_end_data,
@@ -3382,17 +4068,6 @@ impl AurryWorkspace {
         let sel_rect = self.normalized_selection_rect();
         let copied_flash = self.copied_flash_cell;
         let view_for_cells = cx.entity();
-        let global_q_lower: Option<String> = page
-            .global_search_query
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase());
-        let match_cell_tint: Hsla = if pal.is_dark {
-            rgba(0x3B82F626).into()
-        } else {
-            rgba(0x2563EB18).into()
-        };
 
         let rendered_rows: Vec<AnyElement> = (top_row..vis_end_all)
             .map(|global_r_u64| {
@@ -3416,7 +4091,13 @@ impl AurryWorkspace {
                 let visible_cells = (col_start..col_end).map(|c_idx| {
                     let col = &cols[c_idx];
                     let w = widths_for_list[c_idx];
-                    let cell_state = self.get_cached_cell(global_r_u64, c_idx, col_count);
+                    let cell_state = if let Some(ref lf) = self.live_filter {
+                        lf.rows
+                            .get(global_r_u64 as usize)
+                            .map(|row| row.get(c_idx).cloned().flatten())
+                    } else {
+                        self.get_cached_cell(global_r_u64, c_idx, col_count)
+                    };
                     let is_loading_row = cell_state.is_none();
                     let val_opt = cell_state.flatten();
                     let in_sel = sel_rect.is_some_and(|(r1, r2, c1, c2)| {
@@ -3424,11 +4105,6 @@ impl AurryWorkspace {
                     });
                     let is_col_hi = hi_col == Some(c_idx);
                     let just_copied = copied_flash == Some((global_r, c_idx));
-                    let matches_global_q = global_q_lower.as_deref().is_some_and(|nq| {
-                        val_opt
-                            .as_deref()
-                            .is_some_and(|v| v.to_lowercase().contains(nq))
-                    });
                     let copy_val = val_opt.clone().unwrap_or_default();
                     let ctx_val = val_opt.clone();
                     let col_ctx_name = col.name.clone();
@@ -3456,10 +4132,6 @@ impl AurryWorkspace {
                         .when(!just_copied && !in_sel && !is_row_hi && is_col_hi, |d| {
                             d.bg(col_hi_tint)
                         })
-                        .when(
-                            !just_copied && !in_sel && !is_col_hi && matches_global_q,
-                            |d| d.bg(match_cell_tint),
-                        )
                         .hover(move |s| {
                             s.bg(cell_hover_tint)
                                 .border_1()
@@ -3584,8 +4256,7 @@ impl AurryWorkspace {
                             div()
                                 .overflow_hidden()
                                 .text_size(ts.cell)
-                                .when(matches_global_q, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .text_color(if just_copied || matches_global_q {
+                                .text_color(if just_copied {
                                     pal.accent
                                 } else {
                                     pal.ink_primary
@@ -3775,7 +4446,11 @@ impl AurryWorkspace {
                     .border_b_1()
                     .border_color(pal.border)
                     .flex()
-                    .child(
+                    .child({
+                        let spotlight_active = self.sheet_search_open
+                            || self.column_spotlight_open
+                            || self.live_filter.is_some()
+                            || page.global_search_query.is_some();
                         div()
                             .id("sheet-corner-col-spotlight")
                             .cursor_pointer()
@@ -3785,14 +4460,22 @@ impl AurryWorkspace {
                             .px(px(9.0))
                             .border_r_1()
                             .border_color(pal.border)
-                            .when(self.column_spotlight_open, |d| d.bg(pal.accent_soft))
+                            .when(spotlight_active, |d| d.bg(pal.accent_soft))
                             .hover(|s| s.bg(pal.accent_soft).text_color(pal.accent))
                             .tooltip(|window, cx| {
-                                Tooltip::new("列位定位器 · 按列名、拼音首字母或列号秒跳至目标列")
-                                    .build(window, cx)
+                                let tip = if cfg!(target_os = "macos") {
+                                    "全表筛选与列定位 · 回车执行筛选，或切换定位列 (⌘F)"
+                                } else {
+                                    "全表筛选与列定位 · 回车执行筛选，或切换定位列 (Ctrl+F)"
+                                };
+                                Tooltip::new(tip).build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, win, cx| {
-                                this.toggle_column_spotlight(win, cx);
+                                if this.sheet_search_open || this.column_spotlight_open {
+                                    this.close_sheet_search(cx);
+                                } else {
+                                    this.open_sheet_search(win, cx);
+                                }
                             }))
                             .flex()
                             .items_center()
@@ -3800,7 +4483,7 @@ impl AurryWorkspace {
                             .gap(px(4.0))
                             .font_family(mono_font_family())
                             .text_size(ts.micro)
-                            .text_color(if self.column_spotlight_open {
+                            .text_color(if spotlight_active {
                                 pal.accent
                             } else {
                                 pal.ink_faint
@@ -3808,14 +4491,14 @@ impl AurryWorkspace {
                             .child(vec_icon(
                                 IconName::Search,
                                 9.5,
-                                if self.column_spotlight_open {
+                                if spotlight_active {
                                     pal.accent
                                 } else {
                                     pal.ink_faint
                                 },
                             ))
-                            .child("#"),
-                    )
+                            .child("#")
+                    })
                     .child(
                         div()
                             .id("sheet-head-hscroll")
@@ -3867,6 +4550,77 @@ impl AurryWorkspace {
                             .flex()
                             .flex_col()
                             .children(rendered_rows),
+                    )
+                    // 科幻光学放大镜聚焦动效：在流式筛选第 1 行抵达瞬间于首行触发，820ms 自动消隐、零永久高亮
+                    .when(self.first_row_fx_active && total_rows_u64 > 0, |body| {
+                        body.child(self.render_first_row_scifi_magnifier_overlay(row_h_px, pal))
+                    })
+                    // 流式筛选空表扫描雷达 / 零命中提示层
+                    .when_some(
+                        self.live_filter
+                            .as_ref()
+                            .filter(|lf| lf.rows.is_empty()),
+                        |body, lf| body.child(self.render_live_filter_empty_stage(lf, pal, cx)),
+                    )
+                    // 流式筛选持续扫描中（已有命中行）的右下角微光进度胶囊
+                    .when_some(
+                        self.live_filter
+                            .as_ref()
+                            .filter(|lf| lf.scanning && !lf.rows.is_empty()),
+                        |body, lf| {
+                            let cyan: Hsla = rgb(0x38BDF8).into();
+                            let elapsed_s = (lf.elapsed_ms as f32) / 1000.0;
+                            let matched_n = lf.total_matched;
+                            body.child(
+                                div()
+                                    .absolute()
+                                    .right(px(18.0))
+                                    .bottom(px(14.0))
+                                    .px(px(11.0))
+                                    .py(px(5.5))
+                                    .rounded_full()
+                                    .bg(pal.glass_panel)
+                                    .border_1()
+                                    .border_color(cyan.opacity(0.55))
+                                    .shadow(pal.glass_panel_shadow(Some(cyan)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().size(px(6.5)).rounded_full().bg(cyan))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font_family())
+                                            .font_features(tabular_nums())
+                                            .text_size(px(10.5))
+                                            .text_color(pal.ink_primary)
+                                            .child(format!(
+                                                "流式检索中 · 已命中 {} · {:.1}s",
+                                                format_cn_rows(matched_n),
+                                                elapsed_s
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("live-filter-stop-hud-btn")
+                                            .cursor_pointer()
+                                            .px(px(7.5))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(pal.cinnabar_soft)
+                                            .hover(|s| {
+                                                s.bg(pal.cinnabar_danger)
+                                                    .text_color(pal.cinnabar_fg)
+                                            })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.cinnabar_danger)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stop_live_global_filter_keep_rows(cx);
+                                            }))
+                                            .child("停止"),
+                                    ),
+                            )
+                        },
                     ),
             )
             // 3. 右上角表头衔接块 + 64 位 f64 精密垂直滚动条
@@ -4554,12 +5308,12 @@ impl AurryWorkspace {
                 let chart_el: AnyElement = if !buckets.is_empty() {
                     div()
                         .w_full()
-                        .h(px(168.0))
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(pal.surface_subtle)
+                        .h(px(184.0))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(pal.glass_panel_soft)
                         .border_1()
-                        .border_color(pal.border)
+                        .border_color(pal.glass_border)
                         .child(
                             BarChart::new(buckets)
                                 .id("num-hist-chart")
@@ -4568,15 +5322,22 @@ impl AurryWorkspace {
                                 .value(|b| b.count as f64)
                                 .fill_gradient(move |_, _, _| {
                                     [
-                                        linear_color_stop(accent.opacity(0.32), 0.0),
+                                        linear_color_stop(accent.opacity(0.24), 0.0),
                                         linear_color_stop(accent, 1.0),
                                     ]
                                 })
-                                .corner_radii(Corners::all(px(3.0)))
+                                .corner_radii(Corners {
+                                    top_left: px(5.0),
+                                    top_right: px(5.0),
+                                    bottom_left: px(0.0),
+                                    bottom_right: px(0.0),
+                                })
                                 .band_tick_count(4)
                                 .value_axis(true)
                                 .value_tick_count(4)
+                                .value_tick_format(|v| Self::fmt_stat(v))
                                 .grid(true)
+                                .grid_dashed(true)
                                 .tooltip_title(|b| SharedString::from(b.detail.clone()))
                                 .tooltip_value(|b, _| {
                                     SharedString::from(format!(
@@ -4782,12 +5543,12 @@ impl AurryWorkspace {
                 let chart_el: AnyElement = if !buckets.is_empty() {
                     div()
                         .w_full()
-                        .h(px(168.0))
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(pal.surface_subtle)
+                        .h(px(184.0))
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(pal.glass_panel_soft)
                         .border_1()
-                        .border_color(pal.border)
+                        .border_color(pal.glass_border)
                         .child(
                             BarChart::new(buckets.clone())
                                 .id("temporal-dist-chart")
@@ -4796,15 +5557,22 @@ impl AurryWorkspace {
                                 .value(|b| b.count as f64)
                                 .fill_gradient(move |_, _, _| {
                                     [
-                                        linear_color_stop(pulse.opacity(0.32), 0.0),
+                                        linear_color_stop(pulse.opacity(0.24), 0.0),
                                         linear_color_stop(pulse, 1.0),
                                     ]
                                 })
-                                .corner_radii(Corners::all(px(3.0)))
+                                .corner_radii(Corners {
+                                    top_left: px(5.0),
+                                    top_right: px(5.0),
+                                    bottom_left: px(0.0),
+                                    bottom_right: px(0.0),
+                                })
                                 .band_tick_count(4)
                                 .value_axis(true)
                                 .value_tick_count(4)
+                                .value_tick_format(|v| Self::fmt_stat(v))
                                 .grid(true)
+                                .grid_dashed(true)
                                 .tooltip_title(|b| SharedString::from(b.detail.clone()))
                                 .tooltip_value(|b, _| {
                                     SharedString::from(format!(
@@ -5185,21 +5953,21 @@ impl AurryWorkspace {
                 let donut_card: Option<Div> = if !pie_slices.is_empty() {
                     Some(
                         div()
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(pal.surface_subtle)
+                            .p(px(14.0))
+                            .rounded(px(12.0))
+                            .bg(pal.glass_panel_soft)
                             .border_1()
-                            .border_color(pal.border)
+                            .border_color(pal.glass_border)
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(14.0))
                             .child(
-                                div().size(px(124.0)).flex_shrink_0().child(
+                                div().size(px(132.0)).flex_shrink_0().child(
                                     PieChart::new(pie_slices)
                                         .id("cat-donut-chart")
                                         .appear_key(donut_key)
-                                        .inner_radius_ratio(0.60)
-                                        .pad_angle(0.035)
+                                        .inner_radius_ratio(0.64)
+                                        .pad_angle(0.04)
                                         .value(|s| s.count as f32)
                                         .color(|s| s.color)
                                         .tooltip_name(|s| SharedString::from(s.label.clone()))
@@ -5523,18 +6291,38 @@ impl AurryWorkspace {
         _ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let total_rows = page.total_rows as usize;
+        let live_ref = self.live_filter.as_ref();
+        let effective_total_rows = live_ref
+            .map(|lf| lf.total_matched)
+            .unwrap_or(page.total_rows);
+        let total_rows = effective_total_rows as usize;
         let total_cols = page.columns.len();
-        let filter_summary: Option<String> = if page.active_filters.is_empty() {
-            None
-        } else {
-            Some(
-                page.active_filters
-                    .iter()
-                    .map(|f| f.display_chip.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            )
+        let active_global_q = live_ref
+            .map(|lf| lf.query.as_str())
+            .or(page.global_search_query.as_deref());
+        let has_global_filter = active_global_q.is_some();
+        let is_live_scanning = live_ref.is_some_and(|lf| lf.scanning);
+        let is_live_stopped = live_ref.is_some_and(|lf| lf.stopped_early);
+        let filter_summary: Option<String> = {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(gq) = active_global_q {
+                let short: String = gq.chars().take(12).collect();
+                if is_live_scanning {
+                    parts.push(format!("全表检索「{}」…", short));
+                } else if is_live_stopped {
+                    parts.push(format!("全表含「{}」(已提前停止)", short));
+                } else {
+                    parts.push(format!("全表含「{}」", short));
+                }
+            }
+            for f in &page.active_filters {
+                parts.push(f.display_chip.clone());
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            }
         };
         let sort_summary: Option<String> = if page.sort_states.is_empty() {
             None
@@ -5584,17 +6372,62 @@ impl AurryWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(format!(
-                                "共 {}{}",
-                                if page.row_count_estimated { "~" } else { "" },
-                                format_cn_rows(page.total_rows),
-                            ))
-                            .child("·")
-                            .child(
+                            // 左下角行数统计 -> 点击直接唤起「筛选行」
+                            .child({
+                                let rows_lit = self.sheet_search_open || has_global_filter;
                                 div()
-                                    .id("footer-col-spotlight-btn")
+                                    .id("footer-row-count-filter-btn")
                                     .cursor_pointer()
-                                    .px(px(6.5))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.5))
+                                    .bg(if rows_lit {
+                                        pal.accent_soft
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(pal.surface_hover).text_color(pal.ink_primary)
+                                    })
+                                    .text_color(if rows_lit {
+                                        pal.accent
+                                    } else {
+                                        pal.ink_secondary
+                                    })
+                                    .tooltip(|window, cx| {
+                                        let tip = if cfg!(target_os = "macos") {
+                                            "点击筛选行 · 回车执行筛选 (⌘F)"
+                                        } else {
+                                            "点击筛选行 · 回车执行筛选 (Ctrl+F)"
+                                        };
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if this.sheet_search_open {
+                                            this.close_sheet_search(cx);
+                                        } else {
+                                            this.open_sheet_search(win, cx);
+                                        }
+                                    }))
+                                    .child(format!(
+                                        "共 {}{}",
+                                        if live_ref.is_none() && page.row_count_estimated {
+                                            "~"
+                                        } else {
+                                            ""
+                                        },
+                                        format_cn_rows(effective_total_rows),
+                                    ))
+                            })
+                            .child("·")
+                            // 左下角列数统计 -> 点击直接唤起「定位列」
+                            .child({
+                                let cols_lit = self.column_spotlight_open
+                                    || self.highlighted_sheet_col.is_some();
+                                div()
+                                    .id("footer-col-count-jump-btn")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
                                     .py(px(1.5))
                                     .rounded(px(4.5))
                                     .bg(if self.column_spotlight_open {
@@ -5605,118 +6438,19 @@ impl AurryWorkspace {
                                     .hover(|s| {
                                         s.bg(pal.surface_hover).text_color(pal.ink_primary)
                                     })
-                                    .text_color(if self.column_spotlight_open
-                                        || self.highlighted_sheet_col.is_some()
-                                    {
+                                    .text_color(if cols_lit {
                                         pal.accent
                                     } else {
                                         pal.ink_secondary
                                     })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("打开列位定位器（支持拼音/列号秒跳宽表任意列）")
+                                        Tooltip::new("点击定位列 · 支持列名、拼音与列号秒跳")
                                             .build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         this.toggle_column_spotlight(win, cx);
                                     }))
-                                    .child(vec_icon(
-                                        IconName::Search,
-                                        9.5,
-                                        if self.column_spotlight_open
-                                            || self.highlighted_sheet_col.is_some()
-                                        {
-                                            pal.accent
-                                        } else {
-                                            pal.ink_muted
-                                        },
-                                    ))
-                                    .child(format!("{} 列", page.columns.len())),
-                            )
-                            .child("·")
-                            .child({
-                                let active_search = self.sheet_search_open;
-                                let applied_gq = page.global_search_query.clone();
-                                let search_lit = active_search || applied_gq.is_some();
-                                let search_label = if let Some(ref gq) = applied_gq {
-                                    let short: String = gq.chars().take(10).collect();
-                                    format!("全表含「{}」", short)
-                                } else {
-                                    "全表过滤".to_string()
-                                };
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.5))
-                                    .child(
-                                        div()
-                                            .id("footer-global-search-btn")
-                                            .cursor_pointer()
-                                            .px(px(6.5))
-                                            .py(px(1.5))
-                                            .rounded(px(4.5))
-                                            .bg(if search_lit {
-                                                pal.accent_soft
-                                            } else {
-                                                Hsla::transparent_black()
-                                            })
-                                            .hover(|s| {
-                                                s.bg(pal.surface_hover).text_color(pal.ink_primary)
-                                            })
-                                            .text_color(if search_lit {
-                                                pal.accent
-                                            } else {
-                                                pal.ink_secondary
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.5))
-                                            .tooltip(|window, cx| {
-                                                let tip = if cfg!(target_os = "macos") {
-                                                    "全局放大镜过滤：无需指定列，仅筛出命中行 (⌘F)"
-                                                } else {
-                                                    "全局放大镜过滤：无需指定列，仅筛出命中行 (Ctrl+F)"
-                                                };
-                                                Tooltip::new(tip).build(window, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                if this.sheet_search_open {
-                                                    this.close_sheet_search(cx);
-                                                } else {
-                                                    this.open_sheet_search(win, cx);
-                                                }
-                                            }))
-                                            .child(vec_icon(
-                                                IconName::Search,
-                                                9.5,
-                                                if search_lit {
-                                                    pal.accent
-                                                } else {
-                                                    pal.ink_muted
-                                                },
-                                            ))
-                                            .child(search_label),
-                                    )
-                                    .when(applied_gq.is_some(), |d| {
-                                        d.child(
-                                            div()
-                                                .id("footer-clear-global-search")
-                                                .cursor_pointer()
-                                                .p(px(1.5))
-                                                .rounded(px(3.5))
-                                                .hover(|s| s.bg(pal.surface_hover))
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("清除全表过滤并恢复完整数据表")
-                                                        .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, win, cx| {
-                                                    this.clear_sheet_global_filter(win, cx);
-                                                }))
-                                                .child(vec_icon(IconName::X, 9.5, pal.accent)),
-                                        )
-                                    })
+                                    .child(format!("{} 列", page.columns.len()))
                             }),
                     )
                     .when_some(filter_summary, |d, fs| {
@@ -5740,6 +6474,12 @@ impl AurryWorkspace {
                                                 Tooltip::new("清空全部筛选").build(window, cx)
                                             })
                                             .on_click(cx.listener(|this, _, win, cx| {
+                                                this.sheet_search_open = false;
+                                                this.column_spotlight_open = false;
+                                                this.cancel_live_global_filter(cx);
+                                                this.sheet_search_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", win, cx)
+                                                });
                                                 this.apply_action(
                                                     WorkbenchAction::ClearColumnFilters,
                                                     "用户",

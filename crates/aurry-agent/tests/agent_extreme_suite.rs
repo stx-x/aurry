@@ -424,7 +424,7 @@ fn module_f6_v2_simulator_chart_lens_radar_and_pro_config() -> Result<()> {
     let legacy_json = r#"{"provider":"DeepSeek","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat"}"#;
     let parsed_legacy: LlmConfig = serde_json::from_str(legacy_json)?;
     assert_eq!(parsed_legacy.reasoning_effort, ReasoningEffort::Medium);
-    assert_eq!(parsed_legacy.max_output_tokens, 8192);
+    assert_eq!(parsed_legacy.max_output_tokens, 0);
     assert_eq!(parsed_legacy.tool_approval_mode, ToolApprovalMode::Standard);
     assert_eq!(parsed_legacy.assistant_style, AssistantStyle::Analyst);
     assert!(parsed_legacy.auto_ai_suggestions);
