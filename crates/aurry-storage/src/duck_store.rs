@@ -3480,7 +3480,154 @@ fn parse_single_table_mutation(sql: &str) -> Option<(MutationKind, usize, usize,
     Some((kind, target_start, target_end, raw_target, has_alias))
 }
 
-fn value_ref_to_string(v: Option<ValueRef<'_>>) -> Option<String> {
+fn format_subsec_trimmed(nanos: u32) -> String {
+    if nanos == 0 {
+        String::new()
+    } else {
+        let frac = format!("{:09}", nanos);
+        format!(".{}", frac.trim_end_matches('0'))
+    }
+}
+
+fn format_duck_date32(days: i32) -> Option<String> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    let dt = epoch.checked_add_signed(chrono::Duration::days(days as i64))?;
+    Some(dt.format("%Y-%m-%d").to_string())
+}
+
+fn format_duck_timestamp(unit: duckdb::types::TimeUnit, raw: i64) -> String {
+    let dt_opt = match unit {
+        duckdb::types::TimeUnit::Second => chrono::DateTime::from_timestamp(raw, 0),
+        duckdb::types::TimeUnit::Millisecond => chrono::DateTime::from_timestamp_millis(raw),
+        duckdb::types::TimeUnit::Microsecond => chrono::DateTime::from_timestamp_micros(raw),
+        duckdb::types::TimeUnit::Nanosecond => Some(chrono::DateTime::from_timestamp_nanos(raw)),
+    };
+    if let Some(dt) = dt_opt {
+        let naive = dt.naive_utc();
+        let sub = format_subsec_trimmed(naive.and_utc().timestamp_subsec_nanos());
+        format!("{}{}", naive.format("%Y-%m-%d %H:%M:%S"), sub)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn format_duck_time64(unit: duckdb::types::TimeUnit, raw: i64) -> String {
+    let total_ns: i128 = match unit {
+        duckdb::types::TimeUnit::Second => (raw as i128) * 1_000_000_000,
+        duckdb::types::TimeUnit::Millisecond => (raw as i128) * 1_000_000,
+        duckdb::types::TimeUnit::Microsecond => (raw as i128) * 1_000,
+        duckdb::types::TimeUnit::Nanosecond => raw as i128,
+    };
+    let sign = if total_ns < 0 { "-" } else { "" };
+    let abs_ns = total_ns.unsigned_abs();
+    let total_secs = abs_ns / 1_000_000_000;
+    let sub_ns = (abs_ns % 1_000_000_000) as u32;
+    let hh = total_secs / 3600;
+    let mm = (total_secs % 3600) / 60;
+    let ss = total_secs % 60;
+    format!(
+        "{}{:02}:{:02}:{:02}{}",
+        sign,
+        hh,
+        mm,
+        ss,
+        format_subsec_trimmed(sub_ns)
+    )
+}
+
+fn format_duck_interval(months: i32, days: i32, nanos: i64) -> String {
+    let mut parts = Vec::new();
+    let years = months / 12;
+    let rem_months = months % 12;
+    if years != 0 {
+        parts.push(if years.abs() == 1 {
+            format!("{} year", years)
+        } else {
+            format!("{} years", years)
+        });
+    }
+    if rem_months != 0 {
+        parts.push(if rem_months.abs() == 1 {
+            format!("{} month", rem_months)
+        } else {
+            format!("{} months", rem_months)
+        });
+    }
+    if days != 0 {
+        parts.push(if days.abs() == 1 {
+            format!("{} day", days)
+        } else {
+            format!("{} days", days)
+        });
+    }
+    if nanos != 0 || parts.is_empty() {
+        parts.push(format_duck_time64(
+            duckdb::types::TimeUnit::Nanosecond,
+            nanos,
+        ));
+    }
+    parts.join(" ")
+}
+
+fn format_duck_owned_value(v: &duckdb::types::Value) -> String {
+    use duckdb::types::Value;
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Boolean(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::TinyInt(n) => n.to_string(),
+        Value::SmallInt(n) => n.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::BigInt(n) => n.to_string(),
+        Value::HugeInt(n) => n.to_string(),
+        Value::UHugeInt(n) => n.to_string(),
+        Value::UTinyInt(n) => n.to_string(),
+        Value::USmallInt(n) => n.to_string(),
+        Value::UInt(n) => n.to_string(),
+        Value::UBigInt(n) => n.to_string(),
+        Value::Float(f) => format!("{}", f),
+        Value::Double(f) => format!("{}", f),
+        Value::Decimal(d) => d.to_string(),
+        Value::Date32(days) => format_duck_date32(*days).unwrap_or_else(|| days.to_string()),
+        Value::Timestamp(unit, raw) => format_duck_timestamp(*unit, *raw),
+        Value::Time64(unit, raw) => format_duck_time64(*unit, *raw),
+        Value::Interval {
+            months,
+            days,
+            nanos,
+        } => format_duck_interval(*months, *days, *nanos),
+        Value::Text(s) | Value::Enum(s) => s.clone(),
+        Value::Blob(bytes) => format!("<BLOB {} B>", bytes.len()),
+        Value::Geometry(bytes) => format!("<GEOMETRY {} B>", bytes.len()),
+        Value::List(items) | Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(format_duck_owned_value).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::Struct(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, val)| format!("{}: {}", k, format_duck_owned_value(val)))
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+        Value::Map(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, val)| {
+                    format!(
+                        "{}: {}",
+                        format_duck_owned_value(k),
+                        format_duck_owned_value(val)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+        Value::Union(inner) => format_duck_owned_value(inner),
+        other => format!("{:?}", other),
+    }
+}
+
+pub(crate) fn value_ref_to_string(v: Option<ValueRef<'_>>) -> Option<String> {
     let v = v?;
     match v {
         ValueRef::Null => None,
@@ -3490,6 +3637,7 @@ fn value_ref_to_string(v: Option<ValueRef<'_>>) -> Option<String> {
         ValueRef::Int(n) => Some(n.to_string()),
         ValueRef::BigInt(n) => Some(n.to_string()),
         ValueRef::HugeInt(n) => Some(n.to_string()),
+        ValueRef::UHugeInt(n) => Some(n.to_string()),
         ValueRef::UTinyInt(n) => Some(n.to_string()),
         ValueRef::USmallInt(n) => Some(n.to_string()),
         ValueRef::UInt(n) => Some(n.to_string()),
@@ -3497,13 +3645,27 @@ fn value_ref_to_string(v: Option<ValueRef<'_>>) -> Option<String> {
         ValueRef::Float(f) => Some(format!("{}", f)),
         ValueRef::Double(f) => Some(format!("{}", f)),
         ValueRef::Decimal(d) => Some(d.to_string()),
-        ValueRef::Date32(days) => {
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
-            let dt = epoch.checked_add_signed(chrono::Duration::days(days as i64))?;
-            Some(dt.format("%Y-%m-%d").to_string())
-        }
+        ValueRef::Date32(days) => format_duck_date32(days),
+        ValueRef::Timestamp(unit, raw) => Some(format_duck_timestamp(unit, raw)),
+        ValueRef::Time64(unit, raw) => Some(format_duck_time64(unit, raw)),
+        ValueRef::Interval {
+            months,
+            days,
+            nanos,
+        } => Some(format_duck_interval(months, days, nanos)),
         ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Enum(..) => v
+            .as_str()
+            .ok()
+            .map(|s| s.to_string())
+            .or_else(|| Some(format_duck_owned_value(&v.to_owned()))),
         ValueRef::Blob(bytes) => Some(format!("<BLOB {} B>", bytes.len())),
+        ValueRef::Geometry(bytes) => Some(format!("<GEOMETRY {} B>", bytes.len())),
+        ValueRef::List(..)
+        | ValueRef::Array(..)
+        | ValueRef::Struct(..)
+        | ValueRef::Map(..)
+        | ValueRef::Union(..) => Some(format_duck_owned_value(&v.to_owned())),
         other => Some(format!("{:?}", other)),
     }
 }
@@ -3857,5 +4019,59 @@ fn format_compact_metric(v: f64) -> String {
         format!("{:.0}", v)
     } else {
         format!("{:.2}", v)
+    }
+}
+
+#[cfg(test)]
+mod value_formatting_tests {
+    use super::*;
+
+    #[test]
+    fn formats_all_duckdb_temporal_and_complex_types_human_readably() {
+        let store = DuckStore::open_in_memory().expect("open in-memory duckdb");
+        let page = store
+            .query_sheet_page(
+                "SELECT \
+                    DATE '2026-12-03' AS d, \
+                    TIMESTAMP '2026-12-03 15:47:35' AS ts_us, \
+                    TIMESTAMP '2026-12-03 15:47:35.125' AS ts_ms, \
+                    TIMESTAMP_S '2026-12-03 08:09:10' AS ts_s, \
+                    TIME '09:05:06.5' AS t_val, \
+                    INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds' AS iv, \
+                    [1, 2, 3] AS arr, \
+                    {'k': 'v', 'n': 42} AS obj",
+                None,
+                0,
+                10,
+                Vec::new(),
+                Vec::new(),
+                |_| None,
+            )
+            .expect("query temporal types");
+
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(row[0].as_deref(), Some("2026-12-03"));
+        assert_eq!(row[1].as_deref(), Some("2026-12-03 15:47:35"));
+        assert_eq!(row[2].as_deref(), Some("2026-12-03 15:47:35.125"));
+        assert_eq!(row[3].as_deref(), Some("2026-12-03 08:09:10"));
+        assert_eq!(row[4].as_deref(), Some("09:05:06.5"));
+        assert_eq!(row[5].as_deref(), Some("1 year 2 months 3 days 04:05:06"));
+        assert_eq!(row[6].as_deref(), Some("[1, 2, 3]"));
+        assert!(
+            row[7]
+                .as_deref()
+                .is_some_and(|s| s.contains("k: v") && s.contains("n: 42")),
+            "struct got {:?}",
+            row[7]
+        );
+        // 绝不再出现 Rust Debug 原始枚举字符串
+        for cell in row.iter().flatten() {
+            assert!(
+                !cell.contains("Timestamp(") && !cell.contains("Time64(") && !cell.contains("Interval {"),
+                "发现未格式化原始类型: {}",
+                cell
+            );
+        }
     }
 }

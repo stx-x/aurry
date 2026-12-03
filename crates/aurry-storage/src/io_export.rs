@@ -657,38 +657,7 @@ fn unique_excel_sheet_name(raw: &str, used_lower: &mut HashSet<String>) -> Strin
 fn value_ref_to_export_string(val: ValueRef<'_>) -> String {
     match val {
         ValueRef::Null => String::new(),
-        ValueRef::Boolean(b) => if b { "true" } else { "false" }.to_string(),
-        ValueRef::TinyInt(v) => v.to_string(),
-        ValueRef::SmallInt(v) => v.to_string(),
-        ValueRef::Int(v) => v.to_string(),
-        ValueRef::BigInt(v) => v.to_string(),
-        ValueRef::HugeInt(v) => v.to_string(),
-        ValueRef::UTinyInt(v) => v.to_string(),
-        ValueRef::USmallInt(v) => v.to_string(),
-        ValueRef::UInt(v) => v.to_string(),
-        ValueRef::UBigInt(v) => v.to_string(),
-        ValueRef::Float(v) => format!("{}", v),
-        ValueRef::Double(v) => format!("{}", v),
-        ValueRef::Decimal(d) => d.to_string(),
-        ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
         ValueRef::Blob(b) => format!("<二进制 {} 字节>", b.len()),
-        ValueRef::Date32(days) => {
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            (epoch + chrono::Duration::days(days as i64))
-                .format("%Y-%m-%d")
-                .to_string()
-        }
-        ValueRef::Timestamp(unit, raw) => {
-            let micros = match unit {
-                duckdb::types::TimeUnit::Second => raw.saturating_mul(1_000_000),
-                duckdb::types::TimeUnit::Millisecond => raw.saturating_mul(1_000),
-                duckdb::types::TimeUnit::Microsecond => raw,
-                duckdb::types::TimeUnit::Nanosecond => raw / 1_000,
-            };
-            chrono::DateTime::from_timestamp_micros(micros)
-                .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_else(|| raw.to_string())
-        }
-        other => format!("{:?}", other),
+        other => crate::duck_store::value_ref_to_string(Some(other)).unwrap_or_default(),
     }
 }

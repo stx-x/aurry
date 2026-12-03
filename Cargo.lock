@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "aurry-agent"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "aurry-app"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "aurry-core"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -957,14 +957,14 @@ dependencies = [
 
 [[package]]
 name = "aurry-proto"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "aurry-storage"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "anyhow",
  "arc-swap",

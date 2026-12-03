@@ -9,19 +9,108 @@ use pinyin::ToPinyin;
 use regex::Regex;
 
 static RE_SECRET_COL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(姓名|名字|客户名|联系人|法人|经办人|收款人|户名|身份证|证件号|信用代码|手机号?|电话|联系方式|银行卡|卡号|账号|住址|详细地址|密码|密级|name|id_card|phone|mobile|ssn|email)").unwrap()
+    Regex::new(concat!(
+        r"(?i)(",
+        // 1. 自然人身份与角色
+        r"姓名|名字|真实姓名|本人|自然人|当事人|申请人|领款人|受益人|持卡人|开户人|付款人|收款人|转账人|打款人|借款人|担保人|",
+        r"配偶|家属|监护人|户主|户名|法定代表人|法人|实际控制人|实控人|股东|高管|董事|监事|",
+        r"联系人|对接人|经办人|办理人|审核人|审批人|复核人|签收人|责任人|负责人|员工|职工|干部|人员|",
+        r"客户名|会员名|用户名|昵称|收件人|寄件人|患者|病人|学生|家长|车主|驾驶员|房东|租客|",
+        r"(?:^|_)(?:xm|xingming|name|full_?name|real_?name|user_?name|nick_?name|contact|person|owner|holder|payee|payer|applicant|beneficiary|legal_?rep|staff|employee|customer_?name|client_?name|patient)(?:_|$)|",
+        // 2. 证件与唯一身份识别号
+        r"身份证|证件|证号|护照|港澳|台胞|军官证|士兵证|驾驶证|驾照|行驶证|社保号|社保卡|医保号|医保卡|公积金|户口|户籍|工号|学号|病历号|就诊卡|",
+        r"纳税人识别号|税号|营业执照|组织机构代码|统一社会信用代码|信用代码|执照号|执业证|资格证|",
+        r"id_?card|id_?no|id_?num|identity|cert_?no|cert_?id|certificate|passport|social_?security|credit_?code|tax_?id|license|uscc|",
+        r"(?:^|_)(?:ssn|sin|tin|sfz|sfzh|zjhm)(?:_|$)|",
+        // 3. 联系方式与网络账号
+        r"手机|电话|座机|固话|热线|传真|联系|号码|微信|企微|钉钉|飞书|邮箱|邮件|电子信箱|微博|抖音|账号|账户|登录名|open_?id|union_?id|",
+        r"phone|mobile|telephone|email|e_?mail|wechat|dingtalk|account|acct|login|",
+        r"(?:^|_)(?:tel|cell|fax|mail|wx|qq|sjh|dh|lxdh)(?:_|$)|",
+        // 4. 金融支付与资产凭证
+        r"银行|开户行|支行|联行号|卡号|储蓄卡|信用卡|借记卡|对公户|对公账户|基本户|结算户|支付宝|财付通|微信支付|回单号|凭证号|保单|保函|证券|股票|基金账号|房产证|不动产|车牌|车架号|发动机号|",
+        r"bank|card_?no|card_?num|iban|swift|alipay|wallet|plate_?no|license_?plate|",
+        r"(?:^|_)(?:bic|cvv|cvc|vin|yhkh)(?:_|$)|",
+        // 5. 地址位置与设备生物特征
+        r"地址|住址|户籍地|居住地|通讯地址|收货地址|寄件地址|联系地址|办公地址|注册地址|经营地址|门牌|楼栋|房号|小区|村居|经度|纬度|坐标|定位|轨迹|设备号|指纹|人脸|生物特征|虹膜|声纹|",
+        r"address|addr|location|longitude|latitude|client_?ip|ip_?addr|ipv4|ipv6|mac_?addr|imei|imsi|idfa|oaid|device_?id|biometric|face_?id|fingerprint|",
+        r"(?:^|_)(?:gps|lat|lng|lon|ip|mac|dz|zz)(?:_|$)|",
+        // 6. 密钥口令与涉密标记
+        r"密码|口令|密钥|私钥|公钥|令牌|验证码|密保|涉密|机密|绝密|秘密|密级|专控|",
+        r"password|passwd|secret|token|api_?key|access_?key|private_?key|credential|auth_?code|classified|confidential|",
+        r"(?:^|_)(?:pwd|otp|pin|salt)(?:_|$)|",
+        // 7. 企业/供应商/往来主体名称
+        r"供应商|采购方|中标人|投标人|承建方|承包商|甲方|乙方|丙方|合作方|往来单位|交易对手|对手方|客户名称|企业名称|公司名称|单位名称|机构名称|商户名|店铺名|",
+        r"supplier|vendor|merchant|company_?name|corp_?name|org_?name|enterprise|counterparty|",
+        // 8. 医疗健康/征信/司法隐私
+        r"诊断|病史|疾病|病因|处方|用药|体检|血型|基因|征信|信用分|黑名单|失信|涉诉|案号|案件|处罚|违纪|处分|举报|信访|投诉|廉政|",
+        r"diagnosis|medical|disease|prescription|credit_?score|lawsuit|case_?no|penalty|complaint",
+        r")"
+    ))
+    .unwrap()
 });
 
 static RE_SENSITIVE_COL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(金额|实发|应发|补贴|工资|薪资|薪酬|单价|总额|余额|差额|收入|支出|合同额|合同号|amount|salary|price|balance)").unwrap()
+    Regex::new(concat!(
+        r"(?i)(",
+        // 财务、资金、价格与薪资
+        r"金额|实发|应发|已付|未付|应收|应付|回款|欠款|补贴|补助|津贴|资助|拨款|经费|预算|决算|资金|款项|",
+        r"工资|薪资|薪酬|奖金|绩效|提成|福利|单价|总价|总额|合计|小计|余额|差额|盈余|亏损|",
+        r"收入|营收|支出|费用|成本|利润|毛利|净利|税额|税金|扣税|发票|报销|采购额|合同额|标的|中标价|报价|底价|结算|",
+        r"借款|贷款|利息|本金|汇率|费率|税率|折扣|返点|佣金|分红|估值|资产|负债|净资产|",
+        // 合同、项目、审批、组织与自由备注
+        r"合同|协议|订单|账单|单号|流水|项目|标段|采购|招标|投标|中标|审批|复核|核验|抽检|审计|核查|整改|风险|预警|异常|",
+        r"评分|评级|排名|考核|考勤|请假|加班|出差|职级|职务|岗位|部门|科室|机构|单位|网点|街道|社区|乡镇|",
+        r"备注|说明|意见|结论|详情|原因|摘要|",
+        // 英文敏感业务字段
+        r"amount|amt|salary|wage|bonus|price|cost|fee|budget|revenue|income|expense|profit|balance|tax|invoice|",
+        r"contract|order_?no|project|audit|risk|score|rating|dept|department|remark|memo|note|comment|detail",
+        r")"
+    ))
+    .unwrap()
 });
 
 static RE_CN_ID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]$").unwrap()
 });
 
+static RE_CN_ID_EMBED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\D)([1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?:\D|$)").unwrap()
+});
+
+static RE_CN_ID_15: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}$").unwrap()
+});
+
 static RE_CN_PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\+?86)?1[3-9]\d{9}$").unwrap()
+    Regex::new(r"^(?:\+?86[- ]?)?1[3-9]\d{1}[- ]?\d{4}[- ]?\d{4}$").unwrap()
+});
+
+static RE_CN_PHONE_EMBED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\D)(?:\+?86[- ]?)?(1[3-9]\d[- ]?\d{4}[- ]?\d{4})(?:\D|$)").unwrap()
+});
+
+static RE_CN_LANDLINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\D)0(?:10|2\d|[3-9]\d{2})-\d{7,8}(?:\D|$)").unwrap()
+});
+
+static RE_EMAIL_EMBED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,253}\.[a-z]{2,12}").unwrap()
+});
+
+static RE_CN_PLATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-Z][A-HJ-NP-Z0-9]{5,6}$").unwrap()
+});
+
+static RE_IPV4: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$").unwrap()
+});
+
+static RE_CN_PASSPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[EGDSPegdsp]\d{8}$").unwrap()
+});
+
+static RE_USCC_EMBED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^0-9A-Za-z])([159Y][0-9A-HJ-NPQRTUWXY]{17})(?:[^0-9A-Za-z]|$)").unwrap()
 });
 
 /// 统一 UTF-8 安全居民身份证号形态判定（纯字节与正则匹配 + GB 11643 末位校验码校验）
@@ -77,18 +166,26 @@ pub fn is_cn_phone(s: &str) -> bool {
     trimmed.is_ascii() && RE_CN_PHONE.is_match(trimmed)
 }
 
-/// Luhn 模 10 银行卡号判定（16~19 位纯数字，覆盖银联/Visa/MasterCard）
+/// Luhn 模 10 银行卡号判定（16~19 位数字，兼容空格/短横线分隔，覆盖银联/Visa/MasterCard）
 pub fn is_bank_card_luhn(s: &str) -> bool {
     let trimmed = s.trim();
-    if !(trimmed.is_ascii() && (16..=19).contains(&trimmed.len())) {
+    if !trimmed.is_ascii() {
         return false;
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    let digits: Vec<u8> = trimmed
+        .bytes()
+        .filter(|&b| b != b' ' && b != b'-')
+        .collect();
+    if !(16..=19).contains(&digits.len()) || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // 排除纯重复数字（如 0000...0000）
+    if digits.iter().all(|&b| b == digits[0]) {
         return false;
     }
     let mut sum = 0u32;
     let mut double = false;
-    for &b in trimmed.as_bytes().iter().rev() {
+    for &b in digits.iter().rev() {
         let mut d = u32::from(b - b'0');
         if double {
             d *= 2;
@@ -100,6 +197,52 @@ pub fn is_bank_card_luhn(s: &str) -> bool {
         double = !double;
     }
     sum % 10 == 0
+}
+
+fn contains_cn_id_card(s: &str) -> bool {
+    is_cn_id_card(s) || RE_CN_ID_EMBED.is_match(s)
+}
+
+fn is_cn_id_card_15(s: &str) -> bool {
+    let t = s.trim();
+    t.is_ascii() && t.len() == 15 && RE_CN_ID_15.is_match(t)
+}
+
+fn contains_cn_uscc(s: &str) -> bool {
+    if is_cn_uscc(s) {
+        return true;
+    }
+    RE_USCC_EMBED
+        .captures(s)
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| is_cn_uscc(m.as_str()))
+}
+
+fn contains_cn_phone(s: &str) -> bool {
+    is_cn_phone(s) || RE_CN_PHONE_EMBED.is_match(s)
+}
+
+fn contains_cn_landline(s: &str) -> bool {
+    RE_CN_LANDLINE.is_match(s)
+}
+
+fn contains_email(s: &str) -> bool {
+    s.contains('@') && RE_EMAIL_EMBED.is_match(s)
+}
+
+fn is_cn_plate(s: &str) -> bool {
+    let t = s.trim();
+    (7..=8).contains(&t.chars().count()) && RE_CN_PLATE.is_match(t)
+}
+
+fn is_ipv4_addr(s: &str) -> bool {
+    let t = s.trim();
+    t != "0.0.0.0" && t.is_ascii() && RE_IPV4.is_match(t)
+}
+
+fn is_cn_passport(s: &str) -> bool {
+    let t = s.trim();
+    t.is_ascii() && t.len() == 9 && RE_CN_PASSPORT.is_match(t)
 }
 
 static ZH_PINYIN_COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
@@ -332,50 +475,180 @@ pub fn format_audit_timestamp(ts_secs: i64) -> (String, String) {
     (clock, day_label)
 }
 
-/// 自动判定列敏感级别并返回人类可读的命中原因（供涉密治理中心「库表密级雷达」精准透视）
+/// 自动判定列敏感级别并返回人类可读的命中原因（供涉密治理中心「库表密级雷达」精准透视；高召回宁保不漏策略）
 pub fn classify_column_sensitivity_with_reason(
     col_name: &str,
     samples: &[String],
 ) -> (SensitivityLevel, &'static str) {
     if RE_SECRET_COL.is_match(col_name) {
-        let reason = if col_name.contains("身份") || col_name.contains("证件") {
-            "列名规则：个人证件/身份证"
-        } else if col_name.contains("手机") || col_name.contains("电话") {
-            "列名规则：个人联系电话"
-        } else if col_name.contains("银行") || col_name.contains("卡号") || col_name.contains("账号") {
-            "列名规则：金融账户/卡号"
+        let lower = col_name.to_ascii_lowercase();
+        let reason = if col_name.contains("身份")
+            || col_name.contains("证件")
+            || col_name.contains("证号")
+            || col_name.contains("护照")
+            || col_name.contains("社保")
+            || col_name.contains("医保")
+            || col_name.contains("税号")
+            || col_name.contains("信用代码")
+            || col_name.contains("营业执照")
+            || lower.contains("id_card")
+            || lower.contains("idcard")
+            || lower.contains("passport")
+            || lower.contains("ssn")
+        {
+            "列名规则：个人证件/信用标识"
+        } else if col_name.contains("手机")
+            || col_name.contains("电话")
+            || col_name.contains("固话")
+            || col_name.contains("座机")
+            || col_name.contains("微信")
+            || col_name.contains("邮箱")
+            || col_name.contains("联系")
+            || lower.contains("phone")
+            || lower.contains("mobile")
+            || lower.contains("email")
+        {
+            "列名规则：联系方式/通讯账号"
+        } else if col_name.contains("银行")
+            || col_name.contains("卡号")
+            || col_name.contains("账号")
+            || col_name.contains("账户")
+            || col_name.contains("开户")
+            || col_name.contains("支付宝")
+            || col_name.contains("车牌")
+            || col_name.contains("房产")
+            || lower.contains("bank")
+            || lower.contains("card")
+            || lower.contains("iban")
+        {
+            "列名规则：金融账户/资产凭证"
+        } else if col_name.contains("密码")
+            || col_name.contains("口令")
+            || col_name.contains("密钥")
+            || col_name.contains("令牌")
+            || col_name.contains("涉密")
+            || col_name.contains("机密")
+            || col_name.contains("绝密")
+            || col_name.contains("密级")
+            || lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("token")
+        {
+            "列名规则：密钥口令/涉密标记"
+        } else if col_name.contains("地址")
+            || col_name.contains("住址")
+            || col_name.contains("户籍")
+            || col_name.contains("经度")
+            || col_name.contains("纬度")
+            || col_name.contains("坐标")
+            || col_name.contains("定位")
+            || col_name.contains("轨迹")
+            || col_name.contains("指纹")
+            || col_name.contains("人脸")
+            || lower.contains("addr")
+            || lower.contains("ip")
+            || lower.contains("imei")
+        {
+            "列名规则：位置轨迹/设备生物特征"
+        } else if col_name.contains("供应商")
+            || col_name.contains("公司")
+            || col_name.contains("企业")
+            || col_name.contains("往来单位")
+            || col_name.contains("交易对手")
+            || col_name.contains("甲方")
+            || col_name.contains("乙方")
+            || lower.contains("supplier")
+            || lower.contains("vendor")
+            || lower.contains("company")
+        {
+            "列名规则：企业/往来主体名称"
+        } else if col_name.contains("诊断")
+            || col_name.contains("病史")
+            || col_name.contains("疾病")
+            || col_name.contains("处方")
+            || col_name.contains("征信")
+            || col_name.contains("涉诉")
+            || col_name.contains("违纪")
+            || col_name.contains("举报")
+            || col_name.contains("信访")
+        {
+            "列名规则：健康/征信/司法隐私"
         } else if col_name.contains("姓名")
             || col_name.contains("名字")
-            || col_name.contains("联系人")
             || col_name.contains("法人")
             || col_name.contains("收款人")
+            || col_name.contains("付款人")
+            || col_name.contains("经办人")
             || col_name.contains("户名")
+            || col_name.contains("员工")
+            || col_name.contains("客户")
+            || lower.contains("name")
         {
-            "列名规则：自然人姓名"
-        } else if col_name.contains("地址") || col_name.contains("住址") {
-            "列名规则：个人住址信息"
+            "列名规则：自然人姓名/主体身份"
         } else {
             "列名规则：高密主体字段"
         };
         return (SensitivityLevel::Secret, reason);
     }
-    for s in samples.iter().take(12) {
+    for s in samples.iter().filter(|v| !v.trim().is_empty()).take(32) {
         let trimmed = s.trim();
-        if is_cn_id_card(trimmed) {
-            return (SensitivityLevel::Secret, "内容命中：GB 11643 18位身份证校验");
+        if contains_cn_id_card(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：GB 11643 18位身份证");
         }
-        if is_cn_uscc(trimmed) {
-            return (SensitivityLevel::Secret, "内容命中：GB 32100 统一信用代码");
+        if is_cn_id_card_15(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：15位居民身份证");
         }
-        if is_cn_phone(trimmed) {
-            return (SensitivityLevel::Secret, "内容命中：11位中国大陆手机号");
+        if contains_cn_uscc(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：GB 32100 统一社会信用代码");
+        }
+        if contains_cn_phone(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：中国大陆手机号");
+        }
+        if contains_cn_landline(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：中国固定电话号码");
         }
         if is_bank_card_luhn(trimmed) {
             return (SensitivityLevel::Secret, "内容命中：Luhn 银行卡号校验");
         }
+        if contains_email(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：个人电子邮箱");
+        }
+        if is_cn_plate(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：机动车车牌号");
+        }
+        if is_ipv4_addr(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：IPv4 网络地址");
+        }
+        if is_cn_passport(trimmed) {
+            return (SensitivityLevel::Secret, "内容命中：中国电子护照号");
+        }
     }
     if RE_SENSITIVE_COL.is_match(col_name) {
-        return (SensitivityLevel::Sensitive, "列名规则：内部经营/资金敏感列");
+        let reason = if col_name.contains("金额")
+            || col_name.contains("工资")
+            || col_name.contains("薪")
+            || col_name.contains("补贴")
+            || col_name.contains("单价")
+            || col_name.contains("预算")
+            || col_name.contains("利润")
+            || col_name.contains("税")
+            || col_name.contains("余额")
+            || col_name.contains("资金")
+            || col_name.contains("收入")
+            || col_name.contains("支出")
+        {
+            "列名规则：内部资金/财务敏感列"
+        } else if col_name.contains("备注")
+            || col_name.contains("说明")
+            || col_name.contains("意见")
+            || col_name.contains("详情")
+            || col_name.contains("原因")
+        {
+            "列名规则：自由文本/备注敏感列"
+        } else {
+            "列名规则：内部经营/合同/组织敏感列"
+        };
+        return (SensitivityLevel::Sensitive, reason);
     }
     (SensitivityLevel::Public, "常规公开业务字段")
 }
@@ -421,5 +694,89 @@ mod pinyin_search_tests {
         assert!(!matches_pinyin_text("涉密人员名单", "caiwu"));
         // 兼容 matches_pinyin_query 空预计算兜底
         assert!(matches_pinyin_query("专项审计台账", "", "", "zxsj"));
+    }
+
+    #[test]
+    fn aggressive_sensitivity_classifier_protects_pii_and_business_sensitive_columns() {
+        // 1. 扩充后的高密列名命中（涉密红线）
+        for col in [
+            "供应商名称",
+            "申请人",
+            "社保卡号",
+            "微信号",
+            "开户行",
+            "车牌号",
+            "client_ip",
+            "api_key",
+            "家庭住址",
+            "征信评分",
+            "user_xm",
+            "sfzh",
+        ] {
+            assert_eq!(
+                classify_column_sensitivity(col, &[]),
+                SensitivityLevel::Secret,
+                "列 `{}` 应默认识别为涉密红线",
+                col
+            );
+        }
+
+        // 2. 即使列名无意义（col_x / f1），样本含内嵌身份证/手机号/邮箱/车牌/固话/带空格银行卡/IP/护照也自动升格涉密
+        assert_eq!(
+            classify_column_sensitivity("col_1", &["备注: 张三 33010619900101123X 已核".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_2", &["联系 138-1234-5678".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_3", &["foo.bar@gov.cn".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_4", &["浙A12345".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_5", &["0571-87654321".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_6", &["192.168.10.25".into()]),
+            SensitivityLevel::Secret
+        );
+        assert_eq!(
+            classify_column_sensitivity("col_7", &["E12345678".into()]),
+            SensitivityLevel::Secret
+        );
+
+        // 3. 扩充后的内部经营/财务/合同/组织/备注敏感列
+        for col in [
+            "实发金额",
+            "合同编号",
+            "预算资金",
+            "利润率",
+            "所属部门",
+            "备注说明",
+            "审批意见",
+        ] {
+            assert_eq!(
+                classify_column_sensitivity(col, &[]),
+                SensitivityLevel::Sensitive,
+                "列 `{}` 应默认识别为敏感列",
+                col
+            );
+        }
+
+        // 4. 常规时间/计数/无害字段保持公开（避免 xml/zip 被缩写误杀）
+        for col in ["发放日期", "创建时间", "xml_flag", "zip_code", "数量"] {
+            assert_eq!(
+                classify_column_sensitivity(col, &[]),
+                SensitivityLevel::Public,
+                "常规列 `{}` 应保持公开",
+                col
+            );
+        }
     }
 }
