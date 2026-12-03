@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use aurry_agent::build_context_lens_snapshot;
 use aurry_proto::{
-    AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint, InlineTweakSpan,
-    ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel, WorkbenchAction,
+    AgentChartKind, AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint,
+    InlineTweakSpan, ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel,
+    WorkbenchAction,
 };
-use aurry_storage::cn_format::{format_cn_rows, matches_pinyin_query};
+use aurry_storage::cn_format::{format_cn_rows, format_cn_table_rows, matches_pinyin_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::chart::{BarChart, LineChart};
 use gpui_kit::component::highlighter::HighlightTheme;
@@ -40,6 +41,7 @@ pub(crate) enum AgentRightTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ArtifactChartMode {
     #[default]
+    Auto,
     Bar,
     Line,
     TableOnly,
@@ -137,9 +139,22 @@ pub(crate) enum AgentArtifact {
         stdout_log: String,
         elapsed_ms: u64,
     },
+    PythonWorkbenchResult {
+        title: String,
+        script: String,
+        action_summaries: Vec<String>,
+        created_tables: Vec<(String, u64)>,
+        exported_files: Vec<String>,
+        headers: Vec<String>,
+        sample_rows: Vec<Vec<String>>,
+        total_rows: u64,
+        stdout_log: String,
+        tainted_secret_columns: Vec<String>,
+        elapsed_ms: u64,
+    },
 }
 
-/// 单步可复刻执行轨迹节点（完整保留多步工具调用的每一步输入脚本、结果集预览与图表，永不丢失中间过程）
+/// 单步可复刻执行轨迹节点（完整保留多步工具调用的每一步输入脚本、结果集预览与多张图表，永不丢失中间过程）
 #[derive(Debug, Clone)]
 pub(crate) struct AgentExecutionStep {
     pub(crate) step_no: usize,
@@ -152,7 +167,16 @@ pub(crate) struct AgentExecutionStep {
     pub(crate) elapsed_ms: Option<u64>,
     pub(crate) input_code: Option<String>,
     pub(crate) artifact: Option<AgentArtifact>,
-    pub(crate) chart: Option<AgentChartSpec>,
+    pub(crate) charts: Vec<AgentChartSpec>,
+}
+
+/// v4.5 交互式意图澄清挂起卡片状态（点选后经 oneshot 频道原地唤醒 Agent）
+#[derive(Debug, Clone)]
+pub(crate) struct PendingUserDecision {
+    pub(crate) request: aurry_agent::UserDecisionRequest,
+    pub(crate) reply_tx:
+        std::sync::Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    pub(crate) answered_choice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +197,7 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) airlock_diff: Option<AirlockDiffReport>,
     pub(crate) tweaks: Vec<InlineTweakSpan>,
     pub(crate) pending_l2: Option<(String, String, u64)>,
+    pub(crate) pending_decision: Option<PendingUserDecision>,
     pub(crate) airlock_badge: Option<(usize, usize, SecurityPosture)>,
 }
 
@@ -325,7 +350,7 @@ pub(crate) fn render_editorial_markdown(
                 .blockquote_style(blockquote_ref)
                 .list_style(list_ref)
                 .selectable(true)
-                .stream_fade(is_streaming)
+                .stream_fade(false)
                 .code_block_actions(move |block, _window, _cx| {
                     let lang_raw = block.lang().map(|s| s.to_string()).unwrap_or_default();
                     let lang_label = if lang_raw.trim().is_empty() {
@@ -337,10 +362,16 @@ pub(crate) fn render_editorial_markdown(
                         lang_raw.trim().to_ascii_lowercase().as_str(),
                         "sql" | "duckdb" | "sqlite" | "postgresql" | "postgres"
                     );
+                    let is_py = matches!(
+                        lang_raw.trim().to_ascii_lowercase().as_str(),
+                        "python" | "py" | "python3"
+                    );
                     let code_for_copy = block.code().to_string();
                     let code_for_sql = code_for_copy.clone();
+                    let code_for_py = code_for_copy.clone();
                     let ws_copy = ws_code.clone();
                     let ws_run = ws_code.clone();
+                    let ws_run_py = ws_code.clone();
 
                     div()
                         .flex()
@@ -386,6 +417,34 @@ pub(crate) fn render_editorial_markdown(
                                     })
                                     .child(vec_icon(IconName::Play, 9.5, pal.accent))
                                     .child("载入 SQL"),
+                            )
+                        })
+                        .when(is_py, |row| {
+                            row.child(
+                                div()
+                                    .id("md-code-load-py")
+                                    .cursor_pointer()
+                                    .px(px(7.5))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(pal.pulse_soft)
+                                    .border_1()
+                                    .border_color(pal.pulse.opacity(0.6))
+                                    .hover(|s| s.opacity(0.88))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.pulse)
+                                    .on_click(move |_, win, cx| {
+                                        let py = code_for_py.clone();
+                                        ws_run_py.update(cx, |this, cx| {
+                                            this.load_python_into_editor_and_open(py, win, cx);
+                                        });
+                                    })
+                                    .child(vec_icon(IconName::Play, 9.5, pal.pulse))
+                                    .child("载入 Python"),
                             )
                         })
                         .child(
@@ -492,6 +551,19 @@ fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
                     out.push_str(script.trim());
                     out.push('\n');
                 }
+                AgentArtifact::PythonWorkbenchResult {
+                    title,
+                    script,
+                    action_summaries,
+                    ..
+                } => {
+                    out.push_str(&format!("# Python Workbench 剧本 · {}\n", title));
+                    if !action_summaries.is_empty() {
+                        out.push_str(&format!("# 执行动作：{}\n", action_summaries.join("；")));
+                    }
+                    out.push_str(script.trim());
+                    out.push('\n');
+                }
             }
         }
         return out;
@@ -524,6 +596,19 @@ fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
                 } => {
                     out.push_str(&format!("# 目标产物表：{}\n{}\n\n", table_name, script.trim()));
                 }
+                AgentArtifact::PythonWorkbenchResult {
+                    title,
+                    script,
+                    action_summaries,
+                    ..
+                } => {
+                    out.push_str(&format!("# Python 剧本：{}\n", title));
+                    if !action_summaries.is_empty() {
+                        out.push_str(&format!("# 桥接轨迹：{}\n", action_summaries.join("；")));
+                    }
+                    out.push_str(script.trim());
+                    out.push_str("\n\n");
+                }
             }
         } else if let Some(ref code) = step.input_code {
             out.push_str(code.trim());
@@ -535,13 +620,14 @@ fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
     out
 }
 
-/// 轻量悬浮多会话星轨线程记录（按需呼出切换，不占任何常驻侧边栏空间）
-#[derive(Debug, Clone)]
+/// 轻量悬浮多会话星轨线程记录（按需呼出切换，完整保留该会话的多轮大脑状态与会话级空气锁）
+#[derive(Clone)]
 pub(crate) struct AgentSessionRecord {
     pub(crate) id: usize,
     pub(crate) title: String,
     pub(crate) updated_label: String,
     pub(crate) turns: Vec<AgentTurnRecord>,
+    pub(crate) session_state: std::sync::Arc<parking_lot::Mutex<aurry_agent::AgentSessionState>>,
 }
 
 /// 基于 `similar::TextDiff::from_chars` 计算精确 UTF-8 字节区间高亮（柔和光晕底色 + 锐利文字）
@@ -2037,13 +2123,7 @@ impl AurryWorkspace {
                                                                 MouseButton::Left,
                                                                 |_, _, cx| cx.stop_propagation(),
                                                             )
-                                                            .child(
-                                                                TextView::markdown(
-                                                                    ("agent-prompt-txt", turn_id),
-                                                                    turn.prompt.clone(),
-                                                                )
-                                                                .selectable(true),
-                                                            ),
+                                                            .child(turn.prompt.clone()),
                                                     )
                                                     .child(
                                                         div()
@@ -2345,20 +2425,14 @@ impl AurryWorkspace {
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .id(("agent-think-scroll", turn_id))
                                                                         .w_full()
+                                                                        .max_h(px(200.0))
+                                                                        .overflow_y_scroll()
                                                                         .text_size(px((chat_px - 1.5).clamp(11.5, 16.5)))
-                                                                        .line_height(relative(1.68))
+                                                                        .line_height(relative(1.62))
                                                                         .text_color(pal.ink_muted)
-                                                                        .child(
-                                                                            TextView::markdown(
-                                                                                ("agent-think-md", turn_id),
-                                                                                normalize_markdown_for_display(
-                                                                                    &turn.thinking,
-                                                                                    turn.is_streaming,
-                                                                                ),
-                                                                            )
-                                                                            .selectable(true),
-                                                                        ),
+                                                                        .child(turn.thinking.clone()),
                                                                 ),
                                                         )
                                                     })
@@ -2557,6 +2631,32 @@ impl AurryWorkspace {
                                         ),
                                 )
                             })
+                            // 4b. 已确认意图回执微标（待确认卡片已上浮至智能对话框正上方，对话流内仅保留克制的已确认回执）
+                            .when_some(
+                                turn.pending_decision
+                                    .as_ref()
+                                    .and_then(|d| d.answered_choice.clone()),
+                                |el, chosen| {
+                                    el.child(
+                                        div()
+                                            .ml(px(26.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .px(px(10.0))
+                                            .py(px(4.5))
+                                            .rounded(px(8.0))
+                                            .bg(pal.accent_soft)
+                                            .border_1()
+                                            .border_color(pal.accent_border)
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent)
+                                            .child(vec_icon(IconName::Check, 11.5, pal.accent))
+                                            .child(format!("已确认方案：{}", chosen)),
+                                    )
+                                },
+                            )
                             // 5. L2 高危原地修改挂起审批带
                             .when(show_l2_card, |el| {
                                 let (tbl_nm, desc, affected) =
@@ -3473,7 +3573,10 @@ impl AurryWorkspace {
                                                     .font_features(tabular_nums())
                                                     .text_size(px(10.5))
                                                     .text_color(pal.ink_faint)
-                                                    .child(format_cn_rows(card.row_count)),
+                                                    .child(format_cn_table_rows(
+                                                        card.row_count,
+                                                        card.table_ref.is_view,
+                                                    )),
                                             ),
                                     )
                             })),
@@ -3629,7 +3732,7 @@ impl AurryWorkspace {
             .filter(|&idx| idx < steps.len());
 
         let artifact_n = steps.iter().filter(|s| s.artifact.is_some()).count();
-        let chart_n = steps.iter().filter(|s| s.chart.is_some()).count();
+        let chart_n: usize = steps.iter().map(|s| s.charts.len()).sum();
         let full_repro_script = build_turn_repro_script(turn);
 
         // 若无 execution_steps（兼容极简旧记录），直接回退渲染最新产物与图表
@@ -3667,6 +3770,9 @@ impl AurryWorkspace {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .when_some(self.render_shadow_stage_review_bar("agent", pal, ts, cx), |el, bar| {
+                el.child(bar)
+            })
             // 1. 顶部可复刻过程总览条 + 一键复制完整复刻脚本
             .child(
                 div()
@@ -3774,7 +3880,7 @@ impl AurryWorkspace {
                                     pal.accent
                                 } else if !st.ok {
                                     pal.cinnabar_danger
-                                } else if st.chart.is_some() {
+                                } else if !st.charts.is_empty() {
                                     pal.pulse
                                 } else {
                                     pal.jade_ok
@@ -3872,12 +3978,21 @@ impl AurryWorkspace {
         };
         let is_sql = step.tool_name == "execute_sql"
             || matches!(step.artifact, Some(AgentArtifact::SqlResult { .. }));
-        let is_py = step.tool_name == "run_python_cleaning"
-            || matches!(step.artifact, Some(AgentArtifact::PythonCleanResult { .. }));
+        let is_py = matches!(
+            step.tool_name.as_str(),
+            "run_python_cleaning" | "run_python_workbench"
+        ) || matches!(
+            step.artifact,
+            Some(
+                AgentArtifact::PythonCleanResult { .. }
+                    | AgentArtifact::PythonWorkbenchResult { .. }
+            )
+        );
 
         let step_code: Option<String> = match &step.artifact {
             Some(AgentArtifact::SqlResult { sql, .. }) => Some(sql.clone()),
             Some(AgentArtifact::PythonCleanResult { script, .. }) => Some(script.clone()),
+            Some(AgentArtifact::PythonWorkbenchResult { script, .. }) => Some(script.clone()),
             None => step.input_code.clone(),
         };
         let code_lang = if is_sql {
@@ -3887,6 +4002,23 @@ impl AurryWorkspace {
         } else {
             "json"
         };
+
+        let step_chart_els: Vec<AnyElement> = step
+            .charts
+            .iter()
+            .enumerate()
+            .map(|(ci, spec)| {
+                self.render_native_gpu_chart_card(
+                    uid * 100 + ci + 1,
+                    spec.clone(),
+                    chart_mode,
+                    pal,
+                    ts,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
 
         div()
             .w_full()
@@ -4062,6 +4194,71 @@ impl AurryWorkspace {
                                                             .child("载入复现"),
                                                     )
                                                 })
+                                                .when(is_py, |r| {
+                                                    let py_load = code_cp.clone();
+                                                    let py_save = code_cp.clone();
+                                                    let py_title = step.label.clone();
+                                                    r.child(
+                                                        div()
+                                                            .id(("step-load-py", uid))
+                                                            .cursor_pointer()
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(pal.pulse_soft)
+                                                            .border_1()
+                                                            .border_color(pal.pulse.opacity(0.6))
+                                                            .hover(|s| s.opacity(0.88))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.5))
+                                                            .text_size(px(10.0))
+                                                            .text_color(pal.pulse)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, win, cx| {
+                                                                    this.load_python_into_editor_and_open(
+                                                                        py_load.clone(),
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(vec_icon(
+                                                                IconName::Play,
+                                                                9.5,
+                                                                pal.pulse,
+                                                            ))
+                                                            .child("载入 Python"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("step-save-recipe", uid))
+                                                            .cursor_pointer()
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(pal.jade_soft)
+                                                            .border_1()
+                                                            .border_color(pal.jade_ok.opacity(0.55))
+                                                            .hover(|s| s.opacity(0.88))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.5))
+                                                            .text_size(px(10.0))
+                                                            .text_color(pal.jade_ok)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, win, cx| {
+                                                                    this.save_python_script_as_recipe(
+                                                                        &py_title,
+                                                                        py_save.clone(),
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("存为配方"),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .id(("step-copy-code", uid))
@@ -4110,12 +4307,24 @@ impl AurryWorkspace {
                                 ),
                         )
                     })
-                    .when_some(step.chart.clone(), |el, spec| {
-                        el.child(self.render_native_gpu_chart_card(
-                            uid, spec, chart_mode, pal, ts, cx,
-                        ))
-                    })
+                    .children(step_chart_els)
                     .when_some(step.artifact.clone(), |el, art| {
+                        let extra_meta: Option<(Vec<String>, Vec<(String, u64)>, Vec<String>, Vec<String>)> =
+                            match &art {
+                                AgentArtifact::PythonWorkbenchResult {
+                                    action_summaries,
+                                    created_tables,
+                                    exported_files,
+                                    tainted_secret_columns,
+                                    ..
+                                } => Some((
+                                    action_summaries.clone(),
+                                    created_tables.clone(),
+                                    exported_files.clone(),
+                                    tainted_secret_columns.clone(),
+                                )),
+                                _ => None,
+                            };
                         let (headers, rows, total_rows) = match art {
                             AgentArtifact::SqlResult {
                                 headers,
@@ -4128,8 +4337,83 @@ impl AurryWorkspace {
                                 sample_rows,
                                 total_rows,
                                 ..
+                            }
+                            | AgentArtifact::PythonWorkbenchResult {
+                                headers,
+                                sample_rows,
+                                total_rows,
+                                ..
                             } => (headers, sample_rows, total_rows),
                         };
+                        let el = el.when_some(extra_meta, |d, (acts, tbls, exps, taints)| {
+                            if acts.is_empty() && tbls.is_empty() && exps.is_empty() && taints.is_empty() {
+                                return d;
+                            }
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .p(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(pal.surface_subtle)
+                                    .border_1()
+                                    .border_color(pal.hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .when(!acts.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.5))
+                                                .children(acts.into_iter().take(8).map(|a| {
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(pal.glass_pill)
+                                                        .border_1()
+                                                        .border_color(pal.glass_border)
+                                                        .text_size(px(9.5))
+                                                        .text_color(pal.ink_secondary)
+                                                        .child(a)
+                                                })),
+                                        )
+                                    })
+                                    .when(!tbls.is_empty(), |box_el| {
+                                        let txt = tbls
+                                            .iter()
+                                            .map(|(n, r)| format!("{} ({})", n, format_cn_rows(*r)))
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                        box_el.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.jade_ok)
+                                                .child(format!("物化新表：{}", txt)),
+                                        )
+                                    })
+                                    .when(!exps.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.accent)
+                                                .child(format!("导出交付：{}", exps.join(" · "))),
+                                        )
+                                    })
+                                    .when(!taints.is_empty(), |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.amber_warn)
+                                                .child(format!(
+                                                    "涉密污点护栏已护航：[{}]",
+                                                    taints.join(", ")
+                                                )),
+                                        )
+                                    }),
+                            )
+                        });
                         if rows.is_empty() {
                             el
                         } else {
@@ -4161,14 +4445,28 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let uid = turn_id * 1000 + step_idx + 500;
+        let detail_charts: Vec<AnyElement> = step
+            .charts
+            .iter()
+            .enumerate()
+            .map(|(ci, spec)| {
+                self.render_native_gpu_chart_card(
+                    uid * 100 + ci + 1,
+                    spec.clone(),
+                    chart_mode,
+                    pal,
+                    ts,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .when_some(step.chart.clone(), |el, spec| {
-                el.child(self.render_native_gpu_chart_card(uid, spec, chart_mode, pal, ts, cx))
-            })
+            .children(detail_charts)
             .child(if let Some(ref art) = step.artifact {
                 self.render_single_artifact_block(uid, art.clone(), code_font, pal, ts, cx)
                     .into_any_element()
@@ -4238,6 +4536,64 @@ impl AurryWorkspace {
                 ts,
                 cx,
             ),
+            AgentArtifact::PythonWorkbenchResult {
+                title,
+                script,
+                action_summaries,
+                created_tables,
+                exported_files,
+                headers,
+                sample_rows,
+                total_rows,
+                stdout_log,
+                tainted_secret_columns,
+                elapsed_ms,
+            } => {
+                let mut log_sections = Vec::new();
+                if !action_summaries.is_empty() {
+                    log_sections.push(format!("桥接动作：{}", action_summaries.join("；")));
+                }
+                if !created_tables.is_empty() {
+                    let tbl_str = created_tables
+                        .iter()
+                        .map(|(n, r)| format!("{}({})", n, format_cn_rows(*r)))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    log_sections.push(format!("产出新表：{}", tbl_str));
+                }
+                if !exported_files.is_empty() {
+                    log_sections.push(format!("导出交付：{}", exported_files.join("、")));
+                }
+                if !tainted_secret_columns.is_empty() {
+                    log_sections.push(format!(
+                        "涉密护栏列：[{}]",
+                        tainted_secret_columns.join(", ")
+                    ));
+                }
+                if !stdout_log.trim().is_empty() {
+                    log_sections.push(stdout_log);
+                }
+                let combined_log = if log_sections.is_empty() {
+                    None
+                } else {
+                    Some(log_sections.join("\n"))
+                };
+                self.render_code_and_grid_artifact(
+                    uid,
+                    format!("Python Workbench · {}", title),
+                    "python",
+                    script,
+                    headers,
+                    sample_rows,
+                    total_rows,
+                    elapsed_ms,
+                    combined_log,
+                    code_font,
+                    pal,
+                    ts,
+                    cx,
+                )
+            }
         }
     }
 
@@ -4253,7 +4609,15 @@ impl AurryWorkspace {
         let points: Vec<ChartDataPoint> = spec.points.clone();
         let accent = pal.accent;
         let pulse = pal.pulse;
+        let resolved_mode = match mode {
+            ArtifactChartMode::Auto => match spec.kind {
+                AgentChartKind::Line => ArtifactChartMode::Line,
+                AgentChartKind::Bar => ArtifactChartMode::Bar,
+            },
+            other => other,
+        };
         let mode_items = [
+            (ArtifactChartMode::Auto, "智能"),
             (ArtifactChartMode::Bar, "柱状"),
             (ArtifactChartMode::Line, "折线"),
             (ArtifactChartMode::TableOnly, "收起"),
@@ -4299,12 +4663,21 @@ impl AurryWorkspace {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(pal.ink_faint)
-                                    .child(format!(
-                                        "{} × {}（{} 组数据）",
-                                        spec.x_label,
-                                        spec.y_label,
-                                        points.len()
-                                    )),
+                                    .child(match &spec.subtitle {
+                                        Some(sub) => format!(
+                                            "{} · {} × {}（{} 组数据）",
+                                            sub,
+                                            spec.x_label,
+                                            spec.y_label,
+                                            points.len()
+                                        ),
+                                        None => format!(
+                                            "{} × {}（{} 组数据）",
+                                            spec.x_label,
+                                            spec.y_label,
+                                            points.len()
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
@@ -4321,9 +4694,9 @@ impl AurryWorkspace {
                             .children(mode_items.into_iter().map(|(m, lbl)| {
                                 let on = m == mode;
                                 div()
-                                    .id(("chart-mode-btn", m as usize))
+                                    .id(("chart-mode-btn", turn_id * 10 + m as usize))
                                     .cursor_pointer()
-                                    .px(px(9.0))
+                                    .px(px(8.5))
                                     .py(px(3.0))
                                     .rounded_full()
                                     .bg(if on {
@@ -4346,10 +4719,10 @@ impl AurryWorkspace {
                             })),
                     ),
             )
-            .when(mode != ArtifactChartMode::TableOnly && !points.is_empty(), |el| {
+            .when(resolved_mode != ArtifactChartMode::TableOnly && !points.is_empty(), |el| {
                 let y_name = spec.y_label.clone();
-                let chart_body: AnyElement = match mode {
-                    ArtifactChartMode::Bar => BarChart::new(points)
+                let chart_body: AnyElement = match resolved_mode {
+                    ArtifactChartMode::Auto | ArtifactChartMode::Bar => BarChart::new(points)
                         .id(("agent-gpu-bar", turn_id))
                         .name(y_name)
                         .band(|d: &ChartDataPoint| d.label.clone())
@@ -4384,6 +4757,169 @@ impl AurryWorkspace {
                 };
                 el.child(div().w_full().h(px(244.0)).p(px(16.0)).child(chart_body))
             })
+    }
+
+    /// 影子草稿分区 (`__aurry_stage`) 一键转正 / 清空审核条（无影子表时返回 None，零像素占空）
+    pub(crate) fn render_shadow_stage_review_bar(
+        &self,
+        scope_tag: &'static str,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let shadow_cards: Vec<aurry_proto::FolioTableCard> = self
+            .snapshot
+            .folio_cards
+            .iter()
+            .filter(|c| c.table_ref.schema == "__aurry_stage")
+            .cloned()
+            .collect();
+        if shadow_cards.is_empty() {
+            return None;
+        }
+        let count = shadow_cards.len();
+        Some(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(pal.amber_soft)
+                .border_1()
+                .border_color(pal.amber_warn.opacity(0.45))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.5))
+                                .child(vec_icon(IconName::Shield, 13.0, pal.amber_warn))
+                                .child(
+                                    div()
+                                        .text_size(ts.micro)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.ink_primary)
+                                        .child(format!(
+                                            "影子草稿区待审核（{} 张表 · 原正式区未受影响）",
+                                            count
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("discard-shadow-all", scope_tag.len()))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(pal.glass_pill)
+                                .border_1()
+                                .border_color(pal.cinnabar_danger.opacity(0.45))
+                                .hover(|s| s.opacity(0.85))
+                                .text_size(px(10.0))
+                                .text_color(pal.cinnabar_danger)
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.apply_action(
+                                        WorkbenchAction::DiscardShadowSchema,
+                                        "用户",
+                                        win,
+                                        cx,
+                                    );
+                                    this.show_ephemeral_toast("已清空影子草稿区（零残留）", cx);
+                                }))
+                                .child("清空草稿"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(shadow_cards.into_iter().enumerate().map(|(i, card)| {
+                            let tref_open = card.table_ref.clone();
+                            let tref_promote = card.table_ref.clone();
+                            let tname = card.table_ref.name.clone();
+                            let tname_toast = tname.clone();
+                            div()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(8.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.hairline)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id(("shadow-preview-tbl", scope_tag.len() * 100 + i))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(pal.accent))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink_primary)
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::FocusTable {
+                                                    table: tref_open.clone(),
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!(
+                                            "{} ({})",
+                                            tname,
+                                            format_cn_table_rows(
+                                                card.row_count,
+                                                card.table_ref.is_view
+                                            )
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("shadow-promote-tbl", scope_tag.len() * 100 + i))
+                                        .cursor_pointer()
+                                        .px(px(7.5))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(pal.jade_soft)
+                                        .border_1()
+                                        .border_color(pal.jade_ok.opacity(0.55))
+                                        .hover(|s| s.opacity(0.86))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.jade_ok)
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::PromoteShadowTable {
+                                                    table: tref_promote.clone(),
+                                                    target_schema: "main".into(),
+                                                    overwrite: false,
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                            this.show_ephemeral_toast(
+                                                format!("已将影子表「{}」转正至默认分区", tname_toast),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("转正入库"),
+                                )
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_artifact_standby_card(&self, pal: InkPalette, ts: TypeScale) -> impl IntoElement {
@@ -4535,8 +5071,11 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_sql = lang == "sql";
+        let is_py = lang == "python";
         let code_copy = code.clone();
         let sql_load = code.clone();
+        let py_load = code.clone();
+        let recipe_title = header_title.clone();
         let fenced_code = format!("```{}\n{}\n```", lang, code);
 
         div()
@@ -4612,6 +5151,64 @@ impl AurryWorkspace {
                                                 }))
                                                 .child(vec_icon(IconName::Play, 9.5, pal.accent))
                                                 .child("载入 SQL 复现"),
+                                        )
+                                    })
+                                    .when(is_py, |r| {
+                                        let py_save = py_load.clone();
+                                        let py_title = recipe_title.clone();
+                                        r.child(
+                                            div()
+                                                .id(("artifact-load-py", uid))
+                                                .cursor_pointer()
+                                                .px(px(8.5))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(pal.pulse_soft)
+                                                .border_1()
+                                                .border_color(pal.pulse.opacity(0.6))
+                                                .hover(|s| s.opacity(0.88))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.pulse)
+                                                .on_click(cx.listener(move |this, _, win, cx| {
+                                                    this.load_python_into_editor_and_open(
+                                                        py_load.clone(),
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(vec_icon(IconName::Play, 9.5, pal.pulse))
+                                                .child("载入 Python 复跑"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("artifact-save-recipe", uid))
+                                                .cursor_pointer()
+                                                .px(px(8.5))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(pal.jade_soft)
+                                                .border_1()
+                                                .border_color(pal.jade_ok.opacity(0.55))
+                                                .hover(|s| s.opacity(0.88))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.jade_ok)
+                                                .on_click(cx.listener(move |this, _, win, cx| {
+                                                    this.save_python_script_as_recipe(
+                                                        &py_title,
+                                                        py_save.clone(),
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("存为 0 Token 配方"),
                                         )
                                     })
                                     .child(

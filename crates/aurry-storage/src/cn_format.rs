@@ -235,6 +235,15 @@ pub fn format_cn_rows(count: u64) -> String {
     }
 }
 
+/// 卷宗卡片 / 列表行数标签：SQL View 惰性加载未执行 COUNT(*) 时显示「动态视图」而非误导性的「0 行」
+pub fn format_cn_table_rows(count: u64, is_view: bool) -> String {
+    if is_view && count == 0 {
+        "动态视图".to_string()
+    } else {
+        format_cn_rows(count)
+    }
+}
+
 pub fn format_with_commas(mut n: u64) -> String {
     if n == 0 {
         return "0".to_string();

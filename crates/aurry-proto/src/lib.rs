@@ -249,6 +249,15 @@ pub struct SheetPage {
     /// 按优先级排列的当前排序规则（单列排序为 1 项，Shift+点击可叠加多项）
     pub sort_states: Vec<SortState>,
     pub active_filters: Vec<ActiveColumnFilter>,
+    /// 当为纯物理表直开（无筛选/无排序）时记录带引号表名，供千万行视口走 DuckDB `rowid` O(1) 极速分页
+    #[serde(default)]
+    pub direct_table_sql: Option<String>,
+    /// 当为物理表经筛选/排序后的视图时，记录 `__aurry_scratch` 中的有序 `rowid` 轻量索引表名（免去滚屏反复重排 200 列！）
+    #[serde(default)]
+    pub view_rid_table: Option<String>,
+    /// 当前 `total_rows` 是否为元数据秒级估算值（后台异步精确 COUNT 校准后置 false）
+    #[serde(default)]
+    pub row_count_estimated: bool,
 }
 
 /// 列画像与分布统计类别（双击表头右侧抽屉专用）
@@ -503,14 +512,26 @@ pub enum LlmProviderPreset {
 }
 
 /// 底层线缆流式协议形态
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LlmWireFormat {
     /// OpenAI Chat Completions 兼容协议（支持 DeepSeek-R1 `reasoning_content` 工具回放）
+    #[default]
     OpenAiCompat,
     /// Anthropic Messages 原生流式协议
     Anthropic,
     /// Google Gemini GenerateContent 原生流式协议
     Gemini,
+}
+
+/// 用户自定义大模型接口配置（支持自定义显示名称、独立端点、模型、协议与专属钥匙串密钥，支持不限个数）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomLlmEndpoint {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub wire_format: LlmWireFormat,
 }
 
 impl LlmProviderPreset {
@@ -614,11 +635,11 @@ fn default_llm_temperature() -> f32 {
 }
 
 fn default_llm_max_steps() -> usize {
-    6
+    12
 }
 
 fn default_llm_max_output_tokens() -> u32 {
-    4096
+    8192
 }
 
 fn default_context_table_limit() -> usize {
@@ -780,6 +801,12 @@ pub struct LlmConfig {
     /// 各供应商已保存/已输入的端点与模型名记忆表（key 为 `LlmProviderPreset::key()`）
     #[serde(default)]
     pub provider_profiles: std::collections::BTreeMap<String, LlmProviderSavedProfile>,
+    /// 用户创建的自定义名称大模型接口列表（不限个数，每个接口独立保管 API 密钥与协议）
+    #[serde(default)]
+    pub custom_endpoints: Vec<CustomLlmEndpoint>,
+    /// 当前激活的自定义接口 ID（`Some(id)` 时优先覆盖内置预设，`None` 时使用 `provider` 预设）
+    #[serde(default)]
+    pub active_custom_endpoint_id: Option<String>,
     #[serde(default = "default_llm_temperature")]
     pub temperature: f32,
     #[serde(default = "default_llm_max_steps")]
@@ -810,6 +837,8 @@ impl Default for LlmConfig {
             base_url: p.default_base_url().to_string(),
             model: p.default_model().to_string(),
             provider_profiles: std::collections::BTreeMap::new(),
+            custom_endpoints: Vec::new(),
+            active_custom_endpoint_id: None,
             temperature: default_llm_temperature(),
             max_steps: default_llm_max_steps(),
             reasoning_effort: ReasoningEffort::Medium,
@@ -824,6 +853,71 @@ impl Default for LlmConfig {
     }
 }
 
+impl LlmConfig {
+    /// 获取当前选中的自定义接口（若当前处于自定义接口模式）
+    pub fn active_custom_endpoint(&self) -> Option<&CustomLlmEndpoint> {
+        let id = self.active_custom_endpoint_id.as_deref()?;
+        self.custom_endpoints.iter().find(|ep| ep.id == id)
+    }
+
+    /// 当前活跃引擎在系统钥匙串 / 隔离密钥库中的存储键（自定义接口拥有各自独立密钥槽）
+    pub fn active_keychain_key(&self) -> String {
+        if let Some(ep) = self.active_custom_endpoint() {
+            format!("custom:{}", ep.id)
+        } else {
+            self.provider.key().to_string()
+        }
+    }
+
+    /// 当前活跃引擎的中文展示名称（自定义接口显示用户自定义名称）
+    pub fn active_display_name(&self) -> String {
+        if let Some(ep) = self.active_custom_endpoint() {
+            let trimmed = ep.name.trim();
+            if trimmed.is_empty() {
+                "自定义接口".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            self.provider.label_cn().to_string()
+        }
+    }
+
+    /// 当前活跃引擎的有效流式线缆协议
+    pub fn effective_wire_format(&self) -> LlmWireFormat {
+        if let Some(ep) = self.active_custom_endpoint() {
+            ep.wire_format
+        } else {
+            self.provider.wire_format()
+        }
+    }
+
+    /// 当前活跃引擎是否为本机/内网直连地址（自定义接口自动识别 localhost / 127.0.0.1 / 私有网段）
+    pub fn is_active_local_or_intranet(&self) -> bool {
+        if let Some(ep) = self.active_custom_endpoint() {
+            let url = if ep.base_url.trim().is_empty() {
+                self.base_url.as_str()
+            } else {
+                ep.base_url.as_str()
+            };
+            let lower = url.to_ascii_lowercase();
+            lower.contains("127.0.0.1")
+                || lower.contains("localhost")
+                || lower.contains("::1")
+                || lower.contains("://10.")
+                || lower.contains("://192.168.")
+                || lower.contains("://172.16.")
+        } else {
+            self.provider.is_local_or_intranet()
+        }
+    }
+
+    /// 当前活跃引擎是否默认需要 API Key
+    pub fn active_requires_api_key(&self) -> bool {
+        !self.is_active_local_or_intranet()
+    }
+}
+
 /// 搭档业务记忆条（支持全局与单库级业务口径沉淀，在偏好页完全透明可删）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceMemoryItem {
@@ -834,13 +928,40 @@ pub struct WorkspaceMemoryItem {
     pub created_ts: i64,
 }
 
-/// 个人口令结晶（`/洗月报` 等参数化工作流模板）
+/// 个人口令执行形态：AI 提示词模板 vs 零 Token 本地确定性 Python 配方
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SkillKind {
+    #[default]
+    Prompt,
+    PythonRecipe,
+}
+
+impl SkillKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::PythonRecipe => "python_recipe",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("python_recipe") {
+            Self::PythonRecipe
+        } else {
+            Self::Prompt
+        }
+    }
+}
+
+/// 个人口令结晶（`/洗月报` 等参数化 AI 模板或零 Token 本地 Python 配方）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProceduralSkill {
     pub id: i64,
     pub trigger: String,
     pub description: String,
     pub prompt_template: String,
+    #[serde(default)]
+    pub kind: SkillKind,
     pub created_ts: i64,
 }
 
@@ -933,12 +1054,24 @@ pub struct ChartDataPoint {
     pub value: f64,
 }
 
+/// 原生交互图表形态（供大模型声明式指定或用户手动切换）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AgentChartKind {
+    #[default]
+    Bar,
+    Line,
+}
+
 /// 原生交互图表规格（供沉浸页右侧「产物与图表」直接渲染 BarChart / LineChart）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentChartSpec {
     pub title: String,
     pub x_label: String,
     pub y_label: String,
+    #[serde(default)]
+    pub kind: AgentChartKind,
+    #[serde(default)]
+    pub subtitle: Option<String>,
     pub points: Vec<ChartDataPoint>,
 }
 
@@ -1237,6 +1370,14 @@ pub enum WorkbenchAction {
     MoveTableToSchema { table: TableRef, target_schema: String },
     SoftDeleteTable { table: TableRef },
     RestoreLastDeletedTable,
+    /// 将 `__aurry_stage` 影子草稿表原子转正至正式分区（覆盖同名表前自动留存撤回快照）
+    PromoteShadowTable {
+        table: TableRef,
+        target_schema: String,
+        overwrite: bool,
+    },
+    /// 一键清空 `__aurry_stage` 影子草稿分区（零残留）
+    DiscardShadowSchema,
 
     /// 执行查询或自动拦截单表 UPDATE/DELETE 进入原地差异预演
     ExecuteSheetSql { sql: String, summary_tag: Option<String> },
@@ -1322,6 +1463,12 @@ pub enum WorkbenchAction {
         target_path: PathBuf,
         mask_secret_columns: bool,
     },
+    /// 将多条自定义查询 SQL（按 `(sheet_name, sql)` 顺序）导出为同一份多 Sheet Excel 交付工作簿
+    ExportQueriesToWorkbook {
+        sheets: Vec<(String, String)>,
+        target_path: PathBuf,
+        mask_secret_columns: bool,
+    },
     /// 将多张选定表批量导出至目标文件夹（每表独立文件，支持 CSV / Parquet / JSON / XLSX）
     ExportTablesToDirectory {
         tables: Vec<TableRef>,
@@ -1359,6 +1506,12 @@ pub enum WorkbenchAction {
         trigger: String,
         description: String,
         prompt_template: String,
+    },
+    /// 固化一条 0 Token 本地可复跑的 Python Workbench 自动化配方
+    SavePythonRecipe {
+        trigger: String,
+        description: String,
+        script: String,
     },
     RemoveProceduralSkill {
         id: i64,

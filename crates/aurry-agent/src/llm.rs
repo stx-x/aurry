@@ -119,7 +119,7 @@ where
     F: FnMut(bool, String),
 {
     let base = config.base_url.trim().trim_end_matches('/');
-    let endpoint = match config.provider.wire_format() {
+    let endpoint = match config.effective_wire_format() {
         LlmWireFormat::OpenAiCompat => format!("{}/chat/completions", base),
         LlmWireFormat::Anthropic => format!("{}/messages", base),
         LlmWireFormat::Gemini => {
@@ -179,7 +179,7 @@ where
 
     let (before_preview, after_preview) =
         build_focused_airlock_diff_pair(messages, &masked_msgs);
-    let (body, _fallback_preview) = match config.provider.wire_format() {
+    let (body, _fallback_preview) = match config.effective_wire_format() {
         LlmWireFormat::OpenAiCompat => build_openai_payload(config, &masked_msgs, tools),
         LlmWireFormat::Anthropic => build_anthropic_payload(config, &masked_msgs, tools),
         LlmWireFormat::Gemini => build_gemini_payload(config, &masked_msgs, tools),
@@ -232,7 +232,7 @@ where
         .build()
         .map_err(|e| anyhow!("初始化 HTTP 客户端失败：{}", e))?;
 
-    let mut req = match config.provider.wire_format() {
+    let mut req = match config.effective_wire_format() {
         LlmWireFormat::OpenAiCompat => {
             let mut r = client
                 .post(&endpoint)
@@ -283,7 +283,7 @@ where
         bail!("模型接口返回错误 HTTP {}：{}", code.as_u16(), brief);
     }
 
-    let mut out = match config.provider.wire_format() {
+    let mut out = match config.effective_wire_format() {
         LlmWireFormat::OpenAiCompat => {
             parse_openai_sse(resp, airlock, stats, cancel, &mut on_delta).await?
         }

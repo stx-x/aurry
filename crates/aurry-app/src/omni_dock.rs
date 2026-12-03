@@ -4,7 +4,6 @@ use aurry_storage::cn_format::{format_warm_time, matches_pinyin_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -130,12 +129,26 @@ impl AurryWorkspace {
         };
 
         let in_agent_space = self.snapshot.stage == SpatialStage::AgentSpace;
+        let active_decision: Option<(usize, crate::agent_view::PendingUserDecision)> = self
+            .agent_turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(ti, t)| {
+                let dec = t.pending_decision.as_ref()?;
+                if dec.answered_choice.is_none() {
+                    Some((ti, dec.clone()))
+                } else {
+                    None
+                }
+            });
         let show_floating_reply =
             !in_agent_space && self.agent_floating_bubble_open && !self.agent_turns.is_empty();
         let show_chips = !has_input
             && at_query.is_none()
             && slash_query.is_none()
             && !show_floating_reply
+            && active_decision.is_none()
             && self.status_toast.is_none();
         let suggest_key = self.suggestion_context_key();
         let can_ai_suggest = self.can_request_ai_suggestions();
@@ -180,6 +193,17 @@ impl AurryWorkspace {
             // 0. 悬浮态实时流式对话气泡卡（非沉浸态直接伴随工作台呈现结果，支持一键展开全屏沉浸空间）
             .when(show_floating_reply, |el| {
                 el.child(self.render_floating_agent_reply_card(capsule_width, pal, ts, cx))
+            })
+            // 0.2. v4.5 高质感悬浮决策问询卡（锚定于智能对话框正上方 · 自动折行零裁切 · 点选或直接键入回复）
+            .when_some(active_decision, |el, (dec_turn_idx, dec)| {
+                el.child(self.render_floating_user_decision_card(
+                    dec_turn_idx,
+                    dec,
+                    capsule_width,
+                    pal,
+                    ts,
+                    cx,
+                ))
             })
             // 0.5. 动态情境灵光悬浮条（极简毛玻璃精工胶囊，悬停预告完整指令，支持一键调用大模型定制建议）
             .when(!contextual_chips.is_empty(), |el| {
@@ -337,20 +361,29 @@ impl AurryWorkspace {
                         .child(vec_icon(IconName::X, 11.0, pal.ink_muted)),
                 )
             })
-            // 1.5. 个人 `/口令` 与内置斜杠指令雷达浮窗
+            // 1.5. 个人 `/口令`、0 Token Python 配方与内置斜杠指令雷达浮窗
             .when_some(slash_query, |el, q_str| {
-                let mut entries: Vec<(String, String, bool)> = self
+                // `(trigger, preview_desc, badge_kind: 0=内置, 1=AI口令, 2=PY配方)`
+                let mut entries: Vec<(String, String, u8)> = self
                     .snapshot
                     .procedural_skills
                     .iter()
-                    .map(|s| (s.trigger.clone(), s.prompt_template.clone(), true))
+                    .map(|s| {
+                        let is_py = s.kind == aurry_proto::SkillKind::PythonRecipe;
+                        let preview = if is_py {
+                            s.description.clone()
+                        } else {
+                            s.prompt_template.clone()
+                        };
+                        (s.trigger.clone(), preview, if is_py { 2 } else { 1 })
+                    })
                     .collect();
                 entries.extend([
-                    ("/import".to_string(), "打开本地表格或文件夹导入".to_string(), false),
-                    ("/paste".to_string(), "从剪贴板直接粘贴导入表格".to_string(), false),
-                    ("/demo".to_string(), "载入中文示例数据集".to_string(), false),
-                    ("/dark".to_string(), "切换至深空黑曜主题".to_string(), false),
-                    ("/light".to_string(), "切换至极地钛白主题".to_string(), false),
+                    ("/import".to_string(), "打开本地表格或文件夹导入".to_string(), 0),
+                    ("/paste".to_string(), "从剪贴板直接粘贴导入表格".to_string(), 0),
+                    ("/demo".to_string(), "载入中文示例数据集".to_string(), 0),
+                    ("/dark".to_string(), "切换至深空黑曜主题".to_string(), 0),
+                    ("/light".to_string(), "切换至极地钛白主题".to_string(), 0),
                 ]);
                 let matched: Vec<_> = entries
                     .into_iter()
@@ -359,7 +392,7 @@ impl AurryWorkspace {
                             || trig.to_lowercase().contains(&q_str)
                             || desc.to_lowercase().contains(&q_str)
                     })
-                    .take(7)
+                    .take(8)
                     .collect();
                 if matched.is_empty() {
                     return el;
@@ -386,8 +419,13 @@ impl AurryWorkspace {
                                 .flex_col()
                                 .gap(px(2.0))
                                 .children(matched.into_iter().enumerate().map(
-                                    |(i, (trig, desc, is_custom))| {
+                                    |(i, (trig, desc, badge_kind))| {
                                         let trig_run = trig.clone();
+                                        let (badge_bg, badge_fg, badge_txt) = match badge_kind {
+                                            2 => (pal.pulse_soft, pal.pulse, "PY 配方"),
+                                            1 => (pal.accent_soft, pal.accent, "AI 口令"),
+                                            _ => (pal.surface_subtle, pal.ink_muted, "内置"),
+                                        };
                                         div()
                                             .id(("slash-radar-item", i))
                                             .cursor_pointer()
@@ -415,19 +453,11 @@ impl AurryWorkspace {
                                                             .px(px(5.5))
                                                             .py(px(1.5))
                                                             .rounded(px(4.0))
-                                                            .bg(if is_custom {
-                                                                pal.pulse_soft
-                                                            } else {
-                                                                pal.surface_subtle
-                                                            })
+                                                            .bg(badge_bg)
                                                             .text_size(px(9.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(if is_custom {
-                                                                pal.pulse
-                                                            } else {
-                                                                pal.ink_muted
-                                                            })
-                                                            .child(if is_custom { "口令" } else { "内置" }),
+                                                            .text_color(badge_fg)
+                                                            .child(badge_txt),
                                                     )
                                                     .child(
                                                         div()
@@ -889,8 +919,8 @@ impl AurryWorkspace {
         let chart_n = turn
             .execution_steps
             .iter()
-            .filter(|s| s.chart.is_some())
-            .count()
+            .map(|s| s.charts.len())
+            .sum::<usize>()
             .max(usize::from(turn.chart.is_some()));
         let has_artifacts = step_n > 0 || turn.artifact.is_some() || turn.chart.is_some();
         let response_copy = turn.response.clone();
@@ -1174,9 +1204,10 @@ impl AurryWorkspace {
                                 } else {
                                     let tail: String = turn
                                         .thinking
+                                        .replace('\n', " ")
                                         .chars()
                                         .rev()
-                                        .take(96)
+                                        .take(64)
                                         .collect::<Vec<_>>()
                                         .into_iter()
                                         .rev()
@@ -1184,11 +1215,14 @@ impl AurryWorkspace {
                                     format!("深度推演中：{}", tail)
                                 };
                                 el.child(
-                                    ShimmerText::new(status_line)
-                                        .id(("hud-reply-shimmer", turn.id))
-                                        .duration(std::time::Duration::from_millis(1600))
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(ts.caption)
-                                        .text_color(pal.pulse),
+                                        .text_color(pal.pulse)
+                                        .child(status_line),
                                 )
                             })
                             .when(!turn.response.trim().is_empty(), |el| {
@@ -1343,6 +1377,270 @@ impl AurryWorkspace {
                             }),
                     )
                     .child(Scrollbar::vertical(&self.hud_reply_scroll_handle)),
+            )
+            .into_any_element()
+    }
+
+    /// v4.5 锚定于智能对话框正上方的高质感交互决策问询卡（自动折行绝不溢出 · 序号方案行 · 兼容下方直接键入自定义答复）
+    fn render_floating_user_decision_card(
+        &self,
+        turn_idx: usize,
+        dec: crate::agent_view::PendingUserDecision,
+        capsule_width: Pixels,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let question = dec.request.question.clone();
+        let hint = dec
+            .request
+            .context_hint
+            .clone()
+            .filter(|h| !h.trim().is_empty());
+        let options = dec.request.options.clone();
+        let allow_custom = dec.request.allow_custom;
+
+        div()
+            .id("hud-decision-dock-card")
+            .occlude()
+            .w(capsule_width)
+            .max_h(px(340.0))
+            .rounded(px(16.0))
+            .bg(pal.surface_elevated)
+            .border_1()
+            .border_color(pal.accent_border)
+            .shadow(pal.popover_shadow())
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            // 顶部极光细线
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.0))
+                    .bg(pal.accent.opacity(0.72)),
+            )
+            .child(
+                div()
+                    .id("hud-decision-scroll-body")
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    // 顶标行：左侧精工状态徽章 + 右侧极轻自定义提示
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .px(px(8.5))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent)
+                                    .child(vec_icon(IconName::Sparkles, 11.0, pal.accent))
+                                    .child("请确认处理方案"),
+                            )
+                            .when(allow_custom, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_faint)
+                                        .child("点选下方方案，或直接在输入框键入自定义要求"),
+                                )
+                            }),
+                    )
+                    // 核心问题文本（独立块级容器，完整自动换行绝不裁切）
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(13.5))
+                            .line_height(relative(1.52))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.ink_primary)
+                            .child(question),
+                    )
+                    // 可选背景提示（柔和次级信息，自动折行）
+                    .when_some(hint, |d, h| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(10.0))
+                                .py(px(6.5))
+                                .rounded(px(8.0))
+                                .bg(pal.surface_subtle)
+                                .text_size(px(11.5))
+                                .line_height(relative(1.48))
+                                .text_color(pal.ink_muted)
+                                .child(h),
+                        )
+                    })
+                    // 全宽序号方案列表（Linear / Raycast 质感）
+                    .when(!options.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .children(options.into_iter().enumerate().map(|(oi, opt)| {
+                                    let lbl = opt.label.clone();
+                                    let desc = opt
+                                        .description
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty());
+                                    let is_rec = opt.recommended;
+                                    let send_choice = lbl.clone();
+                                    div()
+                                        .id(("dock-ask-opt", turn_idx * 32 + oi))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(11.0))
+                                        .py(px(8.5))
+                                        .rounded(px(10.0))
+                                        .bg(if is_rec {
+                                            pal.accent_soft
+                                        } else {
+                                            pal.surface_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            pal.accent_border
+                                        } else {
+                                            pal.border
+                                        })
+                                        .hover(|s| {
+                                            let hov_bg: Hsla = if pal.is_dark {
+                                                rgba(0x1D3354FF).into()
+                                            } else {
+                                                rgba(0xE0F2FEFF).into()
+                                            };
+                                            s.border_color(pal.accent).bg(hov_bg)
+                                        })
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_pending_user_decision(
+                                                turn_idx,
+                                                send_choice.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .mt(px(1.0))
+                                                .flex_shrink_0()
+                                                .size(px(20.0))
+                                                .rounded(px(6.0))
+                                                .bg(if is_rec {
+                                                    pal.accent
+                                                } else {
+                                                    pal.surface
+                                                })
+                                                .border_1()
+                                                .border_color(if is_rec {
+                                                    pal.accent
+                                                } else {
+                                                    pal.border_strong
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .font_family(mono_font_family())
+                                                .font_features(tabular_nums())
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_rec {
+                                                    pal.accent_fg
+                                                } else {
+                                                    pal.ink_secondary
+                                                })
+                                                .child(format!("{}", oi + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.5))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(ts.caption)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(pal.ink_primary)
+                                                                .child(lbl),
+                                                        )
+                                                        .when(is_rec, |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded_full()
+                                                                    .bg(pal.accent)
+                                                                    .text_size(px(9.5))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(pal.accent_fg)
+                                                                    .child("推荐"),
+                                                            )
+                                                        }),
+                                                )
+                                                .when_some(desc, |b, dtxt| {
+                                                    b.child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .line_height(relative(1.45))
+                                                            .text_color(pal.ink_muted)
+                                                            .child(dtxt),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(3.0))
+                                                .flex_shrink_0()
+                                                .child(vec_icon(
+                                                    IconName::ArrowRight,
+                                                    13.0,
+                                                    if is_rec {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.ink_faint
+                                                    },
+                                                )),
+                                        )
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }

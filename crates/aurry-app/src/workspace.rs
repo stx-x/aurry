@@ -5,18 +5,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use aurry_agent::{
-    AgentArtifactPayload, AgentEvent, AgentRuntime, HistoryTurnBrief, infer_chart_spec_from_table,
+    AgentArtifactPayload, AgentEvent, AgentRuntime, AgentSessionState, PythonWorkbenchConfig,
+    infer_chart_spec_from_table, run_workbench_script,
 };
 use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
 use aurry_proto::{
     AirlockDiffReport, AppSettings, AssetClassificationItem, ColumnProfile, ContextualChip,
-    ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, LlmConfig, LlmProviderPreset,
-    LlmProviderSavedProfile, SchemaCompletionItem, SheetPage, SpatialStage, TableRef,
-    TemporalGranularity, ThemePreference, WorkbenchAction,
+    CustomLlmEndpoint, ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, LlmConfig,
+    LlmProviderPreset, LlmProviderSavedProfile, LlmWireFormat, SchemaCompletionItem, SheetPage,
+    SpatialStage, TableRef, TemporalGranularity, ThemePreference, WorkbenchAction,
 };
 use aurry_storage::cn_format::{format_audit_timestamp, format_cn_rows};
-use aurry_storage::{is_supported_tabular_path, quote_ident};
+use aurry_storage::{DuckReadConnections, is_supported_tabular_path, quote_ident};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
@@ -25,17 +27,20 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use moka::sync::Cache;
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent_view::{
     AgentArtifact, AgentExecutionStep, AgentRightTab, AgentSessionRecord, AgentStepTrace,
-    AgentTurnRecord, ArtifactChartMode,
+    AgentTurnRecord, ArtifactChartMode, PendingUserDecision,
 };
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
-    SqlLspCompletionProvider, apply_duckdb_diagnostic, clear_duckdb_diagnostics,
+    PythonLspProvider, SqlLspCompletionProvider, apply_duckdb_diagnostic,
+    apply_ruff_python_diagnostics, clear_duckdb_diagnostics,
 };
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
 use crate::{
@@ -50,6 +55,26 @@ pub(crate) enum ControlSection {
     General,
     Security,
     Assistant,
+}
+
+/// 顶部代码舱双引擎模式（SQL 原生查询 ⇄ Python Workbench 剧本）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CodeChamberMode {
+    #[default]
+    Sql,
+    Python,
+}
+
+/// 本地 Python 编辑器执行回执（零阻塞异步返回后渲染于代码舱底部控制台）
+#[derive(Debug, Clone)]
+pub(crate) struct PythonEditorRunResult {
+    pub(crate) ok: bool,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) summary: String,
+    pub(crate) stdout: String,
+    pub(crate) created_tables: Vec<(String, u64)>,
+    pub(crate) exported_files: Vec<String>,
+    pub(crate) charts_count: usize,
 }
 
 pub struct AurryWorkspace {
@@ -69,6 +94,7 @@ pub struct AurryWorkspace {
 
     /// 全屏沉浸式与悬浮对话流（星轨协同 v2 真流式 Agent Harness + 轻量多会话）
     pub(crate) agent_runtime: Arc<AgentRuntime>,
+    pub(crate) agent_session_state: Arc<Mutex<AgentSessionState>>,
     pub(crate) agent_turns: Vec<AgentTurnRecord>,
     pub(crate) agent_sessions: Vec<AgentSessionRecord>,
     pub(crate) next_agent_session_id: usize,
@@ -118,18 +144,30 @@ pub struct AurryWorkspace {
     pub(crate) copied_flash_cell: Option<(usize, usize)>,
     pub(crate) copied_flash_seq: u64,
 
-    /// 百万行虚拟表格状态
+    /// 千万行 64 位双向虚拟表格状态（零 f32 精度溢出 + moka W-TinyLFU 缓存 + 无锁只读通道）
+    pub(crate) read_pool: Arc<ArcSwap<DuckReadConnections>>,
     pub(crate) col_widths: HashMap<String, f32>,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) selection_anchor: Option<(usize, usize)>,
     pub(crate) selection_focus: Option<(usize, usize)>,
-    pub(crate) sheet_scroll_handle: UniformListScrollHandle,
+    pub(crate) sheet_viewport_top_row: u64,
+    pub(crate) sheet_viewport_sub_px: f32,
+    pub(crate) sheet_viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    pub(crate) sheet_vtrack_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    pub(crate) sheet_vscroll_dragging: Option<f32>,
     pub(crate) sheet_h_scroll_handle: ScrollHandle,
     pub(crate) diff_scroll_handle: UniformListScrollHandle,
     pub(crate) diff_h_scroll_handle: ScrollHandle,
-    pub(crate) sheet_block_cache: HashMap<u64, Arc<Vec<Vec<Option<String>>>>>,
-    pub(crate) loading_blocks: HashSet<u64>,
+    /// 2D 瓦片缓存 `(row_block_idx, col_chunk_idx)` -> `rows × chunk_cols`（200 列宽表仅投影可视 24 列，16× 提速）
+    pub(crate) sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>>,
+    /// 单通道串行最新优先取数器状态（彻底根除多任务抢锁与 512 行断流卡死）
+    pub(crate) sheet_fetch_in_flight: bool,
+    pub(crate) sheet_desired_tiles: Vec<(u64, usize)>,
+    pub(crate) sheet_cached_col_widths: Vec<f32>,
+    pub(crate) sheet_cached_col_widths_epoch: u64,
     pub(crate) sheet_epoch: u64,
+    pub(crate) sheet_fetch_cancel: CancellationToken,
+    pub(crate) action_seq: u64,
 
     /// 偏好页分模块导航、滑块、本机字体选择器、涉密治理中心 v2 与智能助手专业控制面
     pub(crate) control_section: ControlSection,
@@ -150,6 +188,7 @@ pub struct AurryWorkspace {
     pub(crate) font_picker_open: bool,
     pub(crate) vault_label_input: Entity<InputState>,
     pub(crate) vault_password_input: Entity<InputState>,
+    pub(crate) llm_custom_name_input: Entity<InputState>,
     pub(crate) llm_base_url_input: Entity<InputState>,
     pub(crate) llm_model_input: Entity<InputState>,
     pub(crate) llm_api_key_input: Entity<InputState>,
@@ -198,9 +237,13 @@ pub struct AurryWorkspace {
     pub(crate) close_confirm_open: bool,
     pub(crate) allow_immediate_close: Arc<Mutex<bool>>,
 
-    /// 底部常驻单行/多行自适应悬浮指令舱 + SQL 编辑器实体
+    /// 底部常驻单行/多行自适应悬浮指令舱 + SQL/Python 双引擎编辑器实体
     pub(crate) omni_input: Entity<TextareaState>,
+    pub(crate) code_chamber_mode: CodeChamberMode,
     pub(crate) sql_editor: Entity<EditorState>,
+    pub(crate) python_editor: Entity<EditorState>,
+    pub(crate) last_python_output: Option<PythonEditorRunResult>,
+    pub(crate) python_running: bool,
     pub(crate) status_toast: Option<String>,
     pub(crate) toast_seq: u64,
 }
@@ -251,6 +294,16 @@ impl AurryWorkspace {
                 .placeholder("输入常用解密密码")
         });
         let init_llm = snapshot.settings.llm_config.clone();
+        let init_custom_name = init_llm
+            .active_custom_endpoint()
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let llm_custom_name_input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder("自定义接口名称（如：公司内网 Qwen-72B）");
+            st.set_value(init_custom_name, window, cx);
+            st
+        });
         let llm_base_url_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("https://api.deepseek.com/v1");
             st.set_value(init_llm.base_url.clone(), window, cx);
@@ -386,6 +439,32 @@ impl AurryWorkspace {
             }
             st
         });
+
+        let comp_for_py = completion_items_shared.clone();
+        let python_editor = cx.new(|cx| {
+            let mut st = EditorState::new(window, cx)
+                .language("python")
+                .line_number(true)
+                .auto_close(true)
+                .smart_indent(true)
+                .searchable(true);
+            PythonLspProvider::attach(&mut st, comp_for_py);
+            st
+        });
+
+        // 实时 Ruff Python 3.13 语法解析红波浪线诊断（按键即检，亚毫秒零卡顿）
+        cx.subscribe_in(
+            &python_editor,
+            window,
+            |_this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    state.update(cx, |ed, cx| {
+                        apply_ruff_python_diagnostics(ed, cx);
+                    });
+                }
+            },
+        )
+        .detach();
 
         cx.subscribe_in(
             &omni_input,
@@ -819,9 +898,11 @@ impl AurryWorkspace {
             false
         });
 
-        let mut sheet_block_cache = HashMap::new();
+        let read_pool = kernel.lock().read_pool();
+        let sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>> =
+            Cache::builder().max_capacity(256).build();
         if let Some(ref page) = snapshot.sheet_page {
-            sheet_block_cache.insert(0, Arc::new(page.rows.clone()));
+            crate::sheet_view::seed_initial_tiles_into_cache(&sheet_tile_cache, page);
         }
 
         let initial_base = match snapshot.stage {
@@ -844,6 +925,7 @@ impl AurryWorkspace {
             db_menu_open: false,
             base_stage: initial_base,
             agent_runtime: Arc::new(AgentRuntime::new()),
+            agent_session_state: Arc::new(Mutex::new(AgentSessionState::new())),
             agent_turns: Vec::new(),
             agent_sessions: Vec::new(),
             next_agent_session_id: 1,
@@ -854,7 +936,7 @@ impl AurryWorkspace {
             agent_thinking_expanded: HashSet::new(),
             agent_right_tab: AgentRightTab::ContextLens,
             agent_right_pane_open: true,
-            agent_chart_mode: ArtifactChartMode::Bar,
+            agent_chart_mode: ArtifactChartMode::Auto,
             agent_resizable_state,
             agent_scroll_handle: ScrollHandle::new(),
             agent_auto_follow: true,
@@ -879,17 +961,27 @@ impl AurryWorkspace {
             profile_temporal_granularity: TemporalGranularity::Auto,
             copied_flash_cell: None,
             copied_flash_seq: 0,
+            read_pool,
             col_widths: HashMap::new(),
             resizing_col: None,
             selection_anchor: None,
             selection_focus: None,
-            sheet_scroll_handle: UniformListScrollHandle::new(),
+            sheet_viewport_top_row: 0,
+            sheet_viewport_sub_px: 0.0,
+            sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
+            sheet_vtrack_bounds: Arc::new(Mutex::new(Bounds::default())),
+            sheet_vscroll_dragging: None,
             sheet_h_scroll_handle: ScrollHandle::new(),
             diff_scroll_handle: UniformListScrollHandle::new(),
             diff_h_scroll_handle: ScrollHandle::new(),
-            sheet_block_cache,
-            loading_blocks: HashSet::new(),
+            sheet_tile_cache,
+            sheet_fetch_in_flight: false,
+            sheet_desired_tiles: Vec::new(),
+            sheet_cached_col_widths: Vec::new(),
+            sheet_cached_col_widths_epoch: 0,
             sheet_epoch: 1,
+            sheet_fetch_cancel: CancellationToken::new(),
+            action_seq: 0,
             control_section: ControlSection::General,
             security_subtab: SecuritySubTab::Overview,
             asset_radar_items: Vec::new(),
@@ -908,6 +1000,7 @@ impl AurryWorkspace {
             font_picker_open: false,
             vault_label_input,
             vault_password_input,
+            llm_custom_name_input,
             llm_base_url_input,
             llm_model_input,
             llm_api_key_input,
@@ -947,7 +1040,11 @@ impl AurryWorkspace {
             close_confirm_open: false,
             allow_immediate_close,
             omni_input,
+            code_chamber_mode: CodeChamberMode::Sql,
             sql_editor,
+            python_editor,
+            last_python_output: None,
+            python_running: false,
             status_toast,
             toast_seq: 0,
         }
@@ -1167,12 +1264,100 @@ impl AurryWorkspace {
                 | WorkbenchAction::FocusTable { .. }
         );
 
+        let is_heavy_async = matches!(
+            action,
+            WorkbenchAction::FocusTable { .. }
+                | WorkbenchAction::ExecuteSheetSql { .. }
+                | WorkbenchAction::SortByColumn { .. }
+                | WorkbenchAction::ToggleColumnSort { .. }
+                | WorkbenchAction::SetColumnFilter { .. }
+                | WorkbenchAction::ClearColumnFilters
+                | WorkbenchAction::ResetSheetToBaseTable
+                | WorkbenchAction::OpenUserDatabase { .. }
+                | WorkbenchAction::SaveMemoryToUserDatabase { .. }
+                | WorkbenchAction::CommitPendingMutation
+                | WorkbenchAction::MaterializePendingMutationAsTable { .. }
+                | WorkbenchAction::UndoLastMutation
+                | WorkbenchAction::CommitImportSession
+                | WorkbenchAction::StageImportFiles { .. }
+                | WorkbenchAction::ExportQueryResult { .. }
+                | WorkbenchAction::ExportTablesToWorkbook { .. }
+                | WorkbenchAction::ExportQueriesToWorkbook { .. }
+                | WorkbenchAction::ExportTablesToDirectory { .. }
+                | WorkbenchAction::PromoteShadowTable { .. }
+                | WorkbenchAction::DiscardShadowSchema
+                | WorkbenchAction::SeedSampleAuditWorkspace
+        );
+
+        self.action_seq = self.action_seq.wrapping_add(1);
+        let seq = self.action_seq;
+
+        if is_heavy_async {
+            let kernel = self.kernel.clone();
+            let actor_owned = actor.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut k = kernel.lock();
+                        k.dispatch(action, &actor_owned)?;
+                        let snap = k.snapshot()?;
+                        let pool = k.read_pool();
+                        Ok::<_, anyhow::Error>((snap, pool))
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.action_seq != seq {
+                        return;
+                    }
+                    this.finish_apply_action(
+                        res,
+                        resets_scroll,
+                        clears_profile,
+                        clears_ai_suggest_cache,
+                        triggers_ai_suggest,
+                        updates_completions,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+
         let res = {
             let mut k = self.kernel.lock();
-            k.dispatch(action, actor).and_then(|_| k.snapshot())
+            k.dispatch(action, actor)
+                .and_then(|_| Ok((k.snapshot()?, k.read_pool())))
         };
+        self.finish_apply_action(
+            res,
+            resets_scroll,
+            clears_profile,
+            clears_ai_suggest_cache,
+            triggers_ai_suggest,
+            updates_completions,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_apply_action(
+        &mut self,
+        res: anyhow::Result<(WorkbenchSnapshot, Arc<ArcSwap<DuckReadConnections>>)>,
+        resets_scroll: bool,
+        clears_profile: bool,
+        clears_ai_suggest_cache: bool,
+        triggers_ai_suggest: bool,
+        updates_completions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match res {
-            Ok(next_snap) => {
+            Ok((next_snap, next_pool)) => {
+                self.read_pool = next_pool;
                 let theme_dirty = next_snap.settings.theme != self.snapshot.settings.theme
                     || (next_snap.settings.ui_font_size - self.snapshot.settings.ui_font_size)
                         .abs()
@@ -1212,15 +1397,7 @@ impl AurryWorkspace {
                 }
 
                 if resets_scroll {
-                    self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
-                    self.sheet_block_cache.clear();
-                    self.loading_blocks.clear();
-                    if let Some(ref page) = next_snap.sheet_page {
-                        self.sheet_block_cache
-                            .insert(0, Arc::new(page.rows.clone()));
-                    }
-                    self.sheet_scroll_handle
-                        .scroll_to_item(0, ScrollStrategy::Top);
+                    self.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
                 }
 
                 if let Some(ref preview) = next_snap.pending_mutation {
@@ -1534,12 +1711,13 @@ impl AurryWorkspace {
         cx.notify();
     }
 
-    /// 悬浮指令舱 ⇄ 全屏沉浸对话切换（退出永远回到稳定业务基准页，绝不卡死在设置页）
+    /// 悬浮指令舱 ⇄ 全屏沉浸对话切换（进入或退出沉浸空间均自动收起悬浮回复卡，回到纯净业务画布）
     pub(crate) fn toggle_immersive_agent_mode(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.agent_floating_bubble_open = false;
         if self.snapshot.stage == SpatialStage::AgentSpace {
             let target = self.safe_base_stage();
             self.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
@@ -1622,6 +1800,226 @@ impl AurryWorkspace {
         }
         self.airlock_sim_entities = guard.collect_secret_entity_values(500);
         drop(guard);
+        cx.notify();
+    }
+
+    /// 统一运行当前激活的代码舱（SQL 模式跑 DuckDB，Python 模式跑内置 RustPython Workbench 沙箱）
+    pub(crate) fn run_active_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.code_chamber_mode {
+            CodeChamberMode::Sql => self.run_sql_editor_contents(window, cx),
+            CodeChamberMode::Python => self.run_python_editor_contents(window, cx),
+        }
+    }
+
+    /// 统一注释快捷键（SQL 用 `-- `，Python 用 `# `）
+    pub(crate) fn toggle_active_editor_comments(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.code_chamber_mode {
+            CodeChamberMode::Sql => self.toggle_sql_line_comments(window, cx),
+            CodeChamberMode::Python => self.toggle_python_line_comments(window, cx),
+        }
+    }
+
+    /// 在后台线程运行本地 Python Workbench 剧本（零 UI 阻塞，保留 L2 物理防误删护栏，完成后同步刷新工作台）
+    pub(crate) fn run_python_editor_contents(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.python_running {
+            self.show_ephemeral_toast("Python 剧本正在运行中，请稍候…", cx);
+            return;
+        }
+        let code = {
+            let ed = self.python_editor.read(cx);
+            let sel = ed.selected_text().to_string();
+            if !sel.trim().is_empty() {
+                sel
+            } else {
+                ed.value().to_string()
+            }
+        };
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            self.show_ephemeral_toast("Python 编辑器内容为空", cx);
+            return;
+        }
+
+        self.python_running = true;
+        cx.notify();
+
+        let kernel = Arc::clone(&self.kernel);
+        let cfg = PythonWorkbenchConfig {
+            posture: aurry_proto::SecurityPosture::TrustedIntranet,
+            approval_mode: aurry_proto::ToolApprovalMode::Standard,
+            local_trusted_context: true,
+            timeout_secs: 45,
+            max_bridge_calls: 256,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("aurry-local-py-editor".into())
+            .spawn(move || {
+                let res = run_workbench_script(&trimmed, kernel, cfg);
+                let _ = tx.send(res);
+            });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.python_running = false;
+                            match res {
+                                Ok(out) => {
+                                    let mut parts = vec![format!("{} 项动作", out.actions.len())];
+                                    if !out.created_tables.is_empty() {
+                                        parts.push(format!("新表 {} 张", out.created_tables.len()));
+                                    }
+                                    if !out.charts.is_empty() {
+                                        parts.push(format!("图表 {} 张", out.charts.len()));
+                                    }
+                                    if !out.exported_files.is_empty() {
+                                        parts.push(format!("导出 {} 份", out.exported_files.len()));
+                                    }
+                                    if out.pending_l2_approval.is_some() {
+                                        parts.push("已生成 L2 修改预演待确认".into());
+                                    }
+                                    let summary = parts.join(" · ");
+                                    let combined_stdout = match out.summary_markdown {
+                                        Some(sm) if !out.stdout_log.is_empty() => {
+                                            format!("{}\n\n{}", sm, out.stdout_log)
+                                        }
+                                        Some(sm) => sm,
+                                        None => out.stdout_log,
+                                    };
+                                    let toast = format!(
+                                        "Python 剧本完成（{}ms · {}）",
+                                        out.elapsed_ms, summary
+                                    );
+                                    this.last_python_output = Some(PythonEditorRunResult {
+                                        ok: true,
+                                        elapsed_ms: out.elapsed_ms,
+                                        summary,
+                                        stdout: combined_stdout,
+                                        created_tables: out.created_tables,
+                                        exported_files: out.exported_files,
+                                        charts_count: out.charts.len(),
+                                    });
+                                    if out.snapshot_mutated {
+                                        let snap_res = { this.kernel.lock().snapshot() };
+                                        if let Ok(snap) = snap_res {
+                                            *this.completion_items_shared.lock() =
+                                                snap.completions.clone();
+                                            this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
+                                            this.snapshot = snap;
+                                        }
+                                    }
+                                    this.show_ephemeral_toast(toast, cx);
+                                }
+                                Err(e) => {
+                                    let msg = format!("{}", e);
+                                    this.last_python_output = Some(PythonEditorRunResult {
+                                        ok: false,
+                                        elapsed_ms: 0,
+                                        summary: "执行报错".into(),
+                                        stdout: msg,
+                                        created_tables: Vec::new(),
+                                        exported_files: Vec::new(),
+                                        charts_count: 0,
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(24))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.python_running = false;
+                            this.last_python_output = Some(PythonEditorRunResult {
+                                ok: false,
+                                elapsed_ms: 0,
+                                summary: "沙箱线程异常退出".into(),
+                                stdout: "Python 沙箱通道意外中断".into(),
+                                created_tables: Vec::new(),
+                                exported_files: Vec::new(),
+                                charts_count: 0,
+                            });
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_python_line_comments(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.python_editor.update(cx, |ed, cx| {
+            let text = ed.value().to_string();
+            let sel = ed.selected_range();
+            let len = text.len();
+            let start_b = sel.start.min(len);
+            let end_b = sel.end.min(len);
+
+            let line_start = text[..start_b].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let line_end = if end_b > start_b && text.as_bytes().get(end_b - 1) == Some(&b'\n') {
+                end_b - 1
+            } else {
+                text[end_b..]
+                    .find('\n')
+                    .map(|rel| end_b + rel)
+                    .unwrap_or(len)
+            };
+
+            let slice = &text[line_start..line_end];
+            let lines: Vec<&str> = slice.split('\n').collect();
+            let non_empty_all_commented = lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.trim_start().starts_with('#'));
+
+            let toggled: Vec<String> = lines
+                .iter()
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        (*line).to_string()
+                    } else if non_empty_all_commented {
+                        let indent_len = line.len() - line.trim_start().len();
+                        let indent = &line[..indent_len];
+                        let rest = &line[indent_len..];
+                        let stripped = rest
+                            .strip_prefix("# ")
+                            .or_else(|| rest.strip_prefix('#'))
+                            .unwrap_or(rest);
+                        format!("{}{}", indent, stripped)
+                    } else {
+                        format!("# {}", line)
+                    }
+                })
+                .collect();
+
+            let replacement = toggled.join("\n");
+            let next_full = format!("{}{}{}", &text[..line_start], replacement, &text[line_end..]);
+            let next_sel_end = line_start + replacement.len();
+            ed.set_value(next_full, window, cx);
+            ed.set_selected_range(line_start..next_sel_end, cx);
+            ed.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1758,19 +2156,13 @@ impl AurryWorkspace {
         };
         match res {
             Ok(next_snap) => {
-                self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
-                self.sheet_block_cache.clear();
-                self.loading_blocks.clear();
+                self.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
                 if let Some(ref page) = next_snap.sheet_page {
-                    self.sheet_block_cache
-                        .insert(0, Arc::new(page.rows.clone()));
                     let sql_copy = page.sql.clone();
                     self.sql_editor.update(cx, |ed, cx| {
                         ed.set_value(sql_copy, window, cx);
                     });
                 }
-                self.sheet_scroll_handle
-                    .scroll_to_item(0, ScrollStrategy::Top);
                 self.snapshot = next_snap;
                 self.open_filter_column = None;
                 self.filter_error_msg = None;
@@ -2025,9 +2417,59 @@ impl AurryWorkspace {
         .detach();
     }
 
-    /// 偏好页一键切换模型预设：
-    /// - 点击当前已选供应商时不做任何重置，绝不覆盖用户自定义模型名或端点
-    /// - 切换不同供应商时自动记忆原供应商的自定义端点与模型，并优先恢复目标供应商的历史配置
+    /// 将当前输入框中正在编辑的名称/端点/模型写回 `cfg` 对应槽位（内置预设或自定义接口）
+    fn stash_active_llm_inputs_into(&self, cfg: &mut LlmConfig, cx: &Context<Self>) {
+        let cur_url = self.llm_base_url_input.read(cx).value().trim().to_string();
+        let cur_model = self.llm_model_input.read(cx).value().trim().to_string();
+        if let Some(active_id) = cfg.active_custom_endpoint_id.clone() {
+            let cur_name = self
+                .llm_custom_name_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if let Some(ep) = cfg.custom_endpoints.iter_mut().find(|e| e.id == active_id) {
+                if !cur_name.is_empty() {
+                    ep.name = cur_name;
+                }
+                if !cur_url.is_empty() {
+                    ep.base_url = cur_url.clone();
+                }
+                if !cur_model.is_empty() {
+                    ep.model = cur_model.clone();
+                }
+            }
+            if !cur_url.is_empty() {
+                cfg.base_url = cur_url;
+            }
+            if !cur_model.is_empty() {
+                cfg.model = cur_model;
+            }
+        } else {
+            let prev_key = cfg.provider.key().to_string();
+            let saved_prev_url = if cur_url.is_empty() {
+                cfg.base_url.clone()
+            } else {
+                cur_url
+            };
+            let saved_prev_model = if cur_model.is_empty() {
+                cfg.model.clone()
+            } else {
+                cur_model
+            };
+            if !saved_prev_url.is_empty() || !saved_prev_model.is_empty() {
+                cfg.provider_profiles.insert(
+                    prev_key,
+                    LlmProviderSavedProfile {
+                        base_url: saved_prev_url,
+                        model: saved_prev_model,
+                    },
+                );
+            }
+        }
+    }
+
+    /// 偏好页一键切换内置模型预设（切换不同供应商时自动记忆当前自定义或内置配置）
     pub(crate) fn select_llm_preset(
         &mut self,
         preset: LlmProviderPreset,
@@ -2035,34 +2477,12 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         let mut cfg = self.snapshot.settings.llm_config.clone();
-        if cfg.provider == preset {
+        if cfg.active_custom_endpoint_id.is_none() && cfg.provider == preset {
             return;
         }
-        // 先妥善记忆当前供应商正在编辑的端点与模型名，避免切走再切回时丢失
-        let prev_key = cfg.provider.key().to_string();
-        let cur_url = self.llm_base_url_input.read(cx).value().trim().to_string();
-        let cur_model = self.llm_model_input.read(cx).value().trim().to_string();
-        let saved_prev_url = if cur_url.is_empty() {
-            cfg.base_url.clone()
-        } else {
-            cur_url
-        };
-        let saved_prev_model = if cur_model.is_empty() {
-            cfg.model.clone()
-        } else {
-            cur_model
-        };
-        if !saved_prev_url.is_empty() || !saved_prev_model.is_empty() {
-            cfg.provider_profiles.insert(
-                prev_key,
-                LlmProviderSavedProfile {
-                    base_url: saved_prev_url,
-                    model: saved_prev_model,
-                },
-            );
-        }
+        self.stash_active_llm_inputs_into(&mut cfg, cx);
 
-        // 切换到目标供应商：优先读取该供应商曾保存过的端点与模型，仅首次使用时填充预设默认
+        cfg.active_custom_endpoint_id = None;
         cfg.provider = preset;
         if let Some(remembered) = cfg.provider_profiles.get(preset.key()).cloned() {
             cfg.base_url = if remembered.base_url.trim().is_empty() {
@@ -2081,6 +2501,8 @@ impl AurryWorkspace {
         }
         let url_copy = cfg.base_url.clone();
         let model_copy = cfg.model.clone();
+        self.llm_custom_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.llm_base_url_input
             .update(cx, |s, cx| s.set_value(url_copy, window, cx));
         self.llm_model_input
@@ -2099,6 +2521,192 @@ impl AurryWorkspace {
         );
     }
 
+    /// 新增自定义名称大模型接口（支持不限个数，独立端点/模型/协议/钥匙串密钥）
+    pub(crate) fn add_custom_llm_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        self.stash_active_llm_inputs_into(&mut cfg, cx);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let next_idx = cfg.custom_endpoints.len() + 1;
+        let new_ep = CustomLlmEndpoint {
+            id: format!("ep_{}_{}", now_ms, next_idx),
+            name: format!("自定义接口 {}", next_idx),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            wire_format: LlmWireFormat::OpenAiCompat,
+        };
+        let ep_id = new_ep.id.clone();
+        let ep_name = new_ep.name.clone();
+        let ep_url = new_ep.base_url.clone();
+        let ep_model = new_ep.model.clone();
+
+        cfg.custom_endpoints.push(new_ep);
+        cfg.active_custom_endpoint_id = Some(ep_id);
+        cfg.provider = LlmProviderPreset::CustomOpenAi;
+        cfg.base_url = ep_url.clone();
+        cfg.model = ep_model.clone();
+
+        self.llm_custom_name_input.update(cx, |s, cx| {
+            s.set_value(ep_name, window, cx);
+            s.focus(window, cx);
+        });
+        self.llm_base_url_input
+            .update(cx, |s, cx| s.set_value(ep_url, window, cx));
+        self.llm_model_input
+            .update(cx, |s, cx| s.set_value(ep_model, window, cx));
+        self.llm_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.llm_test_status = None;
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast("已新增自定义大模型接口，请填写名称、端点与模型后保存", cx);
+    }
+
+    /// 切换至指定的自定义名称大模型接口
+    pub(crate) fn select_custom_llm_endpoint(
+        &mut self,
+        endpoint_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        if cfg.active_custom_endpoint_id.as_deref() == Some(endpoint_id.as_str()) {
+            return;
+        }
+        self.stash_active_llm_inputs_into(&mut cfg, cx);
+        let Some(ep) = cfg
+            .custom_endpoints
+            .iter()
+            .find(|e| e.id == endpoint_id)
+            .cloned()
+        else {
+            return;
+        };
+        cfg.active_custom_endpoint_id = Some(ep.id);
+        cfg.provider = LlmProviderPreset::CustomOpenAi;
+        cfg.base_url = ep.base_url.clone();
+        cfg.model = ep.model.clone();
+
+        self.llm_custom_name_input
+            .update(cx, |s, cx| s.set_value(ep.name, window, cx));
+        self.llm_base_url_input
+            .update(cx, |s, cx| s.set_value(ep.base_url, window, cx));
+        self.llm_model_input
+            .update(cx, |s, cx| s.set_value(ep.model, window, cx));
+        self.llm_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.llm_test_status = None;
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+    }
+
+    /// 切换当前自定义接口的线缆协议（OpenAI 兼容 / Anthropic / Gemini）
+    pub(crate) fn set_active_custom_wire_format(
+        &mut self,
+        fmt: LlmWireFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        self.stash_active_llm_inputs_into(&mut cfg, cx);
+        let Some(active_id) = cfg.active_custom_endpoint_id.clone() else {
+            return;
+        };
+        if let Some(ep) = cfg.custom_endpoints.iter_mut().find(|e| e.id == active_id) {
+            ep.wire_format = fmt;
+        }
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+    }
+
+    /// 删除指定自定义大模型接口并清理其专属钥匙串密钥
+    pub(crate) fn delete_custom_llm_endpoint(
+        &mut self,
+        endpoint_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.snapshot.settings.llm_config.clone();
+        let removed_name = cfg
+            .custom_endpoints
+            .iter()
+            .find(|e| e.id == endpoint_id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "自定义接口".into());
+        cfg.custom_endpoints.retain(|e| e.id != endpoint_id);
+
+        let clear_key = format!("custom:{}", endpoint_id);
+        self.apply_action(
+            WorkbenchAction::ClearLlmApiKey {
+                provider_key: clear_key,
+            },
+            "用户",
+            window,
+            cx,
+        );
+
+        if cfg.active_custom_endpoint_id.as_deref() == Some(endpoint_id.as_str()) {
+            if let Some(next_ep) = cfg.custom_endpoints.last().cloned() {
+                cfg.active_custom_endpoint_id = Some(next_ep.id);
+                cfg.provider = LlmProviderPreset::CustomOpenAi;
+                cfg.base_url = next_ep.base_url.clone();
+                cfg.model = next_ep.model.clone();
+                self.llm_custom_name_input
+                    .update(cx, |s, cx| s.set_value(next_ep.name, window, cx));
+            } else {
+                cfg.active_custom_endpoint_id = None;
+                cfg.provider = LlmProviderPreset::DeepSeek;
+                cfg.base_url = LlmProviderPreset::DeepSeek.default_base_url().to_string();
+                cfg.model = LlmProviderPreset::DeepSeek.default_model().to_string();
+                self.llm_custom_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            let u = cfg.base_url.clone();
+            let m = cfg.model.clone();
+            self.llm_base_url_input
+                .update(cx, |s, cx| s.set_value(u, window, cx));
+            self.llm_model_input
+                .update(cx, |s, cx| s.set_value(m, window, cx));
+            self.llm_api_key_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+
+        self.apply_action(
+            WorkbenchAction::UpdateLlmConfig {
+                config: cfg,
+                api_key: None,
+            },
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast(format!("已删除自定义接口「{}」", removed_name), cx);
+    }
+
     /// 显式按需将当前供应商的端点与模型名恢复为官方默认推荐值
     pub(crate) fn reset_current_llm_preset_defaults(
         &mut self,
@@ -2106,6 +2714,9 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         let mut cfg = self.snapshot.settings.llm_config.clone();
+        if cfg.active_custom_endpoint_id.is_some() {
+            return;
+        }
         let preset = cfg.provider;
         cfg.base_url = preset.default_base_url().to_string();
         cfg.model = preset.default_model().to_string();
@@ -2128,29 +2739,45 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("已恢复当前供应商默认端点与推荐模型", cx);
     }
 
-    /// 偏好页保存当前模型连接配置与可选新 API Key
+    /// 偏好页保存当前模型连接配置与可选新 API Key（同时支持内置预设与自定义名称接口）
     pub(crate) fn save_llm_config_from_inputs(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut cfg: LlmConfig = self.snapshot.settings.llm_config.clone();
+        let name_val = self
+            .llm_custom_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let url_val = self.llm_base_url_input.read(cx).value().trim().to_string();
         let model_val = self.llm_model_input.read(cx).value().trim().to_string();
         let raw_key = self.llm_api_key_input.read(cx).value().trim().to_string();
         if !url_val.is_empty() {
-            cfg.base_url = url_val;
+            cfg.base_url = url_val.clone();
         }
         if !model_val.is_empty() {
-            cfg.model = model_val;
+            cfg.model = model_val.clone();
         }
-        cfg.provider_profiles.insert(
-            cfg.provider.key().to_string(),
-            LlmProviderSavedProfile {
-                base_url: cfg.base_url.clone(),
-                model: cfg.model.clone(),
-            },
-        );
+        if let Some(active_id) = cfg.active_custom_endpoint_id.clone() {
+            if let Some(ep) = cfg.custom_endpoints.iter_mut().find(|e| e.id == active_id) {
+                if !name_val.is_empty() {
+                    ep.name = name_val;
+                }
+                ep.base_url = cfg.base_url.clone();
+                ep.model = cfg.model.clone();
+            }
+        } else {
+            cfg.provider_profiles.insert(
+                cfg.provider.key().to_string(),
+                LlmProviderSavedProfile {
+                    base_url: cfg.base_url.clone(),
+                    model: cfg.model.clone(),
+                },
+            );
+        }
         let key_opt = if raw_key.is_empty() {
             None
         } else {
@@ -2248,15 +2875,22 @@ impl AurryWorkspace {
             let sid = self.next_agent_session_id;
             self.next_agent_session_id = self.next_agent_session_id.wrapping_add(1);
             let turns = std::mem::take(&mut self.agent_turns);
+            let prev_state = std::mem::replace(
+                &mut self.agent_session_state,
+                Arc::new(Mutex::new(AgentSessionState::new())),
+            );
             self.agent_sessions.push(AgentSessionRecord {
                 id: sid,
                 title,
                 updated_label,
                 turns,
+                session_state: prev_state,
             });
             if self.agent_sessions.len() > 24 {
                 self.agent_sessions.remove(0);
             }
+        } else {
+            self.agent_session_state = Arc::new(Mutex::new(AgentSessionState::new()));
         }
         self.selected_agent_turn = None;
         self.agent_thinking_expanded.clear();
@@ -2357,9 +2991,11 @@ impl AurryWorkspace {
         if trimmed.is_empty() {
             return;
         }
+        self.code_chamber_mode = CodeChamberMode::Sql;
         self.sql_pane_open = true;
         self.sql_editor.update(cx, |ed, cx| {
             ed.set_value(trimmed.clone(), window, cx);
+            ed.focus(window, cx);
         });
         self.apply_action(
             WorkbenchAction::SwitchStage(SpatialStage::Sheet),
@@ -2368,6 +3004,296 @@ impl AurryWorkspace {
             cx,
         );
         self.show_ephemeral_toast("已载入 SQL 至工作台编辑器（⌘↵ / Ctrl+Enter 即可复现运行）", cx);
+    }
+
+    /// 将任意步骤或 Markdown 代码块中的 Python 剧本一键载入本地 Python 编辑器并切至数据表视图微调复跑
+    pub(crate) fn load_python_into_editor_and_open(
+        &mut self,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = script.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.code_chamber_mode = CodeChamberMode::Python;
+        self.sql_pane_open = true;
+        self.python_editor.update(cx, |ed, cx| {
+            ed.set_value(trimmed.clone(), window, cx);
+            ed.focus(window, cx);
+        });
+        self.apply_action(
+            WorkbenchAction::SwitchStage(SpatialStage::Sheet),
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast("已载入 Python 剧本至代码舱（⌘↵ / Ctrl+Enter 零 Token 本地复跑）", cx);
+    }
+
+    /// 将任意已验证的 Python 剧本一键固化为 0 Token 本地可复跑配方（`/配方名`）
+    pub(crate) fn save_python_script_as_recipe(
+        &mut self,
+        suggested_title: &str,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = script.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean_name: String = suggested_title
+            .trim()
+            .trim_start_matches("Python 剧本 · ")
+            .trim_start_matches("Python Workbench · ")
+            .trim_start_matches("RustPython 离线清洗 → ")
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '/')
+            .take(14)
+            .collect();
+        let trigger = if clean_name.is_empty() {
+            "/本地脚本配方".to_string()
+        } else {
+            format!("/{}", clean_name)
+        };
+        let desc = if suggested_title.trim().is_empty() {
+            "0 Token 本地可复跑 Python 配方".to_string()
+        } else {
+            format!("0 Token 配方 · {}", suggested_title.trim())
+        };
+        self.apply_action(
+            WorkbenchAction::SavePythonRecipe {
+                trigger: trigger.clone(),
+                description: desc,
+                script: trimmed,
+            },
+            "用户",
+            window,
+            cx,
+        );
+        self.show_ephemeral_toast(
+            format!("已固化为 0 Token 配方 {}，底部指令栏输入即可零成本复跑", trigger),
+            cx,
+        );
+    }
+
+    /// 0 Token 本地确定性复跑已固化的 Python 配方（零网络出境、毫秒执行、产物与图表完整沉淀进星轨记录）
+    pub(crate) fn execute_python_recipe_directly(
+        &mut self,
+        trigger: String,
+        description: String,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (clock_lbl, _) = format_audit_timestamp(now_sec);
+        let focused_tbl_lbl = self
+            .snapshot
+            .focused_table
+            .as_ref()
+            .map(|t| t.name.clone());
+
+        let turn_id = self.agent_turns.len() + 1;
+        let turn_idx = self.agent_turns.len();
+        self.agent_turns.push(AgentTurnRecord {
+            id: turn_id,
+            prompt: format!("{}（0 Token 本地配方）", trigger),
+            timestamp_label: clock_lbl,
+            focused_table_label: focused_tbl_lbl,
+            thinking: String::new(),
+            response: format!("正在本地 RustPython 沙箱中 0 Token 复跑配方 **{}**…", trigger),
+            is_streaming: true,
+            error: None,
+            traces: vec![AgentStepTrace::running(
+                format!("配方 · {}", trigger),
+                description.clone(),
+            )],
+            execution_steps: vec![AgentExecutionStep {
+                step_no: 1,
+                tool_name: "run_python_workbench".into(),
+                label: format!("0 Token 配方 · {}", trigger),
+                risk: aurry_proto::ToolRiskLevel::L1Reversible,
+                ok: true,
+                is_running: true,
+                detail: "本地沙箱执行中…".into(),
+                elapsed_ms: None,
+                input_code: Some(script.clone()),
+                artifact: None,
+                charts: Vec::new(),
+            }],
+            artifact: None,
+            chart: None,
+            context_lens: None,
+            airlock_diff: None,
+            tweaks: Vec::new(),
+            pending_l2: None,
+            pending_decision: None,
+            airlock_badge: None,
+        });
+        self.selected_agent_turn = Some(turn_idx);
+        if self.snapshot.stage != SpatialStage::AgentSpace {
+            self.agent_floating_bubble_open = true;
+        }
+        cx.notify();
+
+        let kernel = Arc::clone(&self.kernel);
+        let script_bg = script.clone();
+        let cfg = PythonWorkbenchConfig {
+            posture: aurry_proto::SecurityPosture::TrustedIntranet,
+            approval_mode: self.snapshot.settings.llm_config.tool_approval_mode,
+            local_trusted_context: true,
+            timeout_secs: 45,
+            max_bridge_calls: 256,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("aurry-py-recipe-runner".into())
+            .spawn(move || {
+                let res = run_workbench_script(&script_bg, kernel, cfg);
+                let _ = tx.send(res);
+            });
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update_in(cx, |this, _window, cx| {
+                            match res {
+                                Ok(out) => {
+                                    let action_summaries: Vec<String> = out
+                                        .actions
+                                        .iter()
+                                        .map(|a| format!("[{}] {}", a.op, a.summary))
+                                        .collect();
+                                    let mut reply_lines = vec![format!(
+                                        "已完成 0 Token 本地配方 **{}**（耗时 **{}ms**，共 {} 项桥接动作）。",
+                                        trigger,
+                                        out.elapsed_ms,
+                                        out.actions.len()
+                                    )];
+                                    if !out.created_tables.is_empty() {
+                                        let tbls = out
+                                            .created_tables
+                                            .iter()
+                                            .map(|(n, r)| format!("`{}`（{}）", n, format_cn_rows(*r)))
+                                            .collect::<Vec<_>>()
+                                            .join("、");
+                                        reply_lines.push(format!("- **物化新表**：{}", tbls));
+                                    }
+                                    if !out.exported_files.is_empty() {
+                                        reply_lines.push(format!(
+                                            "- **导出交付**：{}",
+                                            out.exported_files.join("、")
+                                        ));
+                                    }
+                                    if !out.charts.is_empty() {
+                                        reply_lines.push(format!(
+                                            "- **生成图表**：{} 张（已在右侧过程面板渲染）",
+                                            out.charts.len()
+                                        ));
+                                    }
+                                    if let Some(ref sm) = out.summary_markdown {
+                                        reply_lines.push(String::new());
+                                        reply_lines.push(sm.clone());
+                                    }
+                                    if !out.stdout_log.trim().is_empty() {
+                                        reply_lines.push(format!(
+                                            "\n```text\n{}\n```",
+                                            out.stdout_log.trim()
+                                        ));
+                                    }
+
+                                    let art = AgentArtifact::PythonWorkbenchResult {
+                                        title: trigger.clone(),
+                                        script: script.clone(),
+                                        action_summaries,
+                                        created_tables: out.created_tables,
+                                        exported_files: out.exported_files,
+                                        headers: out.preview_headers,
+                                        sample_rows: out.preview_rows,
+                                        total_rows: out.preview_total_rows,
+                                        stdout_log: out.stdout_log,
+                                        tainted_secret_columns: out.tainted_secret_columns,
+                                        elapsed_ms: out.elapsed_ms,
+                                    };
+                                    let last_chart = out.charts.last().cloned();
+                                    if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                        t.is_streaming = false;
+                                        t.response = reply_lines.join("\n");
+                                        t.traces = vec![AgentStepTrace::done_tool(
+                                            format!("0 Token 配方 · {}", trigger),
+                                            format!("{} 项动作 · {}ms", out.actions.len(), out.elapsed_ms),
+                                            aurry_proto::ToolRiskLevel::L1Reversible,
+                                            out.elapsed_ms,
+                                        )];
+                                        if let Some(st) = t.execution_steps.first_mut() {
+                                            st.is_running = false;
+                                            st.ok = true;
+                                            st.elapsed_ms = Some(out.elapsed_ms);
+                                            st.detail = format!(
+                                                "0 Token 复跑成功 · {} 项动作",
+                                                out.actions.len()
+                                            );
+                                            st.artifact = Some(art.clone());
+                                            st.charts = out.charts;
+                                        }
+                                        t.artifact = Some(art);
+                                        t.chart = last_chart;
+                                        t.pending_l2 = out.pending_l2_approval;
+                                    }
+                                    this.agent_right_tab = AgentRightTab::Artifacts;
+                                    if out.snapshot_mutated {
+                                        let snap_res = { this.kernel.lock().snapshot() };
+                                        if let Ok(snap) = snap_res {
+                                            *this.completion_items_shared.lock() =
+                                                snap.completions.clone();
+                                            this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
+                                            this.snapshot = snap;
+                                        }
+                                    }
+                                    this.show_ephemeral_toast(
+                                        format!("0 Token 配方 {} 复跑完成（{}ms）", trigger, out.elapsed_ms),
+                                        cx,
+                                    );
+                                }
+                                Err(e) => {
+                                    let msg = format!("{}", e);
+                                    if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                        t.is_streaming = false;
+                                        t.error = Some(msg.clone());
+                                        t.response = format!("配方 **{}** 本地复跑出错：{}", trigger, msg);
+                                        t.traces = vec![AgentStepTrace::error(
+                                            format!("0 Token 配方 · {}", trigger),
+                                            msg.clone(),
+                                        )];
+                                        if let Some(st) = t.execution_steps.first_mut() {
+                                            st.is_running = false;
+                                            st.ok = false;
+                                            st.detail = msg;
+                                        }
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(24))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
     }
 
     /// 无损切换至悬浮会话清单中的指定历史星轨
@@ -2399,12 +3325,19 @@ impl AurryWorkspace {
             let sid = self.next_agent_session_id;
             self.next_agent_session_id = self.next_agent_session_id.wrapping_add(1);
             let prev_turns = std::mem::take(&mut self.agent_turns);
+            let prev_state = std::mem::replace(
+                &mut self.agent_session_state,
+                target.session_state.clone(),
+            );
             self.agent_sessions.push(AgentSessionRecord {
                 id: sid,
                 title,
                 updated_label,
                 turns: prev_turns,
+                session_state: prev_state,
             });
+        } else {
+            self.agent_session_state = target.session_state;
         }
         self.agent_turns = target.turns;
         self.selected_agent_turn = self.agent_turns.len().checked_sub(1);
@@ -2417,10 +3350,30 @@ impl AurryWorkspace {
         cx.notify();
     }
 
-    /// 随时毫秒级中止正在流式输出的 Agent 推理
+    /// 响应 `ask_user` 挂起决策卡片：记录已选方案并通过 oneshot 频道瞬间唤醒后台 Agent
+    pub(crate) fn answer_pending_user_decision(
+        &mut self,
+        turn_idx: usize,
+        choice: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(turn) = self.agent_turns.get_mut(turn_idx)
+            && let Some(ref mut dec) = turn.pending_decision
+            && dec.answered_choice.is_none()
+        {
+            dec.answered_choice = Some(choice.clone());
+            if let Some(tx) = dec.reply_tx.lock().take() {
+                let _ = tx.send(choice);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 随时毫秒级中止正在流式输出的 Agent 推理（同步打断 DuckDB Agent 读通道查询）
     pub(crate) fn stop_active_agent_stream(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = self.agent_streaming_cancel.take() {
             flag.store(true, Ordering::Relaxed);
+            self.read_pool.load().interrupt_agent();
         }
         if let Some(last) = self.agent_turns.last_mut()
             && last.is_streaming
@@ -2433,7 +3386,7 @@ impl AurryWorkspace {
         cx.notify();
     }
 
-    /// 启动一轮真实流式 AI-Native Agent Harness 闭环（含思考链、同权工具、四道涉密铁闸与界面实时联动）
+    /// 启动一轮真实流式 AI-Native Agent Harness 闭环（含完整多轮大脑记忆、会话级空气锁、同权工具与界面实时联动）
     pub(crate) fn launch_streaming_agent_turn(
         &mut self,
         prompt: String,
@@ -2443,15 +3396,6 @@ impl AurryWorkspace {
         self.stop_active_agent_stream(cx);
 
         let focus = self.build_focus_context();
-        let history: Vec<HistoryTurnBrief> = self
-            .agent_turns
-            .iter()
-            .filter(|t| !t.is_streaming && !t.response.trim().is_empty())
-            .map(|t| HistoryTurnBrief {
-                user_prompt: t.prompt.clone(),
-                assistant_response: t.response.clone(),
-            })
-            .collect();
 
         let turn_id = self.agent_turns.len() + 1;
         let turn_idx = self.agent_turns.len();
@@ -2482,6 +3426,7 @@ impl AurryWorkspace {
             airlock_diff: None,
             tweaks: Vec::new(),
             pending_l2: None,
+            pending_decision: None,
             airlock_badge: None,
         });
         self.selected_agent_turn = Some(turn_idx);
@@ -2497,12 +3442,13 @@ impl AurryWorkspace {
         let (rx, cancel) = self.agent_runtime.spawn_agent_turn(
             prompt,
             focus,
-            history,
+            self.agent_session_state.clone(),
             self.kernel.clone(),
         );
         self.agent_streaming_cancel = Some(cancel);
         cx.notify();
 
+        let kernel_for_snap = self.kernel.clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let mut batch = Vec::new();
@@ -2520,7 +3466,8 @@ impl AurryWorkspace {
 
                 if !batch.is_empty() {
                     let mut finished_turn = false;
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let mut refresh_snap_async = false;
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         let mut needs_snap_refresh = false;
                         let mut stream_grew = false;
                         for ev in batch {
@@ -2561,7 +3508,7 @@ impl AurryWorkspace {
                                             elapsed_ms: None,
                                             input_code,
                                             artifact: None,
-                                            chart: None,
+                                            charts: Vec::new(),
                                         });
                                     }
                                 }
@@ -2632,9 +3579,19 @@ impl AurryWorkspace {
                                                 elapsed_ms: Some(elapsed_ms),
                                                 input_code,
                                                 artifact: None,
-                                                chart: None,
+                                                charts: Vec::new(),
                                             });
                                         }
+                                    }
+                                }
+                                AgentEvent::NeedUserDecision { request, reply_tx } => {
+                                    stream_grew = true;
+                                    if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                        t.pending_decision = Some(PendingUserDecision {
+                                            request,
+                                            reply_tx,
+                                            answered_choice: None,
+                                        });
                                     }
                                 }
                                 AgentEvent::ArtifactReady(art) => {
@@ -2668,6 +3625,31 @@ impl AurryWorkspace {
                                                 sample_rows,
                                                 total_rows,
                                                 stdout_log,
+                                                elapsed_ms,
+                                            },
+                                            AgentArtifactPayload::PythonWorkbenchResult {
+                                                title,
+                                                script,
+                                                action_summaries,
+                                                created_tables,
+                                                exported_files,
+                                                headers,
+                                                sample_rows,
+                                                total_rows,
+                                                stdout_log,
+                                                tainted_secret_columns,
+                                                elapsed_ms,
+                                            } => AgentArtifact::PythonWorkbenchResult {
+                                                title,
+                                                script,
+                                                action_summaries,
+                                                created_tables,
+                                                exported_files,
+                                                headers,
+                                                sample_rows,
+                                                total_rows,
+                                                stdout_log,
+                                                tainted_secret_columns,
                                                 elapsed_ms,
                                             },
                                         };
@@ -2704,6 +3686,17 @@ impl AurryWorkspace {
                                                         Some(script.clone()),
                                                         Some(*elapsed_ms),
                                                     ),
+                                                    AgentArtifact::PythonWorkbenchResult {
+                                                        title,
+                                                        script,
+                                                        elapsed_ms,
+                                                        ..
+                                                    } => (
+                                                        "run_python_workbench".to_string(),
+                                                        format!("Python 剧本 · {}", title),
+                                                        Some(script.clone()),
+                                                        Some(*elapsed_ms),
+                                                    ),
                                                 };
                                             t.execution_steps.push(AgentExecutionStep {
                                                 step_no,
@@ -2716,7 +3709,7 @@ impl AurryWorkspace {
                                                 elapsed_ms: elapsed,
                                                 input_code,
                                                 artifact: Some(mapped.clone()),
-                                                chart: None,
+                                                charts: Vec::new(),
                                             });
                                         }
                                         t.artifact = Some(mapped);
@@ -2730,16 +3723,9 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::ChartReady(spec) => {
                                     if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                                        // 挂载到对应产物步骤，保留全过程每一张中间图表
-                                        let target_idx = t
-                                            .execution_steps
-                                            .iter()
-                                            .rposition(|s| s.artifact.is_some() && s.chart.is_none())
-                                            .or_else(|| t.execution_steps.len().checked_sub(1));
-                                        if let Some(si) = target_idx
-                                            && let Some(step) = t.execution_steps.get_mut(si)
-                                        {
-                                            step.chart = Some(spec.clone());
+                                        // 挂载到最新执行步骤，支持单步 Python 剧本连续产出多张交互图表！
+                                        if let Some(step) = t.execution_steps.last_mut() {
+                                            step.charts.push(spec.clone());
                                         }
                                         t.chart = Some(spec);
                                         this.agent_right_tab = AgentRightTab::Artifacts;
@@ -2808,7 +3794,13 @@ impl AurryWorkspace {
 
                         if stream_grew {
                             if this.agent_auto_follow {
-                                this.agent_scroll_handle.scroll_to_bottom();
+                                let max_y = f32::from(this.agent_scroll_handle.max_offset().y);
+                                let off_y = f32::from(this.agent_scroll_handle.offset().y);
+                                if max_y > 1.0 && (max_y + off_y).abs() > 2.0 {
+                                    this.agent_scroll_handle.scroll_to_bottom();
+                                } else if max_y > 1.0 {
+                                    this.agent_scroll_handle.scroll_to_bottom();
+                                }
                             }
                             if this.hud_reply_auto_follow {
                                 this.hud_reply_scroll_handle.scroll_to_bottom();
@@ -2816,9 +3808,27 @@ impl AurryWorkspace {
                         }
 
                         if needs_snap_refresh {
-                            // 保持沉浸对话态不被后台工具强行切走，其余状态实时同步至主画布
-                            let stay_in_agent = this.snapshot.stage == SpatialStage::AgentSpace;
-                            if let Ok(mut snap) = this.kernel.lock().snapshot() {
+                            refresh_snap_async = true;
+                        }
+                        cx.notify();
+                    });
+
+                    // v4.5 零阻塞：将快照拉取移至后台线程，绝不在沉浸对话流式帧内阻塞 UI 主线程
+                    if refresh_snap_async {
+                        let k_bg = kernel_for_snap.clone();
+                        let snap_res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let k = k_bg.lock();
+                                let snap = k.snapshot()?;
+                                let pool = k.read_pool();
+                                Ok::<_, anyhow::Error>((snap, pool))
+                            })
+                            .await;
+                        if let Ok((mut snap, next_pool)) = snap_res {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.read_pool = next_pool;
+                                let stay_in_agent = this.snapshot.stage == SpatialStage::AgentSpace;
                                 if stay_in_agent && snap.pending_mutation.is_none() {
                                     snap.stage = SpatialStage::AgentSpace;
                                 }
@@ -2832,22 +3842,19 @@ impl AurryWorkspace {
                                 }
                                 Self::sync_gpui_theme(&snap.settings, cx);
                                 *this.completion_items_shared.lock() = snap.completions.clone();
-                                this.sheet_epoch = this.sheet_epoch.wrapping_add(1);
-                                this.sheet_block_cache.clear();
-                                this.loading_blocks.clear();
+                                this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
                                 if let Some(ref page) = snap.sheet_page {
-                                    this.sheet_block_cache
-                                        .insert(0, Arc::new(page.rows.clone()));
                                     let sql_copy = page.sql.clone();
                                     this.sql_editor.update(cx, |ed, cx| {
                                         ed.set_value(sql_copy, window, cx);
                                     });
                                 }
                                 this.snapshot = snap;
-                            }
+                                cx.notify();
+                            });
                         }
-                        cx.notify();
-                    });
+                    }
+
                     if finished_turn {
                         break;
                     }
@@ -2864,8 +3871,9 @@ impl AurryWorkspace {
                     break;
                 }
 
+                // 75ms 平滑批处理节流（~13.3 FPS 稳态流式排版，杜绝高频 Markdown 重排抖动）
                 cx.background_executor()
-                    .timer(Duration::from_millis(24))
+                    .timer(Duration::from_millis(75))
                     .await;
             }
         })
@@ -2883,7 +3891,23 @@ impl AurryWorkspace {
             return;
         }
 
-        // 0. 个人 `/口令` 结晶自动展开（Procedural Slash Skills）
+        // 若当前存在待用户确认的 `ask_user` 问询卡，用户在智能对话框直接键入内容并回车即视为自定义答复，原地唤醒 Agent！
+        if let Some((pending_idx, _)) = self
+            .agent_turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| {
+                t.pending_decision
+                    .as_ref()
+                    .is_some_and(|d| d.answered_choice.is_none())
+            })
+        {
+            self.answer_pending_user_decision(pending_idx, trimmed_in.to_string(), cx);
+            return;
+        }
+
+        // 0. 个人 `/口令` 结晶自动展开：若为 0 Token Python 配方则直接本地毫秒复跑，绝不消耗云端 Token！
         let expanded_owned: String;
         let input: &str = if trimmed_in.starts_with('/') {
             let mut parts = trimmed_in.splitn(2, char::is_whitespace);
@@ -2894,9 +3918,20 @@ impl AurryWorkspace {
                 .procedural_skills
                 .iter()
                 .find(|s| s.trigger.eq_ignore_ascii_case(trig))
+                .cloned()
             {
+                if skill.kind == aurry_proto::SkillKind::PythonRecipe {
+                    self.execute_python_recipe_directly(
+                        skill.trigger,
+                        skill.description,
+                        skill.prompt_template,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 expanded_owned = if extra.is_empty() {
-                    skill.prompt_template.clone()
+                    skill.prompt_template
                 } else {
                     format!("{}（补充要求：{}）", skill.prompt_template, extra)
                 };
@@ -3206,6 +4241,12 @@ impl AurryWorkspace {
                 sample_rows,
                 ..
             } => infer_chart_spec_from_table(table_name, headers, sample_rows),
+            AgentArtifact::PythonWorkbenchResult {
+                title,
+                headers,
+                sample_rows,
+                ..
+            } => infer_chart_spec_from_table(title, headers, sample_rows),
         });
         let has_art = artifact.is_some() || chart.is_some();
         let mut execution_steps = Vec::new();
@@ -3230,6 +4271,17 @@ impl AurryWorkspace {
                     Some(script.clone()),
                     Some(*elapsed_ms),
                 ),
+                Some(AgentArtifact::PythonWorkbenchResult {
+                    title,
+                    script,
+                    elapsed_ms,
+                    ..
+                }) => (
+                    "run_python_workbench".to_string(),
+                    format!("Python 剧本 · {}", title),
+                    Some(script.clone()),
+                    Some(*elapsed_ms),
+                ),
                 None => (
                     "local_command".to_string(),
                     "本地分析任务".to_string(),
@@ -3248,7 +4300,7 @@ impl AurryWorkspace {
                 elapsed_ms,
                 input_code,
                 artifact: artifact.clone(),
-                chart: chart.clone(),
+                charts: chart.clone().into_iter().collect(),
             });
         }
         let turn = AgentTurnRecord {
@@ -3268,6 +4320,7 @@ impl AurryWorkspace {
             airlock_diff: None,
             tweaks,
             pending_l2,
+            pending_decision: None,
             airlock_badge: None,
         };
         self.agent_turns.push(turn);
@@ -4025,14 +5078,21 @@ impl Render for AurryWorkspace {
                 if this.snapshot.stage == SpatialStage::Sheet {
                     this.sql_pane_open = !this.sql_pane_open;
                     if this.sql_pane_open {
-                        this.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                        match this.code_chamber_mode {
+                            CodeChamberMode::Sql => {
+                                this.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                            }
+                            CodeChamberMode::Python => {
+                                this.python_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                            }
+                        }
                     }
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSqlComment, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet && this.sql_pane_open {
-                    this.toggle_sql_line_comments(window, cx);
+                    this.toggle_active_editor_comments(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenControlStage, window, cx| {
@@ -4040,7 +5100,7 @@ impl Render for AurryWorkspace {
             }))
             .on_action(cx.listener(|this, _: &RunActiveSql, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet && this.sql_pane_open {
-                    this.run_sql_editor_contents(window, cx);
+                    this.run_active_code_editor(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CopySelectionTsv, _window, cx| {
@@ -4122,13 +5182,27 @@ impl Render for AurryWorkspace {
                     let delta = f32::from(ev.position.x) - start_x;
                     this.col_widths
                         .insert(col_name.clone(), (start_w + delta).clamp(84.0, 580.0));
+                    this.sheet_cached_col_widths_epoch = 0;
                     cx.notify();
+                } else if let Some(grab_offset_y) = this.sheet_vscroll_dragging {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.sheet_vscroll_dragging = None;
+                        return;
+                    }
+                    this.drag_sheet_vscroll_to_mouse_y(f32::from(ev.position.y), grab_offset_y, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.resizing_col.take().is_some() {
+                        changed = true;
+                    }
+                    if this.sheet_vscroll_dragging.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),

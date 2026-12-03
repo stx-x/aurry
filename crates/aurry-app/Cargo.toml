@@ -20,6 +20,11 @@ dirs.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 similar.workspace = true
+arc-swap.workspace = true
+moka.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ruff_python_formatter.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

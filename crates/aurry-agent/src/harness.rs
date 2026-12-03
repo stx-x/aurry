@@ -4,15 +4,34 @@ use std::sync::mpsc;
 
 use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
 use aurry_proto::{
-    AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint, ContextualChip,
-    FocusContext, InlineTweakSpan, SecurityPosture, SensitivityLevel, SpatialStage,
-    ToolApprovalMode, ToolRiskLevel,
+    AgentChartKind, AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint,
+    ContextualChip, FocusContext, InlineTweakSpan, SecurityPosture, SensitivityLevel,
+    SpatialStage, ToolApprovalMode, ToolRiskLevel,
 };
 use parking_lot::Mutex;
 
 use crate::airlock::AirlockSession;
 use crate::llm::{ChatMessage, stream_llm_with_airlock, test_llm_connectivity};
-use crate::tools::{AgentArtifactPayload, build_unified_tool_definitions, execute_tool_call};
+use crate::tools::{
+    AgentArtifactPayload, AskUserArgs, build_unified_tool_definitions, execute_tool_call,
+};
+
+/// 交互式意图澄清单个可选项（供 GPUI 决策卡片渲染）
+#[derive(Debug, Clone)]
+pub struct UserDecisionOption {
+    pub label: String,
+    pub description: Option<String>,
+    pub recommended: bool,
+}
+
+/// 挂起/恢复决策卡片载荷（由 `ask_user` 工具经 `oneshot` 频道驱动）
+#[derive(Debug, Clone)]
+pub struct UserDecisionRequest {
+    pub question: String,
+    pub context_hint: Option<String>,
+    pub options: Vec<UserDecisionOption>,
+    pub allow_custom: bool,
+}
 
 /// 从后台 Agent Harness 实时推送至 GPUI 120 FPS UI 线程的事件流
 #[derive(Debug, Clone)]
@@ -35,6 +54,11 @@ pub enum AgentEvent {
         snapshot_mutated: bool,
         input_code: Option<String>,
     },
+    /// v4.5 交互式意图澄清卡片：Agent 挂起等待用户在 UI 点选方案后经 `reply_tx` 原地恢复执行
+    NeedUserDecision {
+        request: UserDecisionRequest,
+        reply_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    },
     ArtifactReady(AgentArtifactPayload),
     ChartReady(AgentChartSpec),
     ContextLensReady(AgentContextLensSnapshot),
@@ -56,11 +80,232 @@ pub enum AgentEvent {
     Error(String),
 }
 
-/// 多轮历史摘要（用于跨轮上下文连贯记忆）
+/// 多轮历史摘要（保留用于兼容辅助构造）
 #[derive(Debug, Clone)]
 pub struct HistoryTurnBrief {
     pub user_prompt: String,
     pub assistant_response: String,
+}
+
+/// v4.5 跨轮持久化 AI 大脑状态：
+/// - 完整保留多轮 `user / assistant / tool_calls / tool_result` 真实轨迹（彻底根治 600 字失忆）
+/// - 会话级持久 `AirlockSession`（整场会话共享同一 AES-FF1 密钥与实体代号 ⟨人名_01⟩）
+/// - 三层记忆分层：热区（最近 4 轮完整） / 温区（旧工具输出折叠为结构化回执） / 冷区（逼近预算自动压缩摘要）
+pub struct AgentSessionState {
+    pub messages: Vec<ChatMessage>,
+    pub airlock: Option<AirlockSession>,
+    pub working_set: Vec<String>,
+    pub compacted_summary: Option<String>,
+    pub turn_count: usize,
+}
+
+impl Default for AgentSessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentSessionState {
+    pub fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+            airlock: None,
+            working_set: Vec::new(),
+            compacted_summary: None,
+            turn_count: 0,
+        }
+    }
+
+    /// 确保并同步会话级空气锁（复用同一 AES-FF1 密钥与既有实体代号，零破坏增量注册新词）
+    pub fn ensure_airlock(
+        &mut self,
+        posture: SecurityPosture,
+        secret_entities: &[(String, String)],
+        custom_secret_terms: &[String],
+    ) -> &mut AirlockSession {
+        if let Some(ref mut existing) = self.airlock {
+            existing.set_posture(posture);
+            existing.register_custom_terms(custom_secret_terms);
+            existing.register_entities(secret_entities);
+        } else {
+            self.airlock = Some(AirlockSession::new(
+                posture,
+                secret_entities,
+                custom_secret_terms,
+            ));
+        }
+        self.airlock.as_mut().unwrap()
+    }
+
+    /// 记录会话期间创建/修改的表或导出文件到工作集（冷区压缩时永不遗忘）
+    pub fn record_working_asset(&mut self, item: impl Into<String>) {
+        let entry = item.into();
+        if !entry.trim().is_empty() && !self.working_set.contains(&entry) {
+            if self.working_set.len() >= 24 {
+                self.working_set.remove(0);
+            }
+            self.working_set.push(entry);
+        }
+    }
+
+    /// 将当前会话消息按热/温/冷三层编译为发送给大模型的完整 `Vec<ChatMessage>`：
+    /// - 静态 System Prompt 恒定不变（最大化 KV-Cache 命中率）
+    /// - 动态 `<workspace_state>` 仅附着在最新一轮 user 消息头部（避免旧快照污染历史）
+    pub fn build_prompt_messages(
+        &self,
+        static_system_prompt: String,
+        dynamic_workspace_state: &str,
+        latest_user_prompt: &str,
+    ) -> Vec<ChatMessage> {
+        let mut out = Vec::with_capacity(self.messages.len() + 4);
+        out.push(ChatMessage::system(static_system_prompt));
+
+        if let Some(ref summary) = self.compacted_summary
+            && !summary.trim().is_empty()
+        {
+            out.push(ChatMessage::user(format!(
+                "<session_memory_summary>\n{}\n</session_memory_summary>",
+                summary.trim()
+            )));
+            out.push(ChatMessage::assistant(
+                "已加载上述较早轮次的工作记忆摘要与资产清单，我将在此基础上继续衔接执行。"
+                    .to_string(),
+                None,
+                Vec::new(),
+            ));
+        }
+
+        // 将历史消息按轮次切分（每遇到 role == "user" 开启一轮）
+        let mut turn_starts: Vec<usize> = Vec::new();
+        for (i, msg) in self.messages.iter().enumerate() {
+            if msg.role == "user" {
+                turn_starts.push(i);
+            }
+        }
+        let hot_turn_cutoff = if turn_starts.len() > 4 {
+            turn_starts[turn_starts.len() - 4]
+        } else {
+            0
+        };
+
+        for (i, msg) in self.messages.iter().enumerate() {
+            let mut cloned = msg.clone();
+            // DeepSeek-R1 等协议规范：已完成历史轮次不回传 reasoning_content
+            cloned.reasoning_content = None;
+            if i < hot_turn_cutoff && cloned.role == "tool" && cloned.content.chars().count() > 320
+            {
+                let head: String = cloned.content.chars().take(280).collect();
+                let tname = cloned.name.as_deref().unwrap_or("tool");
+                cloned.content = format!("[已折叠历史工具回执 · {}] {} …", tname, head);
+            }
+            out.push(cloned);
+        }
+
+        let latest_combined = if dynamic_workspace_state.trim().is_empty() {
+            latest_user_prompt.to_string()
+        } else {
+            format!(
+                "<workspace_state>\n{}\n</workspace_state>\n\n{}",
+                dynamic_workspace_state.trim(),
+                latest_user_prompt
+            )
+        };
+        out.push(ChatMessage::user(latest_combined));
+        out
+    }
+
+    /// 持久化本轮完整交互（纯净用户输入 + 全部工具调用与回执 + 最终助手回答），并在超出预算时自动冷区压缩
+    pub fn commit_turn(
+        &mut self,
+        clean_user_prompt: String,
+        turn_steps: Vec<ChatMessage>,
+        final_assistant_text: String,
+        token_budget: usize,
+    ) {
+        self.messages.push(ChatMessage::user(clean_user_prompt));
+        for mut m in turn_steps {
+            m.reasoning_content = None;
+            self.messages.push(m);
+        }
+        if !final_assistant_text.trim().is_empty() {
+            self.messages
+                .push(ChatMessage::assistant(final_assistant_text, None, Vec::new()));
+        }
+        self.turn_count += 1;
+        self.compact_if_needed(token_budget);
+    }
+
+    /// 冷区自动压缩：估算历史 Token 逼近预算时，将最老轮次整轮折叠进 `compacted_summary`（始终完整保留最近 4 轮）
+    pub fn compact_if_needed(&mut self, token_budget: usize) {
+        let total_tokens: usize = self
+            .messages
+            .iter()
+            .map(|m| {
+                estimate_cjk_tokens(&m.content)
+                    + m.tool_calls
+                        .iter()
+                        .map(|tc| estimate_cjk_tokens(&tc.arguments) + 12)
+                        .sum::<usize>()
+            })
+            .sum();
+        if total_tokens <= token_budget {
+            return;
+        }
+
+        let turn_starts: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.role == "user").then_some(i))
+            .collect();
+        if turn_starts.len() <= 4 {
+            return;
+        }
+
+        // 保留最近 4 轮完整结构，将更早的轮次按整轮折叠（绝不撕裂 tool_calls 与 tool_result 配对）
+        let keep_from = turn_starts[turn_starts.len() - 4];
+        let old_msgs: Vec<ChatMessage> = self.messages.drain(0..keep_from).collect();
+
+        let mut summary_lines = Vec::new();
+        if let Some(prev) = self.compacted_summary.take()
+            && !prev.trim().is_empty()
+        {
+            summary_lines.push(prev);
+        }
+
+        for m in &old_msgs {
+            match m.role.as_str() {
+                "user" => {
+                    let brief: String = m.content.replace('\n', " ").chars().take(120).collect();
+                    summary_lines.push(format!("- 用户需求：{}", brief));
+                }
+                "assistant" => {
+                    if !m.tool_calls.is_empty() {
+                        let names: Vec<&str> =
+                            m.tool_calls.iter().map(|t| t.name.as_str()).collect();
+                        summary_lines.push(format!("  · 调用工具：{}", names.join(", ")));
+                    }
+                    if !m.content.trim().is_empty() {
+                        let brief: String =
+                            m.content.replace('\n', " ").chars().take(180).collect();
+                        summary_lines.push(format!("  · 助手结论：{}", brief));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.working_set.is_empty() {
+            summary_lines.push(format!("当前会话工作集资产：{}", self.working_set.join("、")));
+        }
+
+        let mut merged = summary_lines.join("\n");
+        // 防止摘要本身无限膨胀，仅保留最新 3600 字符
+        if merged.chars().count() > 3_600 {
+            let total_c = merged.chars().count();
+            merged = merged.chars().skip(total_c - 3_600).collect();
+        }
+        self.compacted_summary = Some(merged);
+    }
 }
 
 /// Aurry v4 独立异步 Agent 运行时（专属 Tokio 线程池，UI 主线程永不阻塞）
@@ -92,8 +337,8 @@ impl AgentRuntime {
                     let _ = tx.send(Err("读取工作台配置失败".into()));
                     return;
                 };
-                let pkey = snap.settings.llm_config.provider.key();
-                let secret = guard.get_llm_api_key_secret(pkey);
+                let pkey = snap.settings.llm_config.active_keychain_key();
+                let secret = guard.get_llm_api_key_secret(&pkey);
                 (snap.settings.llm_config, snap.settings.security_posture, secret)
             };
             let res = test_llm_connectivity(
@@ -109,12 +354,12 @@ impl AgentRuntime {
         rx
     }
 
-    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环
+    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环（持久化多轮大脑状态 + 会话级空气锁）
     pub fn spawn_agent_turn(
         &self,
         user_prompt: String,
         focus: FocusContext,
-        history: Vec<HistoryTurnBrief>,
+        session: Arc<Mutex<AgentSessionState>>,
         kernel: Arc<Mutex<WorkbenchKernel>>,
     ) -> (mpsc::Receiver<AgentEvent>, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel();
@@ -122,7 +367,7 @@ impl AgentRuntime {
         let cancel_worker = cancel.clone();
 
         self.rt.spawn(async move {
-            run_agent_loop(user_prompt, focus, history, kernel, tx, cancel_worker).await;
+            run_agent_loop(user_prompt, focus, session, kernel, tx, cancel_worker).await;
         });
 
         (rx, cancel)
@@ -152,8 +397,8 @@ async fn fetch_ai_suggestions(
         let snap = guard
             .snapshot()
             .map_err(|e| format!("读取快照失败：{}", e))?;
-        let pkey = snap.settings.llm_config.provider.key();
-        let secret = guard.get_llm_api_key_secret(pkey);
+        let pkey = snap.settings.llm_config.active_keychain_key();
+        let secret = guard.get_llm_api_key_secret(&pkey);
         (snap, secret)
     };
 
@@ -162,7 +407,7 @@ async fn fetch_ai_suggestions(
     if posture == SecurityPosture::OfflineAirgap {
         return Err("单机零出网模式不调用大模型建议".into());
     }
-    if !cfg.provider.is_local_or_intranet() && api_key.is_none() {
+    if !cfg.is_active_local_or_intranet() && api_key.is_none() {
         return Err("未配置大模型 API 密钥".into());
     }
 
@@ -293,64 +538,101 @@ impl Default for AgentRuntime {
     }
 }
 
+/// RAII 归还守卫：确保无论本轮正常收官、触发 L2 停驻、取消还是报错，会话级空气锁（密钥与动态词表）始终完整归还给 `AgentSessionState`
+struct AirlockSessionGuard {
+    session: Arc<Mutex<AgentSessionState>>,
+    airlock: Option<AirlockSession>,
+}
+
+impl AirlockSessionGuard {
+    fn as_mut(&mut self) -> &mut AirlockSession {
+        self.airlock.as_mut().expect("airlock present")
+    }
+}
+
+impl Drop for AirlockSessionGuard {
+    fn drop(&mut self) {
+        if let Some(a) = self.airlock.take() {
+            self.session.lock().airlock = Some(a);
+        }
+    }
+}
+
 async fn run_agent_loop(
     user_prompt: String,
     focus: FocusContext,
-    history: Vec<HistoryTurnBrief>,
+    session: Arc<Mutex<AgentSessionState>>,
     kernel: Arc<Mutex<WorkbenchKernel>>,
     tx: mpsc::Sender<AgentEvent>,
     cancel: Arc<AtomicBool>,
 ) {
-    // 1. 观测阶段（Observe）：拉取当前快照、业务记忆、自定义涉密词、以及当前库涉密列词典
-    let (snap, api_key_secret, secret_entities) = {
+    // 1. 观测阶段（Observe）：拉取当前快照、当前聚焦表完整全列、人类近期操作、涉密词表缓存
+    let (snap, api_key_secret, secret_entities, focused_full_cols, recent_human_actions) = {
         let guard = kernel.lock();
         let Ok(snap) = guard.snapshot() else {
             let _ = tx.send(AgentEvent::Error("无法读取工作台态势快照".into()));
             return;
         };
-        let pkey = snap.settings.llm_config.provider.key();
-        let secret = guard.get_llm_api_key_secret(pkey);
+        let pkey = snap.settings.llm_config.active_keychain_key();
+        let secret = guard.get_llm_api_key_secret(&pkey);
         let entities = if snap.settings.security_posture == SecurityPosture::PublicAirlock {
             guard.collect_secret_entity_values(240)
         } else {
             Vec::new()
         };
-        (snap, secret, entities)
+        let full_cols = focus.active_table.as_ref().and_then(|t| {
+            guard
+                .list_table_columns_full(&format!("{}.{}", t.schema, t.name))
+                .ok()
+                .map(|(_, cols)| cols)
+        });
+        let human_actions = guard.recent_human_actions();
+        (snap, secret, entities, full_cols, human_actions)
     };
 
     let cfg = snap.settings.llm_config.clone();
     let posture = snap.settings.security_posture;
+    // 本地 Ollama / 内网 vLLM / TrustedIntranet 下放开上下文配额，释放全量分析深度
+    let local_trusted_context =
+        posture == SecurityPosture::TrustedIntranet || cfg.is_active_local_or_intranet();
+    let token_budget = if local_trusted_context { 48_000 } else { 22_000 };
 
-    // 2. 初始化第三道铁闸会话空气锁（FF1 + Aho-Corasick）
-    let mut airlock = AirlockSession::new(
-        posture,
-        &secret_entities,
-        &snap.settings.custom_secret_terms,
-    );
+    // 2. 取出并同步会话级持久空气锁（跨轮复用同一 AES-FF1 密钥与实体代号 ⟨人名_01⟩）
+    let (mut airlock_guard, mut messages) = {
+        let mut sess = session.lock();
+        sess.ensure_airlock(posture, &secret_entities, &snap.settings.custom_secret_terms);
+        let airlock = sess.airlock.take().expect("airlock initialized");
+        let static_system = build_static_system_prompt(&snap);
+        let dynamic_state = build_dynamic_workspace_state(
+            &snap,
+            &focus,
+            focused_full_cols.as_deref(),
+            &recent_human_actions,
+            &sess.working_set,
+        );
+        let msgs = sess.build_prompt_messages(static_system, &dynamic_state, &user_prompt);
+        (
+            AirlockSessionGuard {
+                session: session.clone(),
+                airlock: Some(airlock),
+            },
+            msgs,
+        )
+    };
 
-    // 3. 编译动态上下文系统提示词（搭档人格 + 实时焦点态势 + 可控视野表清单 + 业务记忆）并立即向 UI 广播实时「AI 视界」
+    // 3. 广播实时「AI 视界」透明快照
     let lens_snap = build_context_lens_snapshot(&snap, &focus);
     let _ = tx.send(AgentEvent::ContextLensReady(lens_snap));
-    let system_prompt = build_partner_system_prompt(&snap, &focus);
-    let mut messages = vec![ChatMessage::system(system_prompt)];
-
-    // 注入最近 6 轮精炼历史上下文（自动控制上下文长度）
-    for h in history.iter().rev().take(6).rev() {
-        messages.push(ChatMessage::user(h.user_prompt.clone()));
-        let trimmed_reply: String = h.assistant_response.chars().take(600).collect();
-        if !trimmed_reply.is_empty() {
-            messages.push(ChatMessage::assistant(trimmed_reply, None, Vec::new()));
-        }
-    }
-    messages.push(ChatMessage::user(user_prompt));
 
     let tools = build_unified_tool_definitions();
-    let max_steps = cfg.max_steps.clamp(2, 12);
+    let max_steps = cfg.max_steps.clamp(2, 24);
     let mut total_fpe = 0usize;
     let mut total_entities = 0usize;
     let mut best_diff_hits = 0usize;
     let mut has_sent_diff = false;
     let mut final_text = String::new();
+    let mut turn_steps: Vec<ChatMessage> = Vec::new();
+    let mut newly_created_assets: Vec<String> = Vec::new();
 
     // 4. Observe → Plan → Act → Verify 多步自纠错状态机
     for step in 0..max_steps {
@@ -366,7 +648,7 @@ async fn run_agent_loop(
             posture,
             &messages,
             &tools,
-            &mut airlock,
+            airlock_guard.as_mut(),
             &kernel,
             &cancel,
             |is_thinking, delta| {
@@ -407,8 +689,15 @@ async fn run_agent_loop(
             final_text = out.content.clone();
         }
 
-        // 无工具调用 => 本轮推理圆满收官
+        // 无工具调用 => 本轮推理圆满收官，将完整对话与工具轨迹持久化回 AgentSessionState
         if out.tool_calls.is_empty() {
+            {
+                let mut sess = session.lock();
+                for a in newly_created_assets {
+                    sess.record_working_asset(a);
+                }
+                sess.commit_turn(user_prompt, turn_steps, final_text.clone(), token_budget);
+            }
             let _ = tx.send(AgentEvent::Finished {
                 final_response: final_text,
             });
@@ -416,7 +705,7 @@ async fn run_agent_loop(
         }
 
         // 记录助手思考链（DeepSeek-R1 关键）与工具调用请求
-        messages.push(ChatMessage::assistant(
+        let assistant_tc_msg = ChatMessage::assistant(
             out.content.clone(),
             if out.reasoning.is_empty() {
                 None
@@ -424,7 +713,9 @@ async fn run_agent_loop(
                 Some(out.reasoning.clone())
             },
             out.tool_calls.clone(),
-        ));
+        );
+        messages.push(assistant_tc_msg.clone());
+        turn_steps.push(assistant_tc_msg);
 
         let mut hit_l2_pause = false;
         for tc in &out.tool_calls {
@@ -440,18 +731,89 @@ async fn run_agent_loop(
                 input_code: input_code.clone(),
             });
 
+            // v4.5 交互式意图澄清挂起/恢复协议（tokio::sync::oneshot）
+            if tc.name == "ask_user" {
+                let parsed: AskUserArgs = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| {
+                    AskUserArgs {
+                        question: "请确认您的处理偏好：".into(),
+                        context_hint: None,
+                        options: Vec::new(),
+                        allow_custom: true,
+                    }
+                });
+                let request = UserDecisionRequest {
+                    question: parsed.question,
+                    context_hint: parsed.context_hint,
+                    options: parsed
+                        .options
+                        .into_iter()
+                        .map(|o| UserDecisionOption {
+                            label: o.label,
+                            description: o.description,
+                            recommended: o.recommended,
+                        })
+                        .collect(),
+                    allow_custom: parsed.allow_custom,
+                };
+                let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel::<String>();
+                let reply_slot = Arc::new(Mutex::new(Some(reply_tx)));
+                let _ = tx.send(AgentEvent::NeedUserDecision {
+                    request,
+                    reply_tx: reply_slot,
+                });
+
+                let decision_started = std::time::Instant::now();
+                let chosen: Option<String> = loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break None;
+                    }
+                    tokio::select! {
+                        res = &mut reply_rx => {
+                            break res.ok();
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+                    }
+                };
+                let Some(user_choice) = chosen else {
+                    let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
+                    return;
+                };
+                let elapsed_ms = decision_started.elapsed().as_millis() as u64;
+                let _ = tx.send(AgentEvent::ToolFinished {
+                    name: tc.name.clone(),
+                    risk: ToolRiskLevel::L0ReadOnly,
+                    ok: true,
+                    label: "用户方案确认".into(),
+                    detail: format!("已选择：{}", user_choice),
+                    elapsed_ms,
+                    snapshot_mutated: false,
+                    input_code,
+                });
+                let tool_msg = ChatMessage::tool_result(
+                    tc.id.clone(),
+                    tc.name.clone(),
+                    format!("用户已确认选择方案：「{}」。请直接据此继续执行。", user_choice),
+                );
+                messages.push(tool_msg.clone());
+                turn_steps.push(tool_msg);
+                continue;
+            }
+
             // 按用户设定的工具审批策略（ReadOnly / Strict / Standard）拦截越权写入工具
             let blocked_by_policy: Option<String> = match cfg.tool_approval_mode {
                 ToolApprovalMode::ReadOnly
                     if matches!(
                         tc.name.as_str(),
-                        "run_python_cleaning" | "manage_assets" | "export_data"
+                        "run_python_cleaning"
+                            | "manage_assets"
+                            | "export_data"
+                            | "export_workbook"
                     ) =>
                 {
-                    Some("当前处于「纯只读」工具策略，已拦截写入/导出操作。".into())
+                    Some("当前处于「纯只读」工具策略，已拦截写入/导出操作；如需只读多表分析与画图请使用 run_python_workbench。".into())
                 }
                 ToolApprovalMode::Strict if tc.name == "run_python_cleaning" => {
-                    Some("当前处于「严格审阅」策略：请先以 SQL 只读方案展示清洗逻辑，待用户确认后再执行写表。".into())
+                    Some("当前处于「严格审阅」策略：请改用 `run_python_workbench` 并调用 `aurry.stage_table(...)` 写入影子分区待用户确认。".into())
                 }
                 _ => None,
             };
@@ -466,11 +828,21 @@ async fn run_agent_loop(
                     elapsed_ms: 0,
                     snapshot_mutated: false,
                     artifact: None,
+                    charts: Vec::new(),
                     tweaks: Vec::new(),
                     pending_l2_approval: None,
                 }
             } else {
-                execute_tool_call(&tc.name, &tc.arguments, posture, &focus, &kernel, &mut airlock)
+                execute_tool_call(
+                    &tc.name,
+                    &tc.arguments,
+                    posture,
+                    cfg.tool_approval_mode,
+                    local_trusted_context,
+                    &focus,
+                    &kernel,
+                    airlock_guard.as_mut(),
+                )
             };
             let _ = tx.send(AgentEvent::ToolFinished {
                 name: tc.name.clone(),
@@ -483,23 +855,55 @@ async fn run_agent_loop(
                 input_code,
             });
 
+            let has_explicit_charts = !outcome.charts.is_empty();
+            for chart in outcome.charts {
+                let _ = tx.send(AgentEvent::ChartReady(chart));
+            }
+
             if let Some(art) = outcome.artifact {
-                // 自动从查询或清洗结果中推断原生 GPU 交互图表规格（零额外 LLM 延迟）
-                let chart_opt = match &art {
-                    AgentArtifactPayload::SqlResult {
-                        headers,
-                        sample_rows,
+                match &art {
+                    AgentArtifactPayload::PythonCleanResult { table_name, .. } => {
+                        newly_created_assets.push(format!("清洗表「{}」", table_name));
+                    }
+                    AgentArtifactPayload::PythonWorkbenchResult {
+                        created_tables,
+                        exported_files,
                         ..
-                    } => infer_chart_spec_from_table("查询维度分布", headers, sample_rows),
-                    AgentArtifactPayload::PythonCleanResult {
-                        table_name,
-                        headers,
-                        sample_rows,
-                        ..
-                    } => infer_chart_spec_from_table(table_name, headers, sample_rows),
-                };
-                if let Some(chart) = chart_opt {
-                    let _ = tx.send(AgentEvent::ChartReady(chart));
+                    } => {
+                        for (t_name, rows) in created_tables {
+                            newly_created_assets
+                                .push(format!("派生表「{}」({}行)", t_name, rows));
+                        }
+                        for f in exported_files {
+                            newly_created_assets.push(format!("导出文件「{}」", f));
+                        }
+                    }
+                    _ => {}
+                }
+                // 仅当本步未显式产出定制图表时，才自动从结果表推断兜底图表
+                if !has_explicit_charts {
+                    let chart_opt = match &art {
+                        AgentArtifactPayload::SqlResult {
+                            headers,
+                            sample_rows,
+                            ..
+                        } => infer_chart_spec_from_table("查询维度分布", headers, sample_rows),
+                        AgentArtifactPayload::PythonCleanResult {
+                            table_name,
+                            headers,
+                            sample_rows,
+                            ..
+                        } => infer_chart_spec_from_table(table_name, headers, sample_rows),
+                        AgentArtifactPayload::PythonWorkbenchResult {
+                            title,
+                            headers,
+                            sample_rows,
+                            ..
+                        } => infer_chart_spec_from_table(title, headers, sample_rows),
+                    };
+                    if let Some(chart) = chart_opt {
+                        let _ = tx.send(AgentEvent::ChartReady(chart));
+                    }
                 }
                 let _ = tx.send(AgentEvent::ArtifactReady(art));
             }
@@ -515,11 +919,13 @@ async fn run_agent_loop(
                 });
             }
 
-            messages.push(ChatMessage::tool_result(
+            let tool_msg = ChatMessage::tool_result(
                 tc.id.clone(),
                 tc.name.clone(),
                 outcome.llm_result_text,
-            ));
+            );
+            messages.push(tool_msg.clone());
+            turn_steps.push(tool_msg);
         }
 
         // 若已经触发 L2 原地修改预演，仅再允许模型输出简明汇报后立即把确认权交给人类
@@ -531,7 +937,7 @@ async fn run_agent_loop(
                 posture,
                 &messages,
                 &[],
-                &mut airlock,
+                airlock_guard.as_mut(),
                 &kernel,
                 &cancel,
                 |is_thinking, delta| {
@@ -548,23 +954,69 @@ async fn run_agent_loop(
                     final_text = wrap.content;
                 }
             }
+            let reply = if final_text.is_empty() {
+                "修改预演已就绪，请核对差异后点击「确认生效」或「另存为新表」。".into()
+            } else {
+                final_text
+            };
+            {
+                let mut sess = session.lock();
+                for a in newly_created_assets {
+                    sess.record_working_asset(a);
+                }
+                sess.commit_turn(user_prompt, turn_steps, reply.clone(), token_budget);
+            }
             let _ = tx.send(AgentEvent::Finished {
-                final_response: if final_text.is_empty() {
-                    "修改预演已就绪，请核对差异后点击「确认生效」或「另存为新表」。".into()
-                } else {
-                    final_text
-                },
+                final_response: reply,
             });
             return;
         }
     }
 
+    // 若走满步数上限仍因最后一轮调用工具而未输出最终总结，则追加一次无工具收官流，确保用户永远拿到完整结论
+    if !cancel.load(Ordering::Relaxed) {
+        messages.push(ChatMessage::user(
+            "请基于以上所有已执行的工具结果，直接给出清晰、完整、结构化的最终中文分析结论与建议（不再调用新工具）。",
+        ));
+        let tx_delta = tx.clone();
+        if let Ok(wrap) = stream_llm_with_airlock(
+            &cfg,
+            api_key_secret.as_ref().map(|s| s.expose()),
+            posture,
+            &messages,
+            &[],
+            airlock_guard.as_mut(),
+            &kernel,
+            &cancel,
+            |is_thinking, delta| {
+                if is_thinking {
+                    let _ = tx_delta.send(AgentEvent::ThinkingDelta(delta));
+                } else {
+                    let _ = tx_delta.send(AgentEvent::ContentDelta(delta));
+                }
+            },
+        )
+        .await
+            && !wrap.content.trim().is_empty()
+        {
+            final_text = wrap.content;
+        }
+    }
+
+    let reply = if final_text.is_empty() {
+        "已完成多步分析与工具执行。".into()
+    } else {
+        final_text
+    };
+    {
+        let mut sess = session.lock();
+        for a in newly_created_assets {
+            sess.record_working_asset(a);
+        }
+        sess.commit_turn(user_prompt, turn_steps, reply.clone(), token_budget);
+    }
     let _ = tx.send(AgentEvent::Finished {
-        final_response: if final_text.is_empty() {
-            "已完成多步分析与工具执行。".into()
-        } else {
-            final_text
-        },
+        final_response: reply,
     });
 }
 
@@ -576,8 +1028,16 @@ fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<St
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        "run_python_workbench" => v
+            .get("code")
+            .or_else(|| v.get("python_script"))
+            .or_else(|| v.get("script"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         "run_python_cleaning" => v
-            .get("script")
+            .get("python_script")
+            .or_else(|| v.get("script"))
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
@@ -589,12 +1049,17 @@ fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<St
 
 fn friendly_tool_label(name: &str) -> &'static str {
     match name {
+        "ask_user" => "等待用户确认方案",
+        "inspect_tables" => "按需查表结构",
+        "run_python_workbench" => "Python 工作台剧本",
         "workspace_overview" => "感知工作台态势",
         "execute_sql" => "执行 DuckDB SQL",
         "profile_column" => "剖析列分布",
+        "generate_chart" => "生成交互图表",
         "control_table_view" => "同步表格视图",
         "manage_assets" => "管理库表资产",
         "export_data" => "无损导出数据",
+        "export_workbook" => "导出多表工作簿",
         "run_python_cleaning" => "Python 沙箱清洗",
         "query_telemetry_logs" => "检索诊断黑匣子",
         "manage_memory_and_skills" => "读写记忆与口令",
@@ -769,37 +1234,101 @@ pub fn infer_chart_spec_from_table(
         title: format!("{} · {} 按 {}", title, headers[y_i], headers[x_i]),
         x_label: headers[x_i].clone(),
         y_label: headers[y_i].clone(),
+        kind: AgentChartKind::Bar,
+        subtitle: None,
         points,
     })
 }
 
 fn build_partner_system_prompt(snap: &WorkbenchSnapshot, focus: &FocusContext) -> String {
+    let static_sys = build_static_system_prompt(snap);
+    let dyn_state = build_dynamic_workspace_state(snap, focus, None, &[], &[]);
+    format!("{}\n\n{}", static_sys, dyn_state)
+}
+
+/// 静态 System Prompt（整场会话字节级恒定不变，最大化云端与本地模型 KV-Cache 命中率）
+pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
     let cfg = &snap.settings.llm_config;
+    let posture = snap.settings.security_posture;
+    let local_trusted =
+        posture == SecurityPosture::TrustedIntranet || cfg.provider.is_local_or_intranet();
+
     let mut lines = vec![
-        "你是 Aurry（深空本地 AI 数据工作台）的常驻数据分析搭档。".to_string(),
+        "你是 Aurry（深空本地 AI 数据工作台）的统一智能调度大脑与数据分析搭档。用户只需表达目标，由你自主理解当前工作台状态并调度 SQL、Python、表格视图、影子草稿区、导入导出与资产管理能力替用户交付结果。".to_string(),
         cfg.assistant_style.prompt_directive().to_string(),
-        "工作原则：".to_string(),
-        "1. 结论先行、数字说话、善用结构化 Markdown（标题、加粗指标、简洁对比表格、重点引用块）；严禁机械客服套话。".to_string(),
-        "2. 人机同权：优先直接调用工具查数、筛选、排序、建表、清洗、导出或同步界面，而非只贴一段 SQL 让用户手动复制。".to_string(),
-        "3. 遇到 DuckDB SQL 语法或列名报错时主动自愈重试；发现异常值、空值或重复主键时简明提醒。".to_string(),
-        "4. 涉密保护：你会看到经 NIST FF1 格式保持加密或 ⟨人名_01⟩ 形式代号化的占位符，请直接原样在 SQL 或回答中引用，本机空气锁会自动无损还原，严禁擅自篡改占位符格式。".to_string(),
+        "核心执行纪律（快慢双通道 · 超大表防爆 · 主动交付）：".to_string(),
+        "1. 【快通道优先】遇到简单日常需求（单表汇总/排名/筛选/排序/去重/查重/异常排查/两表简单 JOIN），直接 1 次 `execute_sql` 或 `control_table_view` 或 `profile_column` 毫秒级搞定！严禁杀鸡用牛刀去写冗长 Python 剧本！".to_string(),
+        "2. 【按需查完整表结构】每轮消息头部 `<workspace_state>` 已展开当前聚焦表的完整全列；对于其他表或宽表，如需全部精确列名或按关键词/拼音找表，请先调用 `inspect_tables(tables/query)` 按需读取，绝不盲猜列名。".to_string(),
+        "3. 【千万行超大表铁律】凡标注 `[超大表]`（≥50万行）的数据表，严禁在 Python 中全表 `read_table` 或执行无 `LIMIT` 的全表明细拉取！必须用 `execute_sql` 或 `aurry.sql()` 做 DuckDB 向量化聚合/过滤并加 `LIMIT`。".to_string(),
+        "4. 【复合工程通道】当任务需要多表对账(`aurry.diff_tables`)、复杂中文文本/金额正则清洗、跨多表批量校验(`assert`)、单次输出多张定制图表(`aurry.chart`)、或打包多 Sheet Excel 报告(`aurry.export_workbook`)时，调用 `run_python_workbench` 一气呵成完成，并把重算下推给 `aurry.sql()`。".to_string(),
+        "5. 【意图澄清克制原则】绝大多数明确需求应直接执行交付；仅当存在真正影响业务口径的歧义（例如多张同名候选表、多种互斥统计口径、覆写 vs 新建表、全量 vs 抽样导出）时，才调用 `ask_user` 给出 2~4 个清晰可点选方案，用户点选后立即继续执行，绝不反复打扰。".to_string(),
+        "6. 【零破坏与影子分区护栏】严禁无审批 DROP/TRUNCATE 或直接覆写原表。清洗加工请建新表或写影子草稿分区(`__aurry_stage`)，转正/清理影子草稿使用 `manage_assets`；确实需要原地改删原表行时走 `execute_sql` 或 `aurry.propose_mutation` 触发差异预演待人确认。".to_string(),
+        "7. 【表达质感与上下文连贯】结论先行、数字说话、善用结构化 Markdown；你拥有本会话完整的多轮历史与工具执行记录，请充分承接前文的表名、口径与分析结论，不要重复问已确认的细节。".to_string(),
+        if local_trusted {
+            "8. 【本机/内网可信态势】上下文与预览配额已全面放开，可充分结合完整表结构与数据细节深度推理。".to_string()
+        } else {
+            "8. 【公网零真值隔离态势】Python 本地沙箱可在进程内存算真值，但严禁 `print()` 整张涉密明细表，请只输出聚合指标与精炼摘要；看到 NIST FF1 或 ⟨人名_01⟩ 占位符请原样引用，本机空气锁会在整场会话中保持一致代号并自动无损还原。".to_string()
+        },
     ];
 
     if !cfg.custom_system_prompt.trim().is_empty() {
-        lines.push(format!("【用户专属补充要求】{}", cfg.custom_system_prompt.trim()));
+        lines.push(format!(
+            "【用户专属补充要求】{}",
+            cfg.custom_system_prompt.trim()
+        ));
     }
 
-    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// 动态工作台态势块（附着在最新一轮 user 消息头部，零污染历史 KV-Cache）
+pub fn build_dynamic_workspace_state(
+    snap: &WorkbenchSnapshot,
+    focus: &FocusContext,
+    focused_full_cols: Option<&[aurry_proto::SheetColumn]>,
+    recent_human_actions: &[String],
+    working_set: &[String],
+) -> String {
+    let cfg = &snap.settings.llm_config;
+    let posture = snap.settings.security_posture;
+    let local_trusted =
+        posture == SecurityPosture::TrustedIntranet || cfg.provider.is_local_or_intranet();
+
+    let mut lines = Vec::new();
     lines.push(format!(
         "【当前态势】数据库：{}（{}）｜当前界面：{}｜审批策略：{}",
         focus.db_title,
-        if focus.is_in_memory { "内存工作台" } else { "本地用户库" },
+        if focus.is_in_memory {
+            "内存工作台"
+        } else {
+            "本地用户库"
+        },
         focus.stage_label,
         cfg.tool_approval_mode.label_cn()
     ));
 
     if let Some(ref tbl) = focus.active_table {
         lines.push(format!("当前聚焦表：{}", tbl.qualified_sql()));
+        if let Some(cols) = focused_full_cols
+            && !cols.is_empty()
+        {
+            let full_desc: Vec<String> = cols
+                .iter()
+                .map(|c| {
+                    let sec = match c.sensitivity {
+                        SensitivityLevel::Secret => "·涉密",
+                        SensitivityLevel::Sensitive => "·敏感",
+                        SensitivityLevel::Public => "",
+                    };
+                    format!("`{}`({}{})", c.name, c.short_type_badge(), sec)
+                })
+                .collect();
+            lines.push(format!(
+                "当前聚焦表完整字段（共 {} 列）：{}",
+                cols.len(),
+                full_desc.join(", ")
+            ));
+        }
     }
     if let Some(ref col) = focus.focused_column {
         lines.push(format!("当前聚焦列：{}", col));
@@ -819,7 +1348,41 @@ fn build_partner_system_prompt(snap: &WorkbenchSnapshot, focus: &FocusContext) -
         lines.push(format!("当前活跃排序：{}", focus.active_sorts.join("，")));
     }
 
-    let tbl_limit = cfg.context_table_limit.clamp(4, 200);
+    if !recent_human_actions.is_empty() {
+        lines.push(format!(
+            "用户近期界面操作轨迹：{}",
+            recent_human_actions.join(" → ")
+        ));
+    }
+
+    if !working_set.is_empty() {
+        lines.push(format!("本会话已产出工作集：{}", working_set.join("、")));
+    }
+
+    // 影子草稿分区实时态势
+    let shadow_cards: Vec<_> = snap
+        .folio_cards
+        .iter()
+        .filter(|c| c.table_ref.schema == crate::python_bridge::SHADOW_STAGE_SCHEMA)
+        .collect();
+    if !shadow_cards.is_empty() {
+        let names: Vec<String> = shadow_cards
+            .iter()
+            .map(|c| format!("{}({}行)", c.table_ref.name, c.row_count))
+            .collect();
+        lines.push(format!(
+            "【影子草稿分区 __aurry_stage 待审阅】共 {} 张：{}（可经 manage_assets promote_shadow_table 转正或 discard_shadow_schema 清空）",
+            shadow_cards.len(),
+            names.join("、")
+        ));
+    }
+
+    let base_limit = cfg.context_table_limit.clamp(4, 200);
+    let detail_limit = if local_trusted {
+        (base_limit * 2).min(64)
+    } else {
+        base_limit.min(24)
+    };
     let active_key = focus
         .active_table
         .as_ref()
@@ -839,25 +1402,86 @@ fn build_partner_system_prompt(snap: &WorkbenchSnapshot, focus: &FocusContext) -
     }
 
     if !visible_cards.is_empty() {
+        let total_visible = visible_cards.len();
         lines.push(format!(
-            "\n【当前已授权 AI 可见的数据表清单（显示 {} / {} 张）】",
-            visible_cards.len().min(tbl_limit),
-            visible_cards.len()
+            "\n【全库数据表索引（共 {} 张授权可见；重点展开前 {} 张，其余列举轻索引，任意表均可用 `inspect_tables` 按需读取完整全列）】",
+            total_visible,
+            total_visible.min(detail_limit)
         ));
-        for card in visible_cards.into_iter().take(tbl_limit) {
+        for card in visible_cards.iter().take(detail_limit) {
             let cols: Vec<String> = card
                 .preview_headers
                 .iter()
                 .zip(card.preview_types.iter())
-                .map(|(h, t)| format!("{}({})", h, t))
+                .enumerate()
+                .map(|(idx, (h, t))| {
+                    if card.preview_secret.get(idx).copied().unwrap_or(false) {
+                        format!("{}({}·涉密)", h, t)
+                    } else {
+                        format!("{}({})", h, t)
+                    }
+                })
                 .collect();
+            let more_hint = if card.column_count > card.preview_headers.len() {
+                format!(" …等共{}列", card.column_count)
+            } else {
+                String::new()
+            };
+            let large_badge = if card.row_count >= 500_000 {
+                " [超大表·请聚合或LIMIT]"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "- {} [分区:{} | {} 行 | {} 列] 字段预览: {}",
+                "- {} [分区:{} | {} 行 | {} 列]{} {}{}",
                 card.table_ref.name,
                 card.table_ref.schema,
                 card.row_count,
                 card.column_count,
-                cols.join(", ")
+                large_badge,
+                cols.join(", "),
+                more_hint
+            ));
+        }
+        if total_visible > detail_limit {
+            let compact_rest: Vec<String> = visible_cards
+                .iter()
+                .skip(detail_limit)
+                .take(180)
+                .map(|c| {
+                    let big = if c.row_count >= 500_000 { "·超大表" } else { "" };
+                    if c.table_ref.schema == "main" {
+                        format!(
+                            "{}({}行/{}列{})",
+                            c.table_ref.name, c.row_count, c.column_count, big
+                        )
+                    } else {
+                        format!(
+                            "{}.{}({}行/{}列{})",
+                            c.table_ref.schema, c.table_ref.name, c.row_count, c.column_count, big
+                        )
+                    }
+                })
+                .collect();
+            lines.push(format!("其余表轻索引：{}", compact_rest.join("、")));
+        }
+    }
+
+    if let Some(ref sess) = snap.import_session {
+        lines.push(format!(
+            "\n【当前导入预演区（{} 张待导表 / {} 个锁定文件，可用 aurry.staged_imports() / aurry.read_table(...) 探测清洗）】",
+            sess.tables.len(),
+            sess.locked_files.len()
+        ));
+        for t in sess.tables.iter().take(12) {
+            lines.push(format!(
+                "- id={} | 目标表:{} | 来源:{} | {} 行 {} 列 | 表头第 {} 行",
+                t.id,
+                t.target_table_name,
+                t.source_file_name,
+                t.row_count,
+                t.column_count,
+                t.header_row_idx + 1
             ));
         }
     }

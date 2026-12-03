@@ -31,13 +31,9 @@ pub fn make_dir(
 #[inline]
 pub fn rename(
     from: impl AsRef<Path>,
-    #[cfg_attr(not(debug_assertions), expect(unused_variables))] from_fd: Option<
-        crt_fd::Borrowed<'_>,
-    >,
+    #[allow(unused_variables)] from_fd: Option<crt_fd::Borrowed<'_>>,
     to: impl AsRef<Path>,
-    #[cfg_attr(not(debug_assertions), expect(unused_variables))] to_fd: Option<
-        crt_fd::Borrowed<'_>,
-    >,
+    #[allow(unused_variables)] to_fd: Option<crt_fd::Borrowed<'_>>,
 ) -> io::Result<()> {
     debug_assert!(from_fd.is_none());
     debug_assert!(to_fd.is_none());
@@ -51,13 +47,9 @@ pub fn rename(
 #[inline]
 pub fn replace(
     from: impl AsRef<Path>,
-    #[cfg_attr(not(debug_assertions), expect(unused_variables))] from_fd: Option<
-        crt_fd::Borrowed<'_>,
-    >,
+    #[allow(unused_variables)] from_fd: Option<crt_fd::Borrowed<'_>>,
     to: impl AsRef<Path>,
-    #[cfg_attr(not(debug_assertions), expect(unused_variables))] to_fd: Option<
-        crt_fd::Borrowed<'_>,
-    >,
+    #[allow(unused_variables)] to_fd: Option<crt_fd::Borrowed<'_>>,
 ) -> io::Result<()> {
     debug_assert!(from_fd.is_none());
     debug_assert!(to_fd.is_none());

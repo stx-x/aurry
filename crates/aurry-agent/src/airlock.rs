@@ -215,6 +215,25 @@ impl AirlockSession {
         self.enabled
     }
 
+    /// 跨轮会话态势同步：更新开关状态而不轮换会话级 AES-FF1 密钥与已分配实体代号
+    pub fn set_posture(&mut self, posture: SecurityPosture) {
+        self.enabled = posture == SecurityPosture::PublicAirlock;
+    }
+
+    /// 跨轮增量注册用户新增的自定义涉密词（保持既有代号编号稳定不重排）
+    pub fn register_custom_terms(&mut self, custom_secret_terms: &[String]) {
+        if !self.enabled || custom_secret_terms.is_empty() {
+            return;
+        }
+        let pairs: Vec<(String, String)> = custom_secret_terms
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| ("密词".to_string(), s))
+            .collect();
+        self.register_entities(&pairs);
+    }
+
     /// 运行期动态追加涉密实体（例如 SQL/画像工具新查询出的涉密列真值），自动重建 Aho-Corasick 自动机，确保零真值漏网
     pub fn register_entities(&mut self, entities: &[(String, String)]) {
         if !self.enabled || entities.is_empty() {

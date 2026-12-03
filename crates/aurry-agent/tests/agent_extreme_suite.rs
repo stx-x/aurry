@@ -424,7 +424,7 @@ fn module_f6_v2_simulator_chart_lens_radar_and_pro_config() -> Result<()> {
     let legacy_json = r#"{"provider":"DeepSeek","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat"}"#;
     let parsed_legacy: LlmConfig = serde_json::from_str(legacy_json)?;
     assert_eq!(parsed_legacy.reasoning_effort, ReasoningEffort::Medium);
-    assert_eq!(parsed_legacy.max_output_tokens, 4096);
+    assert_eq!(parsed_legacy.max_output_tokens, 8192);
     assert_eq!(parsed_legacy.tool_approval_mode, ToolApprovalMode::Standard);
     assert_eq!(parsed_legacy.assistant_style, AssistantStyle::Analyst);
     assert!(parsed_legacy.auto_ai_suggestions);
@@ -484,6 +484,8 @@ fn module_f7_tool_secret_rows_register_and_mask_reversibly() -> Result<()> {
         "execute_sql",
         &args_json,
         SecurityPosture::PublicAirlock,
+        aurry_proto::ToolApprovalMode::Standard,
+        false,
         &FocusContext::default(),
         &shared_kernel,
         &mut airlock,
@@ -514,5 +516,805 @@ fn module_f7_tool_secret_rows_register_and_mask_reversibly() -> Result<()> {
         out.llm_result_text,
         "密文必须支持 100% 无损逆向还原"
     );
+    Ok(())
+}
+
+/// F8: Python Workbench 原生能力桥 + 跨表 Diff + 多图交付 + 物理零破坏 + 双域零泄密与本地放开端到端验证
+#[test]
+fn module_f8_python_workbench_bridge_security_diff_charts_and_dual_domain() -> Result<()> {
+    use aurry_agent::{
+        AgentArtifactPayload, PythonWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_workbench_script,
+    };
+    use aurry_proto::{AgentChartKind, FocusContext, ToolApprovalMode, WorkbenchAction};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+    // 准备两张测试台账表（含涉密姓名/身份证列与对账差异）
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: "CREATE TABLE 台账_三月 (编号 VARCHAR, 区域 VARCHAR, 姓名 VARCHAR, 身份证号 VARCHAR, 金额 DOUBLE);
+                  INSERT INTO 台账_三月 VALUES
+                    ('A001', '西湖区', '王建国', '33010619850612341X', 1200.0),
+                    ('A002', '上城区', '李淑芬', '330102199011082128', 2500.0),
+                    ('A003', '滨江区', '赵志强', '330108198803156619', 1800.0);
+                  CREATE TABLE 台账_四月 (编号 VARCHAR, 区域 VARCHAR, 姓名 VARCHAR, 身份证号 VARCHAR, 金额 DOUBLE);
+                  INSERT INTO 台账_四月 VALUES
+                    ('A001', '西湖区', '王建国', '33010619850612341X', 1200.0),
+                    ('A002', '上城区', '李淑芬', '330102199011082128', 2900.0),
+                    ('A004', '余杭区', '周明远', '330110199207201134', 3100.0);"
+                .into(),
+            summary_tag: Some("初始化测试对账表".into()),
+        },
+        "测试",
+    )?;
+
+    let shared_kernel = Arc::new(Mutex::new(kernel));
+
+    // 1. Code-as-Action 复合剧本：多表感知 + DuckDB 下推 + 跨表 Diff + 守恒校验 + 零拷贝物化 + 连续产出 2 张不同形态图表
+    let composite_script = r#"
+tbls = aurry.tables()
+assert len(tbls) >= 2
+
+sc = aurry.schema("台账_三月")
+assert len(sc["columns"]) == 5
+
+agg = aurry.sql('SELECT "区域", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域" ORDER BY "总额" DESC')
+assert abs(sum(agg.nums("总额")) - 7200.0) < 1e-6
+
+diff = aurry.diff_tables("台账_三月", "台账_四月", keys=["编号"], compare_cols=["金额"])
+assert diff["only_in_left"] == 1
+assert diff["only_in_right"] == 1
+assert diff["value_mismatch"] == 1
+assert diff["exact_match"] == 1
+
+created = aurry.save_sql_table(
+    "四月区域汇总",
+    'SELECT "区域", COUNT(*) AS "笔数", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域"',
+    show=False,
+)
+assert created["row_count"] == 3
+
+aurry.chart(
+    "四月各区补贴对比",
+    "区域",
+    "金额(元)",
+    [(r[0], float(r[1])) for r in agg.rows],
+    kind="bar",
+    subtitle="DuckDB 下推聚合",
+)
+aurry.chart(
+    "月度对账结构",
+    "分类",
+    "记录数",
+    [("完全一致", diff["exact_match"]), ("金额差异", diff["value_mismatch"]), ("新增", diff["only_in_right"])],
+    kind="line",
+)
+print(f"对账完毕：一致={diff['exact_match']}，差异={diff['value_mismatch']}，新增={diff['only_in_right']}")
+summary_markdown = "四月总金额 **7,200.00 元**，对账发现 1 笔金额差异。"
+"#;
+
+    let out = run_workbench_script(
+        composite_script,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig::default(),
+    )?;
+    assert_eq!(out.charts.len(), 2, "一段 Python 剧本应能同时产出 2 张独立图表");
+    assert_eq!(out.charts[0].kind, AgentChartKind::Bar);
+    assert_eq!(out.charts[1].kind, AgentChartKind::Line);
+    assert_eq!(out.charts[0].subtitle.as_deref(), Some("DuckDB 下推聚合"));
+    assert_eq!(out.created_tables.len(), 1);
+    assert!(out.stdout_log.contains("对账完毕：一致=1，差异=1，新增=1"));
+    assert!(out.summary_markdown.as_deref().unwrap_or("").contains("7,200.00"));
+
+    // 2. 物理零破坏护栏：aurry.sql 严禁执行 DROP / DELETE；必须通过 propose_mutation 进入 L2 人工预演
+    let drop_res = run_workbench_script(
+        r#"aurry.sql('DROP TABLE "台账_三月"')"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig::default(),
+    );
+    assert!(drop_res.is_err(), "Python 桥接必须物理阻断 DROP TABLE");
+
+    let mut_out = run_workbench_script(
+        r#"
+res = aurry.propose_mutation('UPDATE "台账_三月" SET "金额" = 1500 WHERE "编号" = \'A001\'', reason='校准西湖区补贴')
+assert res["affected_rows"] == 1
+assert res["status"] == "pending_user_approval"
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig::default(),
+    )?;
+    assert!(mut_out.pending_l2_approval.is_some());
+    // 校验原表在用户点确认前纹丝未动
+    let orig_amt = shared_kernel
+        .lock()
+        .execute_readonly_sql_for_bridge(
+            r#"SELECT "金额" FROM "台账_三月" WHERE "编号" = 'A001'"#,
+            1,
+        )?;
+    assert_eq!(
+        orig_amt.rows[0][0].as_deref(),
+        Some("1200"),
+        "L2 预演提交前原表数据必须分毫无损"
+    );
+    let _ = shared_kernel
+        .lock()
+        .dispatch(WorkbenchAction::CancelPendingMutation, "测试");
+
+    // 3. 审批策略门控：ReadOnly 放行只读分析与画图但拦截写表；Strict 自动重定向至影子分区 __aurry_stage
+    let ro_ok = run_workbench_script(
+        r#"
+q = aurry.sql('SELECT "区域", SUM("金额") FROM "台账_三月" GROUP BY "区域"')
+aurry.chart("只读图", "区域", "金额", [(r[0], float(r[1])) for r in q.rows])
+print("RO_OK")
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            approval_mode: ToolApprovalMode::ReadOnly,
+            ..Default::default()
+        },
+    )?;
+    assert!(ro_ok.stdout_log.contains("RO_OK"));
+
+    let ro_write_blocked = run_workbench_script(
+        r#"aurry.save_table("禁止写入", ["a"], [["1"]])"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            approval_mode: ToolApprovalMode::ReadOnly,
+            ..Default::default()
+        },
+    );
+    assert!(ro_write_blocked.is_err(), "ReadOnly 模式下 save_table 必须被物理拦截");
+
+    let strict_out = run_workbench_script(
+        r#"
+res = aurry.save_table("严格模式产出", ["列A"], [["值1"]], schema="main", show=False)
+assert res["redirected_to_shadow"] is True
+assert res["schema"] == "__aurry_stage"
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            approval_mode: ToolApprovalMode::Strict,
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        strict_out
+            .created_tables
+            .iter()
+            .any(|(name, _)| name.starts_with(SHADOW_STAGE_SCHEMA)),
+        "Strict 策略下写入应自动重定向至影子草稿分区"
+    );
+
+    // 4. 公网零泄密（污点追踪 + 动态空气锁登记 + 出口熔断） vs 本地可信模型放开上下文
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+    let dump_script = r#"
+q = aurry.sql('SELECT "姓名", "身份证号", "金额" FROM "台账_三月"')
+for i in range(65):
+    for row in q.rows:
+        print(f"line-{i}: {row[0]} {row[1]} {row[2]}")
+"#;
+    let tool_args = serde_json::json!({
+        "title": "涉密污点与出口熔断实测",
+        "code": dump_script,
+    })
+    .to_string();
+    let pub_outcome = aurry_agent::tools::execute_tool_call(
+        "run_python_workbench",
+        &tool_args,
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+    assert!(pub_outcome.ok, "剧本应安全完成: {}", pub_outcome.llm_result_text);
+    assert!(
+        pub_outcome.llm_result_text.contains("已触发公网数据面出口熔断"),
+        "公网模式大量打印涉密表必须触发出口硬熔断"
+    );
+    if let Some(AgentArtifactPayload::PythonWorkbenchResult {
+        tainted_secret_columns,
+        ..
+    }) = &pub_outcome.artifact
+    {
+        assert!(
+            tainted_secret_columns.iter().any(|c| c == "姓名")
+                && tainted_secret_columns.iter().any(|c| c == "身份证号"),
+            "污点追踪应精准捕获涉密列: {:?}",
+            tainted_secret_columns
+        );
+    } else {
+        panic!("应返回 PythonWorkbenchResult 产物");
+    }
+
+    let mut stats = AirlockMaskStats::default();
+    let outbound = airlock.mask_outbound(&pub_outcome.llm_result_text, &mut stats);
+    assert!(
+        !outbound.contains("王建国")
+            && !outbound.contains("李淑芬")
+            && !outbound.contains("33010619850612341X"),
+        "公网出境报文绝不允许残留任何原始涉密真值: {}",
+        outbound
+    );
+    assert!(stats.fpe_count > 0 && stats.entity_count > 0);
+
+    // 本地/内网可信模型放开上下文预算（同样输出 65*3=195 行不触发公网 48 行熔断）
+    let local_out = run_workbench_script(
+        dump_script,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            posture: SecurityPosture::TrustedIntranet,
+            local_trusted_context: true,
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        !local_out.stdout_truncated,
+        "本地/内网可信模型应放开上下文输出配额"
+    );
+    assert!(local_out.stdout_log.contains("line-64:"));
+
+    // 5. 沙箱越狱 + 隐藏桥接句柄 + 非法文件导入物理拦截
+    for malicious in [
+        "import os",
+        "open('/etc/passwd')",
+        "__aurry_bridge_call__('tables', '{}')",
+        "aurry.import_files(['/etc/passwd'])",
+    ] {
+        let r = run_workbench_script(
+            malicious,
+            Arc::clone(&shared_kernel),
+            PythonWorkbenchConfig::default(),
+        );
+        assert!(r.is_err(), "恶意调用 `{}` 必须被物理拦截", malicious);
+    }
+
+    // 6. 多 Sheet 自定义查询 Excel 工作簿交付 + 涉密脱敏端到端验证
+    let wb_path = dir.path().join("多表审计简报.xlsx");
+    shared_kernel.lock().dispatch(
+        WorkbenchAction::ExportQueriesToWorkbook {
+            sheets: vec![
+                (
+                    "区域汇总".into(),
+                    r#"SELECT "区域", COUNT(*) AS "人数", SUM("金额") AS "合计" FROM "台账_四月" GROUP BY "区域""#.into(),
+                ),
+                (
+                    "明细清单".into(),
+                    r#"SELECT "编号", "姓名", "身份证号", "金额" FROM "台账_四月""#.into(),
+                ),
+            ],
+            target_path: wb_path.clone(),
+            mask_secret_columns: true,
+        },
+        "测试",
+    )?;
+    assert!(wb_path.exists(), "多 Sheet 工作簿应成功落盘");
+    let receipt = shared_kernel
+        .lock()
+        .snapshot()?
+        .last_export_receipt
+        .expect("应记录导出回执");
+    assert_eq!(receipt.row_count, 6, "3 行汇总 + 3 行明细应共导出 6 行");
+
+    // 反向用纯 Rust 解析该多 Sheet Excel，验证 2 个 Sheet 与涉密脱敏均生效
+    let mut verify_kernel = WorkbenchKernel::bootstrap_with_meta(None, None)?;
+    verify_kernel.dispatch(
+        WorkbenchAction::StageImportFiles {
+            paths: vec![wb_path],
+        },
+        "测试",
+    )?;
+    let vsnap = verify_kernel.snapshot()?;
+    let vsess = vsnap.import_session.expect("应识别导出工作簿");
+    assert_eq!(vsess.tables.len(), 2, "工作簿应包含 2 个 Sheet");
+    let detail_tbl = vsess
+        .tables
+        .iter()
+        .find(|t| t.sheet_name.as_deref() == Some("明细清单"))
+        .expect("应包含「明细清单」Sheet");
+    let joined_preview: String = detail_tbl
+        .preview_rows
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        !joined_preview.contains("王建国") && !joined_preview.contains("33010619850612341X"),
+        "mask_secret_columns=true 导出工作簿不得包含原始涉密真值: {}",
+        joined_preview
+    );
+
+    Ok(())
+}
+
+/// F9: 按需表结构发现（拼音搜表 + 18 列宽表全字段展开 + 涉密样本空气锁 + Python search_tables + 快通道工具排序）
+#[test]
+fn module_f9_on_demand_inspect_tables_pinyin_wide_table_and_search_bridge() -> Result<()> {
+    use aurry_agent::{PythonWorkbenchConfig, build_unified_tool_definitions, run_workbench_script};
+    use aurry_proto::{FocusContext, ToolApprovalMode, WorkbenchAction};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    // 1. 工具定义应将快通道 execute_sql 与按需发现 inspect_tables 置顶
+    let defs = build_unified_tool_definitions();
+    assert_eq!(defs[0].name, "execute_sql");
+    assert_eq!(defs[1].name, "inspect_tables");
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+    // 构造 18 列宽表 + 另一张中文业务表
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: "CREATE TABLE 补贴发放明细 (
+                    编号 VARCHAR, 姓名 VARCHAR, 身份证号 VARCHAR, 区域 VARCHAR, 街道 VARCHAR, 社区 VARCHAR,
+                    补贴类别 VARCHAR, 发放月份 VARCHAR, 应发金额 DOUBLE, 扣款金额 DOUBLE, 实发金额 DOUBLE,
+                    开户行 VARCHAR, 银行卡号 VARCHAR, 审核人 VARCHAR, 复核人 VARCHAR, 批次号 VARCHAR,
+                    状态 VARCHAR, 最终审计备注_第18列 VARCHAR
+                  );
+                  INSERT INTO 补贴发放明细 VALUES (
+                    'S01','陈建华','33010619820415221X','西湖区','文新街道','星洲社区',
+                    '高龄津贴','2026-04',1500,0,1500,
+                    '工商银行','6222021202012345678','张审','李复','B202604',
+                    '已发放','第十八列精准可见'
+                  );
+                  CREATE TABLE 财务报销台账 (单号 VARCHAR, 部门 VARCHAR, 金额 DOUBLE);
+                  INSERT INTO 财务报销台账 VALUES ('CW01', '信息科', 3200.0);"
+                .into(),
+            summary_tag: Some("初始化宽表与业务表".into()),
+        },
+        "测试",
+    )?;
+
+    let shared_kernel = Arc::new(Mutex::new(kernel));
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+
+    // 2. 用拼音首字母 "bt" 按需检索，验证返回全部 18 列（含第 18 列）且涉密样本自动入空气锁
+    let args = serde_json::json!({
+        "query": "bt",
+        "include_sample": true
+    })
+    .to_string();
+    let out = aurry_agent::tools::execute_tool_call(
+        "inspect_tables",
+        &args,
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+    assert!(out.ok, "inspect_tables 应执行成功: {}", out.llm_result_text);
+    assert!(
+        out.llm_result_text.contains("补贴发放明细")
+            && out.llm_result_text.contains("最终审计备注_第18列")
+            && out.llm_result_text.contains("18 列"),
+        "应完整返回第 18 列结构而非被前 6 列截断: {}",
+        out.llm_result_text
+    );
+    assert!(
+        !out.llm_result_text.contains("财务报销台账"),
+        "按需检索应只返回匹配表，不注入无关表噪音"
+    );
+
+    let mut stats = AirlockMaskStats::default();
+    let masked = airlock.mask_outbound(&out.llm_result_text, &mut stats);
+    assert!(
+        !masked.contains("陈建华") && !masked.contains("33010619820415221X"),
+        "inspect_tables 样例出境后严禁残留涉密明文: {}",
+        masked
+    );
+
+    // 3. 验证 Python Workbench 内 aurry.search_tables("cw") 拼音搜表
+    let py_out = run_workbench_script(
+        r#"
+hits = aurry.search_tables("cw")
+assert len(hits) == 1 and hits[0]["name"] == "财务报销台账"
+print("PY_SEARCH_OK:", hits[0]["name"])
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig::default(),
+    )?;
+    assert!(py_out.stdout_log.contains("PY_SEARCH_OK: 财务报销台账"));
+
+    Ok(())
+}
+
+/// F10: 影子草稿分区转正（含覆盖自动留存撤回快照）/ 清空闭环 + 0 Token Python 配方持久化与本地复跑
+#[test]
+fn module_f10_shadow_promote_discard_and_zero_token_python_recipe() -> Result<()> {
+    use aurry_agent::{PythonWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_workbench_script};
+    use aurry_proto::{FocusContext, SkillKind, ToolApprovalMode, WorkbenchAction};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: "CREATE TABLE 正式台账 (编号 VARCHAR, 金额 DOUBLE);
+                  INSERT INTO 正式台账 VALUES ('1', 100.0);"
+                .into(),
+            summary_tag: Some("初始化正式表".into()),
+        },
+        "测试",
+    )?;
+    let shared_kernel = Arc::new(Mutex::new(kernel));
+
+    // 1. Strict 策略写入影子分区 -> 原子覆盖转正 -> 一键撤回恢复原表
+    let stage_out = run_workbench_script(
+        r#"
+res = aurry.save_table("正式台账", ["编号", "金额"], [["1", "999.0"], ["2", "200.0"]], schema="main", show=False)
+assert res["schema"] == "__aurry_stage"
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            approval_mode: ToolApprovalMode::Strict,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(stage_out.created_tables.len(), 1);
+
+    let shadow_ref = shared_kernel
+        .lock()
+        .snapshot()?
+        .folio_cards
+        .into_iter()
+        .find(|c| c.table_ref.schema == SHADOW_STAGE_SCHEMA && c.table_ref.name == "正式台账")
+        .expect("应存在影子草稿表")
+        .table_ref;
+
+    // 覆盖转正：新数据生效且自动回收空影子分区，同时留存撤回快照
+    shared_kernel.lock().dispatch(
+        WorkbenchAction::PromoteShadowTable {
+            table: shadow_ref,
+            target_schema: "main".into(),
+            overwrite: true,
+        },
+        "用户",
+    )?;
+    let after_promote = shared_kernel.lock().snapshot()?;
+    assert!(
+        !after_promote
+            .folio_cards
+            .iter()
+            .any(|c| c.table_ref.schema == SHADOW_STAGE_SCHEMA),
+        "影子表全部转正后应自动回收影子分区"
+    );
+    let promoted_cnt = shared_kernel
+        .lock()
+        .execute_readonly_sql_for_bridge("SELECT COUNT(*) FROM \"正式台账\"", 1)?;
+    assert_eq!(promoted_cnt.rows[0][0].as_deref(), Some("2"));
+
+    // 覆盖前留存的撤回快照应能一键恢复原 1 行正式表！
+    assert!(after_promote.can_undo_mutation);
+    shared_kernel
+        .lock()
+        .dispatch(WorkbenchAction::UndoLastMutation, "用户")?;
+    let restored_cnt = shared_kernel
+        .lock()
+        .execute_readonly_sql_for_bridge("SELECT COUNT(*) FROM \"正式台账\"", 1)?;
+    assert_eq!(
+        restored_cnt.rows[0][0].as_deref(),
+        Some("1"),
+        "覆盖转正后应支持一键撤回至原正式表"
+    );
+
+    // 2. DiscardShadowSchema 一键零残留清空
+    run_workbench_script(
+        r#"
+aurry.stage_table("草稿A", ["k"], [["1"]])
+aurry.stage_table("草稿B", ["k"], [["2"]])
+"#,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig::default(),
+    )?;
+    assert_eq!(
+        shared_kernel
+            .lock()
+            .snapshot()?
+            .folio_cards
+            .iter()
+            .filter(|c| c.table_ref.schema == SHADOW_STAGE_SCHEMA)
+            .count(),
+        2
+    );
+    shared_kernel
+        .lock()
+        .dispatch(WorkbenchAction::DiscardShadowSchema, "用户")?;
+    assert!(
+        !shared_kernel
+            .lock()
+            .snapshot()?
+            .folio_cards
+            .iter()
+            .any(|c| c.table_ref.schema == SHADOW_STAGE_SCHEMA)
+    );
+
+    // 3. 通过 Agent 工具固化 0 Token Python 配方 -> 持久化读出 -> 0 Token 本地确定性复跑
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+    let recipe_script = r#"
+q = aurry.sql('SELECT COUNT(*) AS cnt, SUM("金额") AS total FROM "正式台账"')
+print(f"RECIPE_OK: cnt={q.rows[0][0]} total={q.rows[0][1]}")
+"#;
+    let save_args = serde_json::json!({
+        "op": "save_python_recipe",
+        "trigger": "月度体检",
+        "title": "0 Token 正式台账体检",
+        "prompt_template": recipe_script,
+    })
+    .to_string();
+    let save_out = aurry_agent::tools::execute_tool_call(
+        "manage_memory_and_skills",
+        &save_args,
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+    assert!(save_out.ok, "固化配方应成功: {}", save_out.llm_result_text);
+
+    let saved = shared_kernel
+        .lock()
+        .snapshot()?
+        .procedural_skills
+        .into_iter()
+        .find(|s| s.trigger == "/月度体检")
+        .expect("应成功持久化 /月度体检 配方");
+    assert_eq!(saved.kind, SkillKind::PythonRecipe);
+
+    let replay = run_workbench_script(
+        &saved.prompt_template,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            posture: SecurityPosture::TrustedIntranet,
+            local_trusted_context: true,
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        replay.stdout_log.contains("RECIPE_OK: cnt=1"),
+        "0 Token 配方复跑输出应准确命中: {}",
+        replay.stdout_log
+    );
+
+    Ok(())
+}
+
+/// Module F11（v4.5 AI 大脑架构验证）：
+/// 1. `AgentSessionState` 多轮完整历史记忆（零 600 字截断）+ 热/温/冷三层压缩 + 工作集永不遗忘
+/// 2. 会话级持久 `AirlockSession` 跨轮 AES-FF1 密钥与实体代号稳定性
+/// 3. 静态 KV-Cache System Prompt 字节级恒定 vs 动态 `<workspace_state>` 超大表警示/人类操作轨迹注入
+/// 4. `schemars` 自动生成 `ask_user` 严格 Schema + `manage_assets` 影子分区转正/清空 + `export_data` 批量目录导出
+#[test]
+fn module_f11_v4_5_stateful_brain_session_airlock_ask_user_and_shadow_tools() -> Result<()> {
+    use aurry_agent::{PythonWorkbenchConfig, run_workbench_script};
+    use aurry_proto::{FocusContext, ToolApprovalMode};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    // 1. 验证多轮大脑记忆（无 600 字截断）与温区折叠 + 冷区压缩
+    let mut sess = aurry_agent::AgentSessionState::new();
+    sess.record_working_asset("派生表「月度异常汇总」(120行)");
+    for turn_i in 1..=6 {
+        let long_reply = format!(
+            "第 {} 轮分析详细报告：{}",
+            turn_i,
+            "核心业务发现金额差异集中在华东大区，需重点复核跨期凭证。".repeat(30)
+        );
+        assert!(long_reply.chars().count() > 750);
+        let tc = aurry_agent::ToolCallItem {
+            id: format!("call_{}", turn_i),
+            name: "execute_sql".into(),
+            arguments: r#"{"sql":"SELECT 1"}"#.into(),
+        };
+        let step_msgs = vec![
+            aurry_agent::ChatMessage::assistant(String::new(), None, vec![tc]),
+            aurry_agent::ChatMessage::tool_result(
+                format!("call_{}", turn_i),
+                "execute_sql".to_string(),
+                format!("SQL 返回详细结果：{}", "样本行数据记录_".repeat(50)),
+            ),
+        ];
+        sess.commit_turn(
+            format!("请分析第 {} 批数据", turn_i),
+            step_msgs,
+            long_reply,
+            // 暂不触发冷区压缩，先验证热区/温区
+            100_000,
+        );
+    }
+    let prompt_msgs = sess.build_prompt_messages(
+        "STATIC_SYSTEM_PROMPT".into(),
+        "当前聚焦表：测试表",
+        "基于刚才第 6 轮的结论继续展开",
+    );
+    assert_eq!(prompt_msgs[0].role, "system");
+    assert_eq!(prompt_msgs[0].content, "STATIC_SYSTEM_PROMPT");
+    // 最近 4 轮（热区）中的助手回复应 > 750 字完整保留，零 600 字截断！
+    let latest_hist_assistant = prompt_msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && m.content.contains("第 6 轮分析详细报告"))
+        .expect("应完整保留第 6 轮助手回复");
+    assert!(
+        latest_hist_assistant.content.chars().count() > 750,
+        "热区回复严禁 600 字截断，实际长度 {}",
+        latest_hist_assistant.content.chars().count()
+    );
+    // 较早轮次（温区第 1 轮）的超长工具回执应自动折叠，但仍保留 tool role 与 tool_call_id 协议完整
+    let folded_tool = prompt_msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_1"))
+        .expect("应保留第 1 轮 tool_result 以维持协议配对");
+    assert!(
+        folded_tool.content.contains("已折叠历史工具回执"),
+        "温区长工具回执应被结构化折叠: {}",
+        folded_tool.content
+    );
+    // 触发冷区压缩：低预算下自动将最老 2 轮压进 compacted_summary 且保留工作集与最近 4 轮
+    sess.compact_if_needed(200);
+    assert!(
+        sess.compacted_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("月度异常汇总")),
+        "冷区压缩摘要必须完整保留会话工作集资产"
+    );
+
+    // 2. 验证会话级持久 AirlockSession 跨轮密钥与代号 100% 稳定一致
+    let mut sess_air = aurry_agent::AgentSessionState::new();
+    let (masked_t1, id_cipher_t1) = {
+        let a = sess_air.ensure_airlock(
+            SecurityPosture::PublicAirlock,
+            &[("人名".into(), "张三丰".into())],
+            &["绝密项目甲".into()],
+        );
+        let mut st = aurry_agent::AirlockMaskStats::default();
+        let m = a.mask_outbound("核查张三丰身份证110101199001011234参与绝密项目甲", &mut st);
+        let id_only = a.mask_outbound("110101199001011234", &mut st);
+        (m, id_only)
+    };
+    assert!(!masked_t1.contains("张三丰"));
+    assert!(!masked_t1.contains("110101199001011234"));
+    // 第 2 轮增量注册新实体「李四」，既有「张三丰」代号与身份证 FF1 密文必须与第 1 轮完全一致！
+    let (masked_t2, id_cipher_t2) = {
+        let a = sess_air.ensure_airlock(
+            SecurityPosture::PublicAirlock,
+            &[
+                ("人名".into(), "张三丰".into()),
+                ("人名".into(), "李四海".into()),
+            ],
+            &["绝密项目甲".into()],
+        );
+        let mut st = aurry_agent::AirlockMaskStats::default();
+        let m = a.mask_outbound("核查张三丰身份证110101199001011234参与绝密项目甲", &mut st);
+        let id_only = a.mask_outbound("110101199001011234", &mut st);
+        (m, id_only)
+    };
+    assert_eq!(
+        masked_t1, masked_t2,
+        "跨轮持久空气锁必须保持实体代号与 FF1 密文严格一致"
+    );
+    assert_eq!(id_cipher_t1, id_cipher_t2);
+
+    // 3. 验证 schemars 生成的 ask_user Schema 合法且包含 question & options
+    let defs = aurry_agent::build_unified_tool_definitions();
+    let ask_def = defs
+        .iter()
+        .find(|d| d.name == "ask_user")
+        .expect("统一工具清单应包含 ask_user");
+    let props = ask_def.parameters.get("properties").expect("应包含 properties");
+    assert!(props.get("question").is_some());
+    assert!(props.get("options").is_some());
+    assert!(ask_def.parameters.get("$schema").is_none(), "应清理顶层 $schema 兼容全模型");
+
+    // 4. 验证静态 System Prompt 字节恒定 + manage_assets 影子分区全生命周期 + 批量目录导出
+    let tmp = tempdir()?;
+    let meta_path = tmp.path().join("meta_v45.sqlite");
+    let kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let shared_kernel = Arc::new(Mutex::new(kernel));
+
+    let sys_before = {
+        let s = shared_kernel.lock().snapshot()?;
+        aurry_agent::harness::build_static_system_prompt(&s)
+    };
+
+    // 通过 Python Strict 模式在影子分区 __aurry_stage 创建一张草稿表
+    let py_code = r#"
+aurry.stage_table("清洗草稿表", ["项目", "金额"], [["A项目", "100"], ["B项目", "200"]])
+"#;
+    let out = run_workbench_script(
+        py_code,
+        Arc::clone(&shared_kernel),
+        PythonWorkbenchConfig {
+            posture: SecurityPosture::PublicAirlock,
+            approval_mode: ToolApprovalMode::Strict,
+            ..Default::default()
+        },
+    )?;
+    assert!(out.snapshot_mutated);
+
+    // 静态 System Prompt 必须与建表前逐字节一致（100% KV-Cache 友好），而动态 workspace_state 应包含影子区警示
+    let (sys_after, dyn_state) = {
+        let s = shared_kernel.lock().snapshot()?;
+        (
+            aurry_agent::harness::build_static_system_prompt(&s),
+            aurry_agent::harness::build_dynamic_workspace_state(
+                &s,
+                &FocusContext::default(),
+                None,
+                &["打开表 main.原始账单".into()],
+                &["派生表「清洗草稿表」".into()],
+            ),
+        )
+    };
+    assert_eq!(sys_before, sys_after, "静态 System Prompt 必须字节级恒定");
+    assert!(dyn_state.contains("__aurry_stage"));
+    assert!(dyn_state.contains("打开表 main.原始账单"));
+    assert!(dyn_state.contains("派生表「清洗草稿表」"));
+
+    // 经由 AI 统一工具 manage_assets 将影子草稿表转正至 main
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+    let promote_out = aurry_agent::tools::execute_tool_call(
+        "manage_assets",
+        &serde_json::json!({
+            "op": "promote_shadow_table",
+            "table_name": "清洗草稿表",
+            "schema_name": "main",
+            "overwrite": false
+        })
+        .to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+    assert!(promote_out.ok, "AI 应可自主转正影子表: {}", promote_out.llm_result_text);
+    let has_promoted = shared_kernel
+        .lock()
+        .snapshot()?
+        .folio_cards
+        .iter()
+        .any(|c| c.table_ref.schema == "main" && c.table_ref.name == "清洗草稿表");
+    assert!(has_promoted, "转正后 main 分区应存在「清洗草稿表」");
+
+    // 再清空影子草稿区
+    let discard_out = aurry_agent::tools::execute_tool_call(
+        "manage_assets",
+        &serde_json::json!({ "op": "discard_shadow_schema" }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &shared_kernel,
+        &mut airlock,
+    );
+    assert!(discard_out.ok, "AI 应可自主清空影子分区: {}", discard_out.llm_result_text);
+
+    // 5. 验证 RustPython 内置 Ruff Python 3.13 实时语法诊断器（零额外依赖）
+    assert!(
+        aurry_agent::check_python_syntax_with_ruff("res = aurry.sql('SELECT 1')\nprint(res)")
+            .is_empty(),
+        "合法 Python 代码不应报语法错误"
+    );
+    let bad_diags = aurry_agent::check_python_syntax_with_ruff("def broken(:\n    pass");
+    assert!(
+        !bad_diags.is_empty(),
+        "非法 Python 语法必须被 Ruff 解析器捕获并产出精确字节范围诊断"
+    );
+
     Ok(())
 }

@@ -6,7 +6,8 @@ use aurry_proto::{
     WorkbenchAction,
 };
 use aurry_storage::cn_format::{
-    format_cn_rows, matches_pinyin_text, soften_secret_preview, visual_char_width,
+    format_cn_rows, format_cn_table_rows, matches_pinyin_text, soften_secret_preview,
+    visual_char_width,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -844,8 +845,9 @@ impl AurryWorkspace {
                                                                             )
                                                                             .child(format!(
                                                                                 "{} · {}列",
-                                                                                format_cn_rows(
-                                                                                    card.row_count
+                                                                                format_cn_table_rows(
+                                                                                    card.row_count,
+                                                                                    card.table_ref.is_view
                                                                                 )
                                                                                 .replace(" 行", "行"),
                                                                                 card.column_count
@@ -1224,7 +1226,7 @@ impl AurryWorkspace {
                                     .text_color(pal.ink_faint)
                                     .child(format!(
                                         "{} · {} 列",
-                                        format_cn_rows(card.row_count),
+                                        format_cn_table_rows(card.row_count, card.table_ref.is_view),
                                         card.column_count
                                     )),
                             ),
@@ -1711,7 +1713,7 @@ impl AurryWorkspace {
                             .child(format!(
                                 "预演前 {} 行 · 完整导出共 {} · {} 列",
                                 preview_row_cnt,
-                                format_cn_rows(card.row_count),
+                                format_cn_table_rows(card.row_count, card.table_ref.is_view),
                                 card.column_count
                             )),
                     )

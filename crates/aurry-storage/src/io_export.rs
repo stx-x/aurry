@@ -135,6 +135,63 @@ pub fn export_tables_to_xlsx_workbook(
     })
 }
 
+/// 将多条自定义查询 SQL（按 `(sheet_name, sql, columns)` 顺序）无损导出为同一份多 Sheet Excel 交付工作簿
+pub fn export_queries_to_xlsx_workbook(
+    conn: &Connection,
+    sheets: &[(String, String, Vec<SheetColumn>)],
+    target_path: &Path,
+    mask_secret_columns: bool,
+) -> Result<ExportReceipt> {
+    if sheets.is_empty() {
+        bail!("工作簿至少需要包含一个 Sheet 查询");
+    }
+    let started = Instant::now();
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut workbook = Workbook::new();
+    let mut used_sheet_names = HashSet::new();
+    let mut total_rows = 0u64;
+    let mut total_cols = 0usize;
+
+    for (raw_name, raw_sql, cols) in sheets {
+        let statements = split_sql_statements(raw_sql.trim().trim_end_matches(';'));
+        let Some(last_raw) = statements.last() else {
+            bail!("Sheet「{}」未提供有效查询 SQL", raw_name);
+        };
+        let core_sql = strip_leading_sql_comments(last_raw.trim().trim_end_matches(';'));
+        if !is_select_like_sql(core_sql) {
+            bail!("Sheet「{}」仅支持导出只读查询结果", raw_name);
+        }
+        let sheet_name = unique_excel_sheet_name(raw_name, &mut used_sheet_names);
+        let (rows, col_cnt) = write_query_to_workbook_sheet(
+            conn,
+            &mut workbook,
+            core_sql,
+            cols,
+            &sheet_name,
+            mask_secret_columns,
+        )?;
+        total_rows += rows;
+        total_cols = total_cols.max(col_cnt);
+    }
+
+    workbook
+        .save(target_path)
+        .with_context(|| format!("保存多 Sheet Excel 工作簿失败：{}", target_path.display()))?;
+
+    Ok(ExportReceipt {
+        path: target_path.to_path_buf(),
+        format: ExportFormat::Xlsx,
+        row_count: total_rows,
+        col_count: total_cols,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 fn export_single_query_to_xlsx(
     conn: &Connection,
     core_sql: &str,

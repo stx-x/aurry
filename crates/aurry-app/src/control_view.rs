@@ -3136,7 +3136,7 @@ impl AurryWorkspace {
                                     .flex()
                                     .gap(px(2.0))
                                     .children(
-                                        [(2048u32, "2K"), (4096, "4K"), (8192, "8K"), (16384, "16K")]
+                                        [(4096u32, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(i, (tok, lbl))| {
@@ -3209,7 +3209,7 @@ impl AurryWorkspace {
                                     .flex()
                                     .gap(px(2.0))
                                     .children(
-                                        [(4usize, "4步"), (6, "6步"), (8, "8步"), (12, "12步")]
+                                        [(8usize, "8步"), (12, "12步"), (18, "18步"), (24, "24步")]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(i, (st, lbl))| {
@@ -3628,8 +3628,12 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let cfg = &self.snapshot.settings.llm_config;
         let cur_preset = cfg.provider;
+        let active_custom = cfg.active_custom_endpoint().cloned();
+        let custom_endpoints = cfg.custom_endpoints.clone();
+        let active_display = cfg.active_display_name();
+        let active_requires_key = cfg.active_requires_api_key();
         let key_masked = self.snapshot.llm_api_key_masked.clone();
-        let pkey_clear = cur_preset.key().to_string();
+        let pkey_clear = cfg.active_keychain_key();
         let testing = self.llm_testing;
         let test_status = self.llm_test_status.clone();
 
@@ -3646,7 +3650,7 @@ impl AurryWorkspace {
                     .gap(px(12.0))
                     .child(Self::pane_header(
                         "大模型推理引擎",
-                        "内置 11 款国产、海外及本机/政务内网兼容协议端点 · 各供应商独立记忆自定义端点与模型",
+                        "内置 11 款主流与本机/政务内网引擎，支持不限个数自定义名称接口与独立密钥隔离",
                         pal.pulse,
                         pal,
                         ts,
@@ -3664,10 +3668,10 @@ impl AurryWorkspace {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.pulse)
-                            .child(format!("{} · {}", cur_preset.label_cn(), cfg.model)),
+                            .child(format!("{} · {}", active_display, cfg.model)),
                     ),
             )
-            // 11 款供应商半透明光感胶囊
+            // 内置供应商 + 全部用户自定义接口（不限个数）+ 一键新增按钮
             .child(
                 div()
                     .w_full()
@@ -3675,7 +3679,7 @@ impl AurryWorkspace {
                     .flex_wrap()
                     .gap(px(7.5))
                     .children(LlmProviderPreset::ALL.into_iter().enumerate().map(|(i, p)| {
-                        let active = cur_preset == p;
+                        let active = active_custom.is_none() && cur_preset == p;
                         let is_local = p.is_local_or_intranet();
                         div()
                             .id(("llm-preset", i))
@@ -3710,8 +3714,209 @@ impl AurryWorkspace {
                                 d.child(div().size(px(5.0)).rounded_full().bg(pal.jade_ok))
                             })
                             .child(p.label_cn())
-                    })),
+                    }))
+                    .children(custom_endpoints.into_iter().enumerate().map(|(ci, ep)| {
+                        let ep_id = ep.id.clone();
+                        let ep_name = if ep.name.trim().is_empty() {
+                            format!("自定义接口 {}", ci + 1)
+                        } else {
+                            ep.name.clone()
+                        };
+                        let is_active = active_custom
+                            .as_ref()
+                            .is_some_and(|a| a.id == ep.id);
+                        div()
+                            .id(("llm-custom-ep", ci))
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .border_1()
+                            .when(is_active, |d| {
+                                d.bg(pal.accent_soft)
+                                    .border_color(pal.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent)
+                            })
+                            .when(!is_active, |d| {
+                                d.bg(pal.glass_pill)
+                                    .border_color(pal.glass_border)
+                                    .text_color(pal.ink_secondary)
+                                    .hover(|s| {
+                                        s.border_color(pal.accent_border)
+                                            .text_color(pal.ink_primary)
+                                    })
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(ts.micro)
+                            .on_click(cx.listener(move |this, _, win, cx| {
+                                this.select_custom_llm_endpoint(ep_id.clone(), win, cx);
+                            }))
+                            .child(vec_icon(
+                                IconName::Link2,
+                                10.5,
+                                if is_active {
+                                    pal.accent
+                                } else {
+                                    pal.ink_faint
+                                },
+                            ))
+                            .child(ep_name)
+                    }))
+                    .child(
+                        div()
+                            .id("llm-add-custom-ep-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .bg(pal.accent_soft)
+                            .hover(|s| s.border_color(pal.accent))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .text_size(ts.micro)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.accent)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                this.add_custom_llm_endpoint(win, cx);
+                            }))
+                            .child(vec_icon(IconName::Plus, 11.0, pal.accent))
+                            .child("新增自定义接口"),
+                    ),
             )
+            // 自定义接口专属编辑行：自定义名称 + 协议格式切换 + 删除此接口
+            .when_some(active_custom.clone(), |col, ep| {
+                let ep_id_del = ep.id.clone();
+                let cur_wire = ep.wire_format;
+                col.child(
+                    div()
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(11.0))
+                        .bg(pal.surface_subtle)
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .flex()
+                        .items_end()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(ts.micro)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink_secondary)
+                                        .child("自定义接口名称"),
+                                )
+                                .child(
+                                    Self::glass_field(pal)
+                                        .text_size(ts.caption)
+                                        .child(
+                                            Input::new(&self.llm_custom_name_input)
+                                                .appearance(false),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(ts.micro)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink_secondary)
+                                        .child("通信协议"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(
+                                            [
+                                                (aurry_proto::LlmWireFormat::OpenAiCompat, "OpenAI"),
+                                                (aurry_proto::LlmWireFormat::Anthropic, "Anthropic"),
+                                                (aurry_proto::LlmWireFormat::Gemini, "Gemini"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(fi, (fmt, lbl))| {
+                                                let sel = cur_wire == fmt;
+                                                div()
+                                                    .id(("custom-wire-fmt", fi))
+                                                    .cursor_pointer()
+                                                    .h(px(30.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(7.5))
+                                                    .border_1()
+                                                    .when(sel, |d| {
+                                                        d.bg(pal.accent_soft)
+                                                            .border_color(pal.accent)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.accent)
+                                                    })
+                                                    .when(!sel, |d| {
+                                                        d.bg(pal.surface)
+                                                            .border_color(pal.border)
+                                                            .text_color(pal.ink_muted)
+                                                            .hover(|s| {
+                                                                s.text_color(pal.ink_primary)
+                                                            })
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            this.set_active_custom_wire_format(
+                                                                fmt, win, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(lbl)
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("llm-del-custom-ep-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(7.5))
+                                .bg(pal.cinnabar_soft)
+                                .border_1()
+                                .border_color(pal.cinnabar_danger.opacity(0.38))
+                                .hover(|s| s.opacity(0.85))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.cinnabar_danger)
+                                .on_click(cx.listener(move |this, _, win, cx| {
+                                    this.delete_custom_llm_endpoint(ep_id_del.clone(), win, cx);
+                                }))
+                                .child(vec_icon(IconName::Trash, 11.5, pal.cinnabar_danger))
+                                .child("删除"),
+                        ),
+                )
+            })
             .child(div().h(px(1.0)).w_full().bg(pal.hairline))
             // 接口地址 + 模型名双栏
             .child(
@@ -3760,18 +3965,20 @@ impl AurryWorkspace {
                                             .text_color(pal.ink_secondary)
                                             .child("模型名称 (Model)"),
                                     )
-                                    .child(
-                                        div()
-                                            .id("llm-reset-preset-default")
-                                            .cursor_pointer()
-                                            .text_size(px(10.0))
-                                            .text_color(pal.ink_faint)
-                                            .hover(|s| s.text_color(pal.pulse))
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                this.reset_current_llm_preset_defaults(win, cx);
-                                            }))
-                                            .child("恢复预设默认"),
-                                    ),
+                                    .when(active_custom.is_none(), |row| {
+                                        row.child(
+                                            div()
+                                                .id("llm-reset-preset-default")
+                                                .cursor_pointer()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_faint)
+                                                .hover(|s| s.text_color(pal.pulse))
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.reset_current_llm_preset_defaults(win, cx);
+                                                }))
+                                                .child("恢复预设默认"),
+                                        )
+                                    }),
                             )
                             .child(
                                 Self::glass_field(pal)
@@ -3802,7 +4009,7 @@ impl AurryWorkspace {
                                             "API 密钥 · 已收录：{}（{}）",
                                             m, self.snapshot.keychain_backend
                                         ),
-                                        None if !cur_preset.requires_api_key() => {
+                                        None if !active_requires_key => {
                                             "API 密钥 · 本地/内网私有引擎默认免密钥，有鉴权时选填"
                                                 .to_string()
                                         }

@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, FolioViewMode,
     FontScale, LlmConfig, ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel,
-    TableRef, ThemePreference, VaultPasswordItem, WorkspaceMemoryItem,
+    SkillKind, TableRef, ThemePreference, VaultPasswordItem, WorkspaceMemoryItem,
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -125,6 +125,7 @@ impl MetaStore {
                  trigger TEXT NOT NULL UNIQUE,
                  description TEXT NOT NULL,
                  prompt_template TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'prompt',
                  created_ts INTEGER NOT NULL
              );
 
@@ -144,6 +145,11 @@ impl MetaStore {
                  entry_hash TEXT NOT NULL
              );",
         )?;
+        // 兼容旧版 meta.sqlite 无损热升级：为 procedural_skills 自动补充 kind 列
+        let _ = conn.execute(
+            "ALTER TABLE procedural_skills ADD COLUMN kind TEXT NOT NULL DEFAULT 'prompt'",
+            [],
+        );
         Ok(Self {
             conn,
             use_system_keychain,
@@ -880,9 +886,19 @@ impl MetaStore {
         description: &str,
         prompt_template: &str,
     ) -> Result<()> {
+        self.save_procedural_skill_with_kind(trigger, description, prompt_template, SkillKind::Prompt)
+    }
+
+    pub fn save_procedural_skill_with_kind(
+        &self,
+        trigger: &str,
+        description: &str,
+        prompt_template: &str,
+        kind: SkillKind,
+    ) -> Result<()> {
         let raw_trig = trigger.trim();
         if raw_trig.is_empty() || prompt_template.trim().is_empty() {
-            anyhow::bail!("口令名称与指令模板均不能为空");
+            anyhow::bail!("口令名称与内容均不能为空");
         }
         let clean_trigger = if raw_trig.starts_with('/') {
             raw_trig.to_string()
@@ -890,19 +906,23 @@ impl MetaStore {
             format!("/{}", raw_trig)
         };
         let clean_desc = if description.trim().is_empty() {
-            "个人定制工作流口令"
+            match kind {
+                SkillKind::PythonRecipe => "0 Token Python 自动化配方",
+                SkillKind::Prompt => "个人定制工作流口令",
+            }
         } else {
             description.trim()
         };
         let now = Utc::now().timestamp();
         self.conn.execute(
-            "INSERT INTO procedural_skills (trigger, description, prompt_template, created_ts)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO procedural_skills (trigger, description, prompt_template, kind, created_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(trigger) DO UPDATE SET
                  description = excluded.description,
                  prompt_template = excluded.prompt_template,
+                 kind = excluded.kind,
                  created_ts = excluded.created_ts",
-            params![clean_trigger, clean_desc, prompt_template.trim(), now],
+            params![clean_trigger, clean_desc, prompt_template.trim(), kind.as_db_str(), now],
         )?;
         Ok(())
     }
@@ -915,18 +935,20 @@ impl MetaStore {
 
     pub fn list_procedural_skills(&self) -> Result<Vec<ProceduralSkill>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, trigger, description, prompt_template, created_ts
+            "SELECT id, trigger, description, prompt_template, kind, created_ts
              FROM procedural_skills
              ORDER BY created_ts DESC, id DESC
              LIMIT 50",
         )?;
         let rows = stmt.query_map([], |r| {
+            let kind_str: String = r.get(4)?;
             Ok(ProceduralSkill {
                 id: r.get(0)?,
                 trigger: r.get(1)?,
                 description: r.get(2)?,
                 prompt_template: r.get(3)?,
-                created_ts: r.get(4)?,
+                kind: SkillKind::from_db_str(&kind_str),
+                created_ts: r.get(5)?,
             })
         })?;
         let mut out = Vec::new();

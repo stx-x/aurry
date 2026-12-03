@@ -10,7 +10,7 @@ members = [
 exclude = ["patches/rustpython-host_env"]
 
 [workspace.package]
-version = "4.0.0"
+version = "4.5.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -57,6 +57,12 @@ sha2 = "0.10"
 similar = "2.7"
 keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
 rustpython = { version = "0.6", default-features = false, features = ["freeze-stdlib", "importlib"] }
+# v4.5：无锁快照切换 + 高并发分页缓存 + 级联异步取消 + 强类型工具 Schema
+arc-swap = "1.7"
+moka = { version = "0.12", default-features = false, features = ["sync"] }
+tokio-util = { version = "0.7", default-features = false }
+schemars = "0.8"
+ruff_python_formatter = "0.0.23"
 
 # 让 GPUI 与 DuckDB 等重型底层库在开发期也保持优化编译且关闭依赖巨型调试符号（既保 120 FPS 又将 target 从 33GB 压至 ~3GB）
 [profile.dev]

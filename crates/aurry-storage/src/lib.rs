@@ -4,7 +4,7 @@ pub mod io_export;
 pub mod io_import;
 pub mod meta_store;
 
-pub use duck_store::{DuckStore, quote_ident};
+pub use duck_store::{DuckReadConnections, DuckStore, quote_ident};
 pub use io_import::{
     DirectDuckFile, DiscoveredImportSource, ParsedRawSheet, RawCell, detect_header_row,
     discover_file_sources, expand_import_paths, is_supported_tabular_path, parse_clipboard_grid,

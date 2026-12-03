@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use aurry_proto::{ExportFormat, FolioTableCard, FolioViewMode, WorkbenchAction};
 use aurry_storage::cn_format::{
-    cn_date_weekday_label, format_cn_rows, format_warm_time, greeting_for_now, matches_pinyin_text,
+    cn_date_weekday_label, format_cn_rows, format_cn_table_rows, format_warm_time,
+    greeting_for_now, matches_pinyin_text,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -521,6 +522,11 @@ impl AurryWorkspace {
                                     })
                                     .child(self.render_view_mode_switcher(view_mode, pal, ts, cx)),
                             ),
+                    )
+                    // 影子草稿区待审核条（仅当 `__aurry_stage` 存在草稿表时呈现，平时零占空）
+                    .when_some(
+                        self.render_shadow_stage_review_bar("folio", pal, ts, cx),
+                        |el, bar| el.child(bar),
                     )
                     // 建筑感「最近打开」速览玻璃浮卡（清晰大字号表名 + 行列规模 + 预览字段，一目了然）
                     .when(!recent_cards.is_empty(), |el| {
@@ -1090,7 +1096,7 @@ impl AurryWorkspace {
                             .font_features(tabular_nums())
                             .text_size(ts.micro)
                             .text_color(pal.ink_faint)
-                            .child(format_cn_rows(card.row_count)),
+                            .child(format_cn_table_rows(card.row_count, card.table_ref.is_view)),
                     ),
             )
     }
@@ -1280,7 +1286,7 @@ impl AurryWorkspace {
                             .text_color(pal.ink_muted)
                             .child(format!(
                                 "{} · {} 列",
-                                format_cn_rows(card.row_count),
+                                format_cn_table_rows(card.row_count, is_view),
                                 card.column_count
                             ))
                             .when(extra_cols > 0, |d| {
@@ -1718,7 +1724,7 @@ impl AurryWorkspace {
                             .text_color(pal.ink_muted)
                             .child(format!(
                                 "{} · {} 列",
-                                format_cn_rows(card.row_count),
+                                format_cn_table_rows(card.row_count, is_view),
                                 card.column_count
                             ))
                             .when(!schema_note.is_empty(), |d| {

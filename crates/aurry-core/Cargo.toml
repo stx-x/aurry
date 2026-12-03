@@ -9,6 +9,8 @@ aurry-proto.workspace = true
 aurry-storage.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
+parking_lot.workspace = true
+arc-swap.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"

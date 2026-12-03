@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings,
     AssetClassificationItem, ColumnProfile, ExportReceipt, FolioTableCard, ImportConflictPolicy,
@@ -12,12 +13,12 @@ use aurry_proto::{
     WorkspaceKind, WorkspaceMemoryItem,
 };
 use aurry_storage::{
-    DiscoveredImportSource, DuckStore, EphemeralSecret, MetaStore, ParsedRawSheet, RawCell,
-    detect_header_row, discover_file_sources, expand_import_paths, is_supported_tabular_path,
-    parse_clipboard_grid, quote_ident, sanitize_table_name,
+    DiscoveredImportSource, DuckReadConnections, DuckStore, EphemeralSecret, MetaStore,
+    ParsedRawSheet, RawCell, detect_header_row, discover_file_sources, expand_import_paths,
+    is_supported_tabular_path, parse_clipboard_grid, quote_ident, sanitize_table_name,
 };
 
-pub const DEFAULT_SHEET_WINDOW: u64 = 2_000;
+pub const DEFAULT_SHEET_WINDOW: u64 = 256;
 
 /// 工作台实时态势快照（同时投影给 GPUI 界面渲染与后续 AI Agent 感知引擎）
 #[derive(Debug, Clone)]
@@ -90,6 +91,10 @@ pub struct WorkbenchKernel {
     last_export_receipt: Option<ExportReceipt>,
     resume_fallback_notice: Option<(PathBuf, String)>,
     catalog_cache: Mutex<CatalogCache>,
+    /// v4.5 涉密词表缓存（随目录与敏感度标定失效，彻底消除 Agent 每轮重扫 12 张大表的阻塞）
+    secret_entities_cache: Mutex<Option<Vec<(String, String)>>>,
+    /// v4.5 人类近期操作环形缓冲区（最近 8 条，注入 `<workspace_state>` 让 AI 与用户共享视野）
+    recent_human_actions: Mutex<VecDeque<String>>,
 }
 
 impl WorkbenchKernel {
@@ -193,6 +198,8 @@ impl WorkbenchKernel {
                 folio_cards: Vec::new(),
                 completions: Vec::new(),
             }),
+            secret_entities_cache: Mutex::new(None),
+            recent_human_actions: Mutex::new(VecDeque::with_capacity(8)),
         }
     }
 
@@ -200,6 +207,85 @@ impl WorkbenchKernel {
         if let Ok(mut guard) = self.catalog_cache.lock() {
             guard.dirty = true;
         }
+        if let Ok(mut guard) = self.secret_entities_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// 获取无锁 DuckDB 只读双连接池（UI 滚动通道 + Agent 后台通道）
+    pub fn read_pool(&self) -> Arc<ArcSwap<DuckReadConnections>> {
+        self.duck.read_pool()
+    }
+
+    /// 抢占式打断 UI 滚动读通道正在执行的旧分页/行数查询
+    pub fn interrupt_ui_reads(&self) {
+        self.duck.read_pool().load().interrupt_ui();
+    }
+
+    /// 抢占式打断 Agent 读通道正在执行的查询
+    pub fn interrupt_agent_reads(&self) {
+        self.duck.read_pool().load().interrupt_agent();
+    }
+
+    /// 后台异步精确 `COUNT(*)` 及视图内存加速完成后静默回填（仅在 SQL 仍匹配当前页时生效）
+    pub fn update_sheet_exact_row_count(
+        &mut self,
+        expected_sql: &str,
+        exact_rows: u64,
+        accelerated_table: Option<String>,
+    ) -> bool {
+        if let Some(ref mut page) = self.sheet_page
+            && page.sql == expected_sql
+        {
+            page.total_rows = exact_rows;
+            page.row_count_estimated = false;
+            if let Some(mat) = accelerated_table
+                && page.direct_table_sql.is_none()
+            {
+                page.direct_table_sql = Some(mat);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 记录人类近期操作轨迹（环形缓冲最多保留 8 条，供 AI 共享视野）
+    pub fn record_human_action(&self, desc: impl Into<String>) {
+        if let Ok(mut q) = self.recent_human_actions.lock() {
+            if q.len() >= 8 {
+                q.pop_front();
+            }
+            q.push_back(desc.into());
+        }
+    }
+
+    /// 读取人类近期操作轨迹（按时间先后）
+    pub fn recent_human_actions(&self) -> Vec<String> {
+        self.recent_human_actions
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 采集当前库全部列的最高敏感度映射（供 Agent 无锁查询复用）
+    pub fn all_column_highest_sensitivities(&self) -> HashMap<String, SensitivityLevel> {
+        let db_key = self.duck.db_key();
+        let sens_map = self.meta.list_all_column_sensitivities(&db_key);
+        let mut col_highest_sens: HashMap<String, SensitivityLevel> = HashMap::new();
+        for ((_, _, col_name), level) in sens_map {
+            col_highest_sens
+                .entry(col_name)
+                .and_modify(|cur| {
+                    if matches!(level, SensitivityLevel::Secret)
+                        || (matches!(level, SensitivityLevel::Sensitive)
+                            && matches!(cur, SensitivityLevel::Public))
+                    {
+                        *cur = level;
+                    }
+                })
+                .or_insert(level);
+        }
+        col_highest_sens
     }
 
     fn load_or_refresh_catalog(
@@ -299,6 +385,21 @@ impl WorkbenchKernel {
 
     /// 统一指令入口
     pub fn dispatch(&mut self, action: WorkbenchAction, actor: &str) -> Result<()> {
+        let human_trace = if actor != "Agent" && actor != "系统" {
+            describe_human_action(&action)
+        } else {
+            None
+        };
+        let res = self.dispatch_inner(action, actor);
+        if res.is_ok()
+            && let Some(desc) = human_trace
+        {
+            self.record_human_action(desc);
+        }
+        res
+    }
+
+    fn dispatch_inner(&mut self, action: WorkbenchAction, actor: &str) -> Result<()> {
         match action {
             WorkbenchAction::OpenMemoryWorkspace => {
                 self.clear_import_session_state();
@@ -421,18 +522,30 @@ impl WorkbenchKernel {
                 let db_key = self.duck.db_key();
                 let sc_name = table.schema.clone();
                 let tbl_name = table.name.clone();
-                let page = self.duck.query_sheet_page(
-                    &sql,
-                    None,
-                    0,
-                    DEFAULT_SHEET_WINDOW,
-                    Vec::new(),
-                    Vec::new(),
-                    |col| {
-                        self.meta
-                            .get_column_sensitivity(&db_key, &sc_name, &tbl_name, col)
-                    },
-                )?;
+                let page = if table.is_view {
+                    self.duck
+                        .query_view_page_fast(&table, DEFAULT_SHEET_WINDOW, |col| {
+                            self.meta
+                                .get_column_sensitivity(&db_key, &sc_name, &tbl_name, col)
+                        })?
+                } else {
+                    let direct_table_sql = Some(table.qualified_sql());
+                    let est_rows = self.duck.estimated_table_rows(&table);
+                    self.duck.query_sheet_page_fast(
+                        &sql,
+                        None,
+                        0,
+                        DEFAULT_SHEET_WINDOW,
+                        Vec::new(),
+                        Vec::new(),
+                        direct_table_sql,
+                        est_rows,
+                        |col| {
+                            self.meta
+                                .get_column_sensitivity(&db_key, &sc_name, &tbl_name, col)
+                        },
+                    )?
+                };
                 let rows = page.total_rows;
                 let ms = page.elapsed_ms;
                 self.focused_table = Some(table.clone());
@@ -533,6 +646,63 @@ impl WorkbenchKernel {
                     );
                     self.dispatch(WorkbenchAction::FocusTable { table: restored }, actor)?;
                 }
+            }
+            WorkbenchAction::PromoteShadowTable {
+                table,
+                target_schema,
+                overwrite,
+            } => {
+                let promoted = self
+                    .duck
+                    .promote_shadow_table(&table, &target_schema, overwrite)?;
+                let db_key = self.duck.db_key();
+                let _ = self.meta.set_provenance(
+                    &db_key,
+                    &promoted.schema,
+                    &promoted.name,
+                    &format!("由影子草稿转正（原 {}.{}）", table.schema, table.name),
+                );
+                self.invalidate_catalog_cache();
+                self.log_telemetry(
+                    AgentTelemetryKind::WorkspaceLifecycle,
+                    actor,
+                    &format!(
+                        "影子草稿表「{}」转正至 {}.{}",
+                        table.name, promoted.schema, promoted.name
+                    ),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                if self.stage == SpatialStage::Sheet {
+                    self.dispatch(WorkbenchAction::FocusTable { table: promoted }, actor)?;
+                }
+            }
+            WorkbenchAction::DiscardShadowSchema => {
+                let dropped = self.duck.discard_shadow_schema()?;
+                if self
+                    .focused_table
+                    .as_ref()
+                    .is_some_and(|t| t.schema == "__aurry_stage")
+                {
+                    self.focused_table = None;
+                    self.active_base_sql = None;
+                    self.active_filters.clear();
+                    self.active_sorts.clear();
+                    self.sheet_page = None;
+                    self.stage = SpatialStage::Folio;
+                }
+                self.invalidate_catalog_cache();
+                self.log_telemetry(
+                    AgentTelemetryKind::WorkspaceLifecycle,
+                    actor,
+                    &format!("清空影子草稿分区（{} 张草稿表）", dropped),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
             }
             WorkbenchAction::ExecuteSheetSql { sql, summary_tag } => {
                 let db_key = self.duck.db_key();
@@ -1278,6 +1448,46 @@ impl WorkbenchKernel {
                     Some(ms),
                 );
             }
+            WorkbenchAction::ExportQueriesToWorkbook {
+                sheets,
+                target_path,
+                mask_secret_columns,
+            } => {
+                let db_key = self.duck.db_key();
+                let sens_map = self.meta.list_all_column_sensitivities(&db_key);
+                let mut col_highest_sens: HashMap<String, SensitivityLevel> = HashMap::new();
+                for ((_, _, col_name), level) in sens_map {
+                    col_highest_sens
+                        .entry(col_name)
+                        .and_modify(|cur| {
+                            if matches!(level, SensitivityLevel::Secret)
+                                || (matches!(level, SensitivityLevel::Sensitive)
+                                    && matches!(cur, SensitivityLevel::Public))
+                            {
+                                *cur = level;
+                            }
+                        })
+                        .or_insert(level);
+                }
+                let receipt = self.duck.export_queries_to_xlsx_workbook(
+                    &sheets,
+                    &target_path,
+                    mask_secret_columns,
+                    |col| col_highest_sens.get(col).copied(),
+                )?;
+                let rows = receipt.row_count;
+                let ms = receipt.elapsed_ms;
+                self.last_export_receipt = Some(receipt);
+                self.log_telemetry(
+                    AgentTelemetryKind::WorkspaceLifecycle,
+                    actor,
+                    &format!("导出 {} 个自定义 Sheet 为 Excel 工作簿", sheets.len()),
+                    Some(&target_path.to_string_lossy()),
+                    None,
+                    Some(rows),
+                    Some(ms),
+                );
+            }
             WorkbenchAction::ExportTablesToDirectory {
                 tables,
                 target_dir,
@@ -1344,9 +1554,9 @@ impl WorkbenchKernel {
                 self.meta.remove_vault_password(id)?;
             }
             WorkbenchAction::UpdateLlmConfig { config, api_key } => {
-                let pkey = config.provider.key().to_string();
+                let pkey = config.active_keychain_key();
                 let model_label = config.model.clone();
-                let provider_label = config.provider.label_cn();
+                let provider_label = config.active_display_name();
                 self.meta.patch_llm_config(config)?;
                 if let Some(key) = api_key {
                     let trimmed = key.trim();
@@ -1396,6 +1606,27 @@ impl WorkbenchKernel {
             } => {
                 self.meta
                     .save_procedural_skill(&trigger, &description, &prompt_template)?;
+            }
+            WorkbenchAction::SavePythonRecipe {
+                trigger,
+                description,
+                script,
+            } => {
+                self.meta.save_procedural_skill_with_kind(
+                    &trigger,
+                    &description,
+                    &script,
+                    aurry_proto::SkillKind::PythonRecipe,
+                )?;
+                self.log_telemetry(
+                    AgentTelemetryKind::WorkspaceLifecycle,
+                    actor,
+                    &format!("固化 0 Token Python 配方「{}」", trigger),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
             }
             WorkbenchAction::RemoveProceduralSkill { id } => {
                 self.meta.remove_procedural_skill(id)?;
@@ -1480,8 +1711,21 @@ impl WorkbenchKernel {
         };
         let db_key = self.duck.db_key();
         let focused_ctx = self.focused_table.clone();
-        let page = match self.duck.query_with_filters_and_sort(
+        // 物理表直开 OR 已在 `__aurry_scratch.__aurry_view_mat` 中物化加速的视图，均可直走列式 rowid 索引快排！
+        let physical_tbl_sql = focused_ctx
+            .as_ref()
+            .filter(|t| !t.is_view)
+            .map(|t| t.qualified_sql())
+            .filter(|q| base.trim().eq_ignore_ascii_case(&format!("SELECT * FROM {}", q)))
+            .or_else(|| {
+                self.sheet_page
+                    .as_ref()
+                    .and_then(|p| p.direct_table_sql.clone())
+                    .filter(|d| d.starts_with("__aurry_scratch."))
+            });
+        let page = match self.duck.query_with_filters_and_sort_fast(
             &base,
+            physical_tbl_sql.as_deref(),
             &self.active_filters,
             &self.active_sorts,
             DEFAULT_SHEET_WINDOW,
@@ -1555,9 +1799,8 @@ impl WorkbenchKernel {
             .collect();
         let recent_user_dbs = self.meta.list_recent_user_dbs(5)?;
         let vault_passwords = self.meta.list_vault_passwords_masked().unwrap_or_default();
-        let llm_api_key_masked = self
-            .meta
-            .get_llm_api_key_masked(settings.llm_config.provider.key());
+        let active_llm_key = settings.llm_config.active_keychain_key();
+        let llm_api_key_masked = self.meta.get_llm_api_key_masked(&active_llm_key);
         let workspace_memories = self
             .meta
             .list_workspace_memories(&db_key)
@@ -1634,8 +1877,13 @@ impl WorkbenchKernel {
     }
 
     /// 采集当前库内所有 `Secret` 涉密文本列的去重词集（供第三道铁闸 Aho-Corasick 双向代号化编译）
-    /// 返回 `(语义类别前缀, 原词)` 列表，严格限制采样体量确保毫秒级完成
+    /// v4.5：内置结果缓存 + 跳过同步 COUNT(*)，毫秒级完成且不阻塞 UI
     pub fn collect_secret_entity_values(&self, max_terms: usize) -> Vec<(String, String)> {
+        if let Ok(guard) = self.secret_entities_cache.lock()
+            && let Some(ref cached) = *guard
+        {
+            return cached.iter().take(max_terms).cloned().collect();
+        }
         let mut out: Vec<(String, String)> = Vec::new();
         let db_key = self.duck.db_key();
         let Ok((_, cards, _)) = self.load_or_refresh_catalog() else {
@@ -1643,16 +1891,27 @@ impl WorkbenchKernel {
         };
 
         for card in cards.into_iter().filter(|c| c.has_secret_columns).take(12) {
-            let Ok(page) = self.duck.query_sheet_page(
+            let direct_tbl = if !card.table_ref.is_view {
+                Some(card.table_ref.qualified_sql())
+            } else {
+                None
+            };
+            let Ok(page) = self.duck.query_sheet_page_fast(
                 &format!("SELECT * FROM {}", card.table_ref.qualified_sql()),
                 None,
                 0,
                 160,
                 Vec::new(),
                 Vec::new(),
+                direct_tbl,
+                Some(card.row_count.max(1)),
                 |col| {
-                    self.meta
-                        .get_column_sensitivity(&db_key, &card.table_ref.schema, &card.table_ref.name, col)
+                    self.meta.get_column_sensitivity(
+                        &db_key,
+                        &card.table_ref.schema,
+                        &card.table_ref.name,
+                        col,
+                    )
                 },
             ) else {
                 continue;
@@ -1681,14 +1940,16 @@ impl WorkbenchKernel {
                     "密值"
                 };
                 for row in &page.rows {
-                    if out.len() >= max_terms {
-                        return out;
+                    if out.len() >= max_terms.max(240) {
+                        break;
                     }
                     if let Some(Some(val)) = row.get(ci) {
                         let trimmed = val.trim();
                         // 过滤过短的 1 字词，避免误伤常见中文虚词；纯数字证件由 FF1 精确处理
                         if trimmed.chars().count() >= 2
-                            && !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'X' || b == b'x')
+                            && !trimmed
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b == b'X' || b == b'x')
                         {
                             out.push((category.to_string(), trimmed.to_string()));
                         }
@@ -1696,6 +1957,10 @@ impl WorkbenchKernel {
                 }
             }
         }
+        if let Ok(mut guard) = self.secret_entities_cache.lock() {
+            *guard = Some(out.clone());
+        }
+        out.truncate(max_terms);
         out
     }
 
@@ -1770,6 +2035,28 @@ impl WorkbenchKernel {
         provenance_note: &str,
         actor: &str,
     ) -> Result<TableRef> {
+        self.materialize_python_cleaned_table_opts(
+            target_schema,
+            target_name,
+            headers,
+            rows,
+            provenance_note,
+            actor,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_python_cleaned_table_opts(
+        &mut self,
+        target_schema: &str,
+        target_name: &str,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        provenance_note: &str,
+        actor: &str,
+        focus_after: bool,
+    ) -> Result<TableRef> {
         if headers.is_empty() {
             bail!("Python 清洗结果表头为空，未写入任何数据表");
         }
@@ -1827,12 +2114,14 @@ impl WorkbenchKernel {
             Some(staged.row_count),
             None,
         );
-        self.dispatch(
-            WorkbenchAction::FocusTable {
-                table: created.clone(),
-            },
-            actor,
-        )?;
+        if focus_after {
+            self.dispatch(
+                WorkbenchAction::FocusTable {
+                    table: created.clone(),
+                },
+                actor,
+            )?;
+        }
         Ok(created)
     }
 
@@ -1896,21 +2185,109 @@ impl WorkbenchKernel {
 
     /// 供 Agent 后台执行只读查询（带行数上限与列敏感标记，不强行跳页，可按需投影到 UI）
     pub fn query_readonly_for_agent(&self, sql: &str, limit: u64) -> Result<SheetPage> {
+        self.execute_readonly_sql_for_bridge(sql, limit.clamp(1, 500))
+    }
+
+    /// 供 Python Workbench 原生能力桥执行本地只读 SQL（支持最高 100,000 行本地数据面计算，走独立 Agent 读通道 + LIMIT N+1 探测免 COUNT(*)）
+    pub fn execute_readonly_sql_for_bridge(&self, sql: &str, max_rows: u64) -> Result<SheetPage> {
+        let col_highest_sens = self.all_column_highest_sensitivities();
+        let pool = self.duck.read_pool().load_full();
+        pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_highest_sens)
+    }
+
+    /// 按表名或 `schema.table` 坐标解析当前库表引用
+    pub fn resolve_table_ref(&self, table_name: &str) -> Result<TableRef> {
+        let trimmed = table_name.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            bail!("表名不能为空");
+        }
+        let (_, cards, _) = self.load_or_refresh_catalog()?;
+        if let Some(card) = cards.iter().find(|c| {
+            let plain = format!("{}.{}", c.table_ref.schema, c.table_ref.name);
+            c.table_ref.name == trimmed
+                || plain == trimmed
+                || c.table_ref.qualified_sql() == table_name.trim()
+        }) {
+            return Ok(card.table_ref.clone());
+        }
+        bail!("未在当前工作区找到数据表「{}」", trimmed)
+    }
+
+    /// 获取指定表的完整列结构（包含类型与最新敏感度，不截断前 6 列）
+    pub fn list_table_columns_full(
+        &self,
+        table_name: &str,
+    ) -> Result<(TableRef, Vec<aurry_proto::SheetColumn>)> {
+        let tbl = self.resolve_table_ref(table_name)?;
         let db_key = self.duck.db_key();
-        let focused_ctx = self.focused_table.clone();
-        self.duck.query_sheet_page(
-            sql,
-            Some("AI 分析查询".into()),
-            0,
-            limit.clamp(1, 500),
-            Vec::new(),
-            Vec::new(),
-            |col| {
-                let t = focused_ctx.as_ref()?;
-                self.meta
-                    .get_column_sensitivity(&db_key, &t.schema, &t.name, col)
-            },
-        )
+        let cols = self.duck.describe_columns(&tbl, |col| {
+            self.meta
+                .get_column_sensitivity(&db_key, &tbl.schema, &tbl.name, col)
+        })?;
+        Ok((tbl, cols))
+    }
+
+    /// 对任意表或 SELECT SQL 中的指定列执行全量统计与分布画像（无需切换 UI 页面）
+    pub fn profile_table_column(
+        &self,
+        table_or_sql: &str,
+        column_name: &str,
+        granularity: TemporalGranularity,
+    ) -> Result<ColumnProfile> {
+        let trimmed = table_or_sql.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let (sql, cols) = if lower.starts_with("select ") || lower.starts_with("with ") {
+            let preview = self.execute_readonly_sql_for_bridge(trimmed, 10)?;
+            (trimmed.to_string(), preview.columns)
+        } else {
+            let (tbl, cols) = self.list_table_columns_full(trimmed)?;
+            (format!("SELECT * FROM {}", tbl.qualified_sql()), cols)
+        };
+        let Some(col) = cols.iter().find(|c| c.name == column_name) else {
+            bail!("表或查询中不存在字段「{}」", column_name);
+        };
+        self.duck.profile_column(&sql, col, granularity)
+    }
+
+    /// 百万行级纯 DuckDB `CREATE TABLE ... AS SELECT` 零拷贝物化（自动防覆盖、建区、记血缘与遥测）
+    pub fn materialize_sql_as_table(
+        &mut self,
+        target_schema: &str,
+        target_name: &str,
+        select_sql: &str,
+        provenance_note: &str,
+        actor: &str,
+        focus_after: bool,
+    ) -> Result<(TableRef, u64)> {
+        let (created, row_count) = self.duck.materialize_select_as_table(
+            target_schema,
+            target_name,
+            select_sql,
+            ImportConflictPolicy::AutoRename,
+        )?;
+        let db_key = self.duck.db_key();
+        let _ = self
+            .meta
+            .set_provenance(&db_key, &created.schema, &created.name, provenance_note);
+        self.invalidate_catalog_cache();
+        self.log_telemetry(
+            AgentTelemetryKind::WorkspaceLifecycle,
+            actor,
+            &format!("SQL 物化派生表「{}」", created.name),
+            Some(select_sql),
+            None,
+            Some(row_count),
+            None,
+        );
+        if focus_after {
+            let _ = self.dispatch(
+                WorkbenchAction::FocusTable {
+                    table: created.clone(),
+                },
+                actor,
+            );
+        }
+        Ok((created, row_count))
     }
 
     fn clear_import_session_state(&mut self) {
@@ -1950,7 +2327,7 @@ impl WorkbenchKernel {
         Ok(())
     }
 
-    /// 百万行虚拟列表专用极速分块取数（零 snapshot 重建、零 SQLite 开销）
+    /// 百万行虚拟列表专用极速分块取数（零 snapshot 重建、零 SQLite 开销，走独立 UI 读通道）
     pub fn fetch_sheet_block(
         &self,
         sql: &str,
@@ -1958,7 +2335,13 @@ impl WorkbenchKernel {
         offset: u64,
         limit: u64,
     ) -> Result<Vec<Vec<Option<String>>>> {
-        self.duck.fetch_sheet_window(sql, col_len, offset, limit)
+        let matched = self.sheet_page.as_ref().filter(|p| p.sql == sql);
+        let direct_tbl = matched.and_then(|p| p.direct_table_sql.as_deref());
+        let total_rows = matched.map(|p| p.total_rows).unwrap_or(0);
+        self.duck
+            .read_pool()
+            .load()
+            .fetch_sheet_window_fast(sql, direct_tbl, col_len, offset, limit, total_rows)
     }
 
     /// 判断关闭窗口时是否需要呈现全屏内存暗场退场确认
@@ -2003,6 +2386,86 @@ impl WorkbenchKernel {
                 "系统",
             );
         }
+    }
+}
+
+fn describe_human_action(action: &WorkbenchAction) -> Option<String> {
+    match action {
+        WorkbenchAction::FocusTable { table } => {
+            Some(format!("打开表 {}.{}", table.schema, table.name))
+        }
+        WorkbenchAction::ExecuteSheetSql { sql, summary_tag } => {
+            let brief: String = summary_tag
+                .clone()
+                .unwrap_or_else(|| sql.replace('\n', " ").chars().take(48).collect());
+            Some(format!("执行 SQL「{}」", brief))
+        }
+        WorkbenchAction::SortByColumn { column, descending } => Some(format!(
+            "按列「{}」{}排序",
+            column,
+            if *descending { "降序" } else { "升序" }
+        )),
+        WorkbenchAction::ToggleColumnSort { column, multi } => Some(format!(
+            "切换列「{}」{}排序",
+            column,
+            if *multi { "多重" } else { "" }
+        )),
+        WorkbenchAction::SetColumnFilter { column, expression } => match expression {
+            Some(e) if !e.trim().is_empty() => {
+                Some(format!("筛选列「{}」条件 [{}]", column, e.trim()))
+            }
+            _ => Some(format!("清除列「{}」筛选", column)),
+        },
+        WorkbenchAction::ClearColumnFilters => Some("清空全部列筛选".to_string()),
+        WorkbenchAction::PromoteShadowTable {
+            table,
+            target_schema,
+            ..
+        } => Some(format!(
+            "将影子草稿表「{}」转正至 {}",
+            table.name, target_schema
+        )),
+        WorkbenchAction::DiscardShadowSchema => Some("清空影子草稿分区".to_string()),
+        WorkbenchAction::RenameTable { table, new_name } => {
+            Some(format!("重命名表「{}」为「{}」", table.name, new_name))
+        }
+        WorkbenchAction::SoftDeleteTable { table } => Some(format!("软删除表「{}」", table.name)),
+        WorkbenchAction::CommitImportSession => Some("确认并入库暂存导入文件".to_string()),
+        WorkbenchAction::ExportQueryResult { target_path, .. } => {
+            let fname = target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("文件");
+            Some(format!("导出当前视图至 {}", fname))
+        }
+        WorkbenchAction::ExportTablesToDirectory { target_dir, tables, .. } => {
+            let dname = target_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("目录");
+            Some(format!("批量导出 {} 张表至 {}", tables.len(), dname))
+        }
+        WorkbenchAction::AttachExternalDatabase { path, alias } => {
+            let label = alias.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("外部库")
+                    .to_string()
+            });
+            Some(format!("挂载只读外部参考库「{}」", label))
+        }
+        WorkbenchAction::DetachExternalDatabase { alias } => {
+            Some(format!("卸载外部参考库「{}」", alias))
+        }
+        WorkbenchAction::SetColumnSensitivity {
+            table,
+            column,
+            level,
+        } => Some(format!(
+            "标定 {}.{} 列「{}」密级为 {:?}",
+            table.schema, table.name, column, level
+        )),
+        _ => None,
     }
 }
 
@@ -2420,7 +2883,7 @@ mod tests {
             .snapshot()?
             .folio_cards
             .iter()
-            .filter(|c| c.row_count < 100)
+            .filter(|c| !c.table_ref.is_view && c.row_count < 100)
             .map(|c| c.table_ref.clone())
             .collect();
         assert_eq!(sample_tables.len(), 2);

@@ -4,15 +4,66 @@ use std::time::Instant;
 
 use aurry_core::WorkbenchKernel;
 use aurry_proto::{
-    ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, SecurityPosture, SensitivityLevel,
-    TemporalGranularity, ThemePreference, ToolRiskLevel, WorkbenchAction,
+    AgentChartKind, AgentChartSpec, ChartDataPoint, ExportFormat, ExportOptions, FocusContext,
+    InlineTweakSpan, SecurityPosture, SensitivityLevel, TemporalGranularity, ThemePreference,
+    ToolApprovalMode, ToolRiskLevel, WorkbenchAction,
 };
-use aurry_storage::cn_format::format_cn_rows;
+use aurry_storage::cn_format::{format_cn_rows, matches_pinyin_text};
 use parking_lot::Mutex;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// 交互式意图澄清单个可选项（通过 `schemars` 自动派生严格 JSON Schema）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AskUserOption {
+    /// 选项主标签（简洁明确，建议 4~18 字）
+    pub label: String,
+    /// 可选补充说明（如该方案的影响或适用场景）
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 是否作为推荐默认项高亮显示
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// `ask_user` 工具入参（仅在存在真正业务口径歧义或高风险分支时调用）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AskUserArgs {
+    /// 向用户提出的核心澄清问题（一句直白中文）
+    pub question: String,
+    /// 可选背景提示（如发现的两张表名或口径冲突点）
+    #[serde(default)]
+    pub context_hint: Option<String>,
+    /// 2~4 个互斥、清晰可点选的方案
+    pub options: Vec<AskUserOption>,
+    /// 是否允许用户在选项之外自定义补充说明（默认 true）
+    #[serde(default = "default_allow_custom")]
+    pub allow_custom: bool,
+}
+
+fn default_allow_custom() -> bool {
+    true
+}
+
+/// 将 `schemars` 派生的 RootSchema 归一化为 OpenAI / DeepSeek / Anthropic / Ollama 通用严格参数 Schema
+pub fn json_schema_for_tool<T: JsonSchema>() -> Value {
+    let settings = schemars::r#gen::SchemaSettings::draft07().with(|s| {
+        s.inline_subschemas = true;
+    });
+    let generator = settings.into_generator();
+    let root = generator.into_root_schema_for::<T>();
+    let mut val = serde_json::to_value(&root).unwrap_or_else(|_| json!({ "type": "object" }));
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
+    val
+}
 
 use crate::airlock::AirlockSession;
 use crate::llm::ToolDefinition;
+use crate::python_bridge::{PythonWorkbenchConfig, run_workbench_script};
 use crate::python_sandbox::run_cleaning_script;
 use crate::sql_guard::classify_sql_ast;
 
@@ -35,6 +86,20 @@ pub enum AgentArtifactPayload {
         stdout_log: String,
         elapsed_ms: u64,
     },
+    /// Python Workbench 复合剧本产物（完整保留执行轨迹、产出表、导出文件、日志与污点护栏信息）
+    PythonWorkbenchResult {
+        title: String,
+        script: String,
+        action_summaries: Vec<String>,
+        created_tables: Vec<(String, u64)>,
+        exported_files: Vec<String>,
+        headers: Vec<String>,
+        sample_rows: Vec<Vec<String>>,
+        total_rows: u64,
+        stdout_log: String,
+        tainted_secret_columns: Vec<String>,
+        elapsed_ms: u64,
+    },
 }
 
 /// 工具执行回执（同时反馈给大模型与 UI 轨迹流）
@@ -46,26 +111,19 @@ pub struct ToolExecutionOutcome {
     pub llm_result_text: String,
     pub elapsed_ms: u64,
     pub artifact: Option<AgentArtifactPayload>,
+    /// 本步工具显式产出的原生 GPU 交互图表列表（可多图并列交付）
+    pub charts: Vec<AgentChartSpec>,
     pub pending_l2_approval: Option<(String, String, u64)>,
     pub tweaks: Vec<InlineTweakSpan>,
     pub snapshot_mutated: bool,
 }
 
-/// 生成 10 项全覆盖人机同权工具定义
+/// 生成全覆盖人机同权工具定义（快慢双通道：日常简单查询 1 步直达；按需查全列结构；复杂工程编排交给 Python Workbench）
 pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
-            name: "workspace_overview".into(),
-            description: "读取当前工作台的数据库、分区、全部表结构、字段类型与敏感分级、以及用户此刻屏幕聚焦状态。".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-        },
-        ToolDefinition {
             name: "execute_sql".into(),
-            description: "执行 DuckDB SQL。只读查询(L0)直接运行；建表/视图(L1)可逆执行；UPDATE/DELETE/DROP(L2)会自动进入安全预演挂起待用户审阅确认。可将重要分析结果同步投射到主表格画面(show_in_sheet=true)。".into(),
+            description: "【日常查询首选·快通道】直接执行单条 DuckDB SQL。简单汇总、TopN 排名、筛选、去重、单表核查或跨表 JOIN 查询优先一步用本工具完成，无需绕弯写 Python！只读查询(L0)直接运行；建表/视图(L1)可逆执行；UPDATE/DELETE/DROP(L2)自动进入安全预演待确认。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -77,15 +135,19 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "profile_column".into(),
-            description: "计算当前数据视图中指定列的精确统计分布（空值率、唯一值、数值五数分位与均值、分类 Top 分布、日期按年/季/月/周/日趋势）。".into(),
+            name: "inspect_tables".into(),
+            description: "【按需读取完整表结构】当你要操作尚未展开全部列的宽表、或在大库中定位某张表时调用。支持按精确表名数组或中文/拼音关键词检索，返回 100% 完整全部列定义、类型、敏感分级、行数、血缘来源，以及可选 3 行数据样本。绝不盲猜列名！".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "column": { "type": "string", "description": "字段列名" },
-                    "granularity": { "type": "string", "enum": ["auto", "year", "quarter", "month", "week", "day", "hour"], "description": "日期列时间粒度，默认 auto" }
-                },
-                "required": ["column"]
+                    "tables": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "精确表名或 schema.表名 列表（如 [\"补贴明细\", \"员工台账\"]）"
+                    },
+                    "query": { "type": "string", "description": "按表名、分区或列名的中文/拼音首字母模糊搜索（如 \"butie\"、\"报销\"）" },
+                    "include_sample": { "type": "boolean", "description": "是否附带前 3 行真实数据样本（公网模式自动空气锁脱敏），默认 false" }
+                }
             }),
         },
         ToolDefinition {
@@ -104,36 +166,139 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "manage_assets".into(),
-            description: "管理数据库分区与数据表资产：新建 Schema 分区、重命名表、移动表到指定分区、软删除表（可随时找回）、还原刚删除的表、撤回最近一次数据修改。".into(),
+            name: "profile_column".into(),
+            description: "计算当前视图或指定表中指定列的精确统计分布（空值率、唯一值、数值五数分位与均值、分类 Top 分布、日期按年/季/月/周/日趋势）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["create_schema", "rename_table", "move_table", "soft_delete_table", "restore_deleted", "undo_mutation"] },
-                    "schema_name": { "type": "string" },
+                    "table_name": { "type": "string", "description": "可选目标表名；留空则剖析当前主视图" },
+                    "column": { "type": "string", "description": "字段列名" },
+                    "granularity": { "type": "string", "enum": ["auto", "year", "quarter", "month", "week", "day", "hour"], "description": "日期列时间粒度，默认 auto" }
+                },
+                "required": ["column"]
+            }),
+        },
+        ToolDefinition {
+            name: "generate_chart".into(),
+            description: "在右侧「过程与产物」舞台直接渲染一张原生 GPU 交互图表（柱状图或折线图），用于精准展示排名对比、趋势走势或结构分布。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "图表主标题" },
+                    "subtitle": { "type": "string", "description": "可选副标题或口径说明" },
+                    "kind": { "type": "string", "enum": ["bar", "line"], "description": "图表形态：bar 柱状对比图，line 趋势折线图" },
+                    "x_label": { "type": "string", "description": "横轴维度名称" },
+                    "y_label": { "type": "string", "description": "纵轴数值指标名称" },
+                    "points": {
+                        "type": "array",
+                        "description": "数据点数组（2~24个点）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "value": { "type": "number" }
+                            },
+                            "required": ["label", "value"]
+                        }
+                    }
+                },
+                "required": ["title", "x_label", "y_label", "points"]
+            }),
+        },
+        ToolDefinition {
+            name: "run_python_workbench".into(),
+            description: "【复合工程编排引擎】仅在任务涉及多表对账 Diff、复杂中文文本/金额正则清洗、跨多表批量校验、一次生成多张定制图表、或打包多 Sheet Excel 报告时使用；简单单步查数请直接用 `execute_sql`！在内置零逃逸 RustPython 沙箱中通过全局对象 `aurry` 编排执行：\n\
+                - `aurry.tables()` / `aurry.search_tables(query)` / `aurry.schema(table)` / `aurry.profile(table, col)`\n\
+                - `aurry.sql(query, limit=10000)` -> QueryResult(`.headers`, `.rows`, `.total_rows`, `.to_dicts()`, `.col(name)`, `.nums(name)`, `.scalar()`, `.summary()`)\n\
+                - `aurry.read_table(source, limit=20000)`（支持读取待导入预演区异形原表）\n\
+                - `aurry.diff_tables(left, right, keys, compare_cols=None)`（DuckDB 引擎级跨表对账）\n\
+                - `aurry.save_table(...)` / `aurry.save_sql_table(...)` / `aurry.stage_table(...)`\n\
+                - `aurry.chart(title, x_label, y_label, points, kind='bar'|'line', subtitle=None)`\n\
+                - `aurry.view(...)` / `aurry.export(...)` / `aurry.export_workbook(sheets, file_name, mask_secret=False)`\n\
+                - `aurry.mark_sensitivity(...)` / `aurry.propose_mutation(sql, reason)` / `aurry.staged_imports()` / `aurry.import_files(paths)`".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "简短中文任务标题（4~16字）" },
+                    "code": { "type": "string", "description": "完整 Python 剧本代码，调用全局对象 `aurry`，用 print() 输出关键结论或赋值给 summary_markdown" },
+                    "timeout_secs": { "type": "integer", "description": "超时秒数（2~60），默认 25" }
+                },
+                "required": ["code"]
+            }),
+        },
+        ToolDefinition {
+            name: "workspace_overview".into(),
+            description: "读取当前工作台的数据库、分区、表目录概览与用户当前屏幕聚焦状态。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "ask_user".into(),
+            description: "向用户弹出简洁的可点选决策卡片并挂起等待确认，用户点击后无缝恢复本轮继续执行。克制使用：仅在存在真正影响业务口径的歧义（如多张候选表、互斥统计口径、覆写原表 vs 新建表）时调用；明确需求请直接执行！".into(),
+            parameters: json_schema_for_tool::<AskUserArgs>(),
+        },
+        ToolDefinition {
+            name: "manage_assets".into(),
+            description: "管理数据库分区、影子草稿区、外部只读参考库与数据表资产：新建分区、重命名/迁移/软删除/还原表、撤回上次修改、将影子草稿分区(__aurry_stage)表转正或清空、挂载/卸载外部 .duckdb/.sqlite 只读参考库。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["create_schema", "rename_table", "move_table", "soft_delete_table", "restore_deleted", "undo_mutation", "promote_shadow_table", "discard_shadow_schema", "attach_external_db", "detach_external_db"] },
+                    "schema_name": { "type": "string", "description": "目标分区名（转正影子表默认 main）" },
                     "table_name": { "type": "string" },
-                    "new_name": { "type": "string" }
+                    "new_name": { "type": "string" },
+                    "overwrite": { "type": "boolean", "description": "promote_shadow_table 时是否覆盖同名正式表（默认 false；覆盖前自动留存撤回快照）" },
+                    "file_path": { "type": "string", "description": "attach_external_db 时外部数据库文件的本机绝对路径" },
+                    "alias": { "type": "string", "description": "外部参考库挂载别名" }
                 },
                 "required": ["op"]
             }),
         },
         ToolDefinition {
             name: "export_data".into(),
-            description: "将指定 SQL 查询结果或数据表无损导出为本地文件（xlsx / csv / parquet / json），自动防科学计数法与中文列宽自适应；未指定路径时默认导出至用户桌面。".into(),
+            description: "将单条 SQL 查询/单表无损导出为本地文件（xlsx/csv/parquet/json），或通过 `tables` 数组将多张表批量独立导出至指定目录；未指定路径时默认导出至用户桌面。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "sql_or_table": { "type": "string", "description": "表名或 SELECT SQL" },
-                    "file_name": { "type": "string", "description": "建议文件名（不含扩展名）" },
+                    "sql_or_table": { "type": "string", "description": "单表导出时传表名或 SELECT SQL" },
+                    "tables": { "type": "array", "items": { "type": "string" }, "description": "批量分文件导出多张表时传入表名数组（将导出至桌面子目录）" },
+                    "file_name": { "type": "string", "description": "建议文件名或批量导出子目录名（不含扩展名）" },
                     "format": { "type": "string", "enum": ["xlsx", "csv", "parquet", "json"] },
                     "mask_secret": { "type": "boolean", "description": "是否对涉密列柔化脱敏外发，默认 false" }
                 },
-                "required": ["sql_or_table", "file_name"]
+                "required": ["file_name"]
+            }),
+        },
+        ToolDefinition {
+            name: "export_workbook".into(),
+            description: "将多条 SELECT 查询或数据表打包导出为同一份多 Sheet 精美 Excel 工作簿（.xlsx），自带表头样式、长数字防科学计数法、中文自适应列宽与可选涉密脱敏。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_name": { "type": "string", "description": "工作簿文件名（不含 .xlsx 扩展名）" },
+                    "mask_secret": { "type": "boolean", "description": "是否对涉密列柔化脱敏，默认 false" },
+                    "sheets": {
+                        "type": "array",
+                        "description": "工作表数组，每项包含 name（Sheet名）与 sql_or_table（表名或 SELECT SQL）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "sql_or_table": { "type": "string" }
+                            },
+                            "required": ["name", "sql_or_table"]
+                        }
+                    }
+                },
+                "required": ["file_name", "sheets"]
             }),
         },
         ToolDefinition {
             name: "run_python_cleaning".into(),
-            description: "在内置纯 Rust 离线 Python 沙箱（含完整 re/datetime/decimal/unicodedata/json/csv 标准库，无文件与网络权限）中清洗奇葩异形表格或复杂中文文本字段，并将结果直接物化为正式 DuckDB 新表。脚本输入变量为 headers(list[str]) 与 rows(list[list[str]])，请将清洗结果写入 result_headers 与 result_rows（二维列表或字典列表）。".into(),
+            description: "（轻量单表清洗快捷入口；多表分析/画图/导出请优先用 `run_python_workbench`）在纯 Rust 离线 Python 沙箱中清洗单张异形表格并物化为新表。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -159,16 +324,16 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "manage_memory_and_skills".into(),
-            description: "持久化或管理业务口径记忆（例如部门对有效订单/异常补贴的定义）以及个人 `/口令` 工作流模板。".into(),
+            description: "持久化或管理业务口径记忆（例如部门对有效订单/异常补贴的定义）、个人 `/口令` AI 工作流模板，或将已验证的 Python 剧本固化为 0 Token 本地自动化配方（`save_python_recipe`）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["save_memory", "list_memories", "save_skill", "list_skills"] },
+                    "op": { "type": "string", "enum": ["save_memory", "list_memories", "save_skill", "save_python_recipe", "list_skills"] },
                     "scope": { "type": "string", "enum": ["current", "global"], "description": "记忆生效范围，默认 current" },
                     "title": { "type": "string" },
                     "content": { "type": "string" },
                     "trigger": { "type": "string", "description": "口令触发词，如 /洗月报" },
-                    "prompt_template": { "type": "string" }
+                    "prompt_template": { "type": "string", "description": "AI 口令模板（save_skill）或完整 Python 剧本源码（save_python_recipe）" }
                 },
                 "required": ["op"]
             }),
@@ -189,11 +354,14 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// 通过 Unified Action Bus 执行指定工具调用（严守四道铁闸：涉密列明细直投本地 UI，绝不把未脱敏原表整行塞回公网模型）
+/// 通过 Unified Action Bus 执行指定工具调用（严守四道铁闸：公网零真值出境，本地/内网可信态势按需放开上下文）
+#[allow(clippy::too_many_arguments)]
 pub fn execute_tool_call(
     tool_name: &str,
     raw_args: &str,
     posture: SecurityPosture,
+    approval_mode: ToolApprovalMode,
+    local_trusted_context: bool,
     focus: &FocusContext,
     kernel: &Arc<Mutex<WorkbenchKernel>>,
     airlock: &mut AirlockSession,
@@ -202,6 +370,532 @@ pub fn execute_tool_call(
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
     match tool_name {
+        "inspect_tables" => {
+            let requested_tables: Vec<String> = args
+                .get("tables")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let include_sample = args
+                .get("include_sample")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let guard = kernel.lock();
+            let snap_res = guard.snapshot();
+            let snap = match snap_res {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(guard);
+                    return fail_outcome(
+                        ToolRiskLevel::L0ReadOnly,
+                        "读取目录失败",
+                        e,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+            };
+
+            let mut matched_cards: Vec<aurry_proto::FolioTableCard> = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+
+            if !requested_tables.is_empty() {
+                for req in &requested_tables {
+                    let clean_req = req.trim().trim_matches('"');
+                    if let Some(card) = snap.folio_cards.iter().find(|c| {
+                        let plain = format!("{}.{}", c.table_ref.schema, c.table_ref.name);
+                        c.table_ref.name == clean_req
+                            || plain == clean_req
+                            || c.table_ref.qualified_sql() == req.trim()
+                    }) {
+                        let key = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
+                        if seen_keys.insert(key) {
+                            matched_cards.push(card.clone());
+                        }
+                    }
+                }
+            }
+
+            if !query.is_empty() || requested_tables.is_empty() {
+                for card in &snap.folio_cards {
+                    let key = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
+                    if seen_keys.contains(&key) {
+                        continue;
+                    }
+                    let is_excluded = focus
+                        .excluded_tables
+                        .iter()
+                        .any(|ex| ex == &key || ex == &card.table_ref.qualified_sql());
+                    if is_excluded {
+                        continue;
+                    }
+                    let hit = query.is_empty()
+                        || matches_pinyin_text(&card.table_ref.name, &query)
+                        || matches_pinyin_text(&card.table_ref.schema, &query)
+                        || card
+                            .preview_headers
+                            .iter()
+                            .any(|h| matches_pinyin_text(h, &query));
+                    if hit {
+                        seen_keys.insert(key);
+                        matched_cards.push(card.clone());
+                        if matched_cards.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut lines = Vec::new();
+            if matched_cards.is_empty() {
+                lines.push(format!(
+                    "未找到匹配的表（请求表名={:?}，搜索词='{}'）。当前库共有 {} 张表。",
+                    requested_tables,
+                    query,
+                    snap.folio_cards.len()
+                ));
+            } else {
+                lines.push(format!("按需检出 {} 张表的完整结构：", matched_cards.len()));
+                for card in matched_cards.iter().take(12) {
+                    let qual = card.table_ref.qualified_sql();
+                    let full_cols = guard
+                        .list_table_columns_full(&format!(
+                            "{}.{}",
+                            card.table_ref.schema, card.table_ref.name
+                        ))
+                        .map(|(_, cols)| cols)
+                        .unwrap_or_default();
+                    let prov = card
+                        .provenance
+                        .as_deref()
+                        .map(|p| format!(" | 来源:{}", p))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "\n### {}（SQL引用: {} | {} 行 | {} 列{}）",
+                        card.table_ref.name,
+                        qual,
+                        card.row_count,
+                        full_cols.len().max(card.column_count),
+                        prov
+                    ));
+                    let col_list: Vec<String> = full_cols
+                        .iter()
+                        .map(|c| {
+                            let sec = match c.sensitivity {
+                                SensitivityLevel::Secret => "·涉密",
+                                SensitivityLevel::Sensitive => "·敏感",
+                                SensitivityLevel::Public => "",
+                            };
+                            format!("`{}`({}{})", c.name, c.data_type, sec)
+                        })
+                        .collect();
+                    lines.push(format!("全部列：{}", col_list.join(", ")));
+
+                    if include_sample && card.row_count > 0 {
+                        let sql = format!("SELECT * FROM {} LIMIT 3", qual);
+                        if let Ok(page) = guard.execute_readonly_sql_for_bridge(&sql, 3) {
+                            if posture == SecurityPosture::PublicAirlock {
+                                let mut discovered = Vec::new();
+                                for row in &page.rows {
+                                    for (ci, col) in page.columns.iter().enumerate() {
+                                        if col.sensitivity == SensitivityLevel::Secret
+                                            && let Some(raw) =
+                                                row.get(ci).and_then(|v| v.as_deref())
+                                        {
+                                            let t = raw.trim();
+                                            if !t.is_empty() && t != "NULL" {
+                                                discovered.push((
+                                                    infer_secret_entity_category(&col.name)
+                                                        .to_string(),
+                                                    t.chars().take(48).collect(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !discovered.is_empty() {
+                                    airlock.register_entities(&discovered);
+                                }
+                            }
+                            lines.push("前 3 行样本：".to_string());
+                            for (ri, row) in page.rows.iter().take(3).enumerate() {
+                                let cells: Vec<String> = row
+                                    .iter()
+                                    .map(|c| {
+                                        c.as_deref()
+                                            .unwrap_or("NULL")
+                                            .chars()
+                                            .take(48)
+                                            .collect()
+                                    })
+                                    .collect();
+                                lines.push(format!("  {}. {}", ri + 1, cells.join(" | ")));
+                            }
+                        }
+                    }
+                }
+            }
+            drop(guard);
+            let ms = started.elapsed().as_millis() as u64;
+            ToolExecutionOutcome {
+                risk: ToolRiskLevel::L0ReadOnly,
+                ok: true,
+                label_cn: "按需查表结构".into(),
+                detail_cn: format!("已获取 {} 张表完整列定义", matched_cards.len()),
+                llm_result_text: lines.join("\n"),
+                elapsed_ms: ms,
+                artifact: None,
+                charts: Vec::new(),
+                pending_l2_approval: None,
+                tweaks: Vec::new(),
+                snapshot_mutated: false,
+            }
+        }
+
+        "run_python_workbench" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Python 工作台剧本")
+                .to_string();
+            let code = args
+                .get("code")
+                .or_else(|| args.get("python_script"))
+                .or_else(|| args.get("script"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .clamp(2, 60);
+
+            let wb_cfg = PythonWorkbenchConfig {
+                posture,
+                approval_mode,
+                local_trusted_context,
+                timeout_secs,
+                max_bridge_calls: 256,
+            };
+
+            let res = run_workbench_script(code, Arc::clone(kernel), wb_cfg);
+            let ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(out) => {
+                    // 将 Python 本地数据面触及的新涉密实体合并注册进会话空气锁，杜绝任何漏网明文出境
+                    if posture == SecurityPosture::PublicAirlock
+                        && !out.discovered_secret_entities.is_empty()
+                    {
+                        airlock.register_entities(&out.discovered_secret_entities);
+                    }
+
+                    let risk = if out.pending_l2_approval.is_some() {
+                        ToolRiskLevel::L2Destructive
+                    } else if !out.created_tables.is_empty()
+                        || !out.exported_files.is_empty()
+                        || out.actions.iter().any(|a| a.risk == ToolRiskLevel::L1Reversible)
+                    {
+                        ToolRiskLevel::L1Reversible
+                    } else {
+                        ToolRiskLevel::L0ReadOnly
+                    };
+
+                    let action_summaries: Vec<String> = out
+                        .actions
+                        .iter()
+                        .map(|a| format!("[{}] {}", a.op, a.summary))
+                        .collect();
+
+                    let mut detail_parts = Vec::new();
+                    if !out.actions.is_empty() {
+                        detail_parts.push(format!("{} 项动作", out.actions.len()));
+                    }
+                    if !out.created_tables.is_empty() {
+                        detail_parts.push(format!("新表 {} 张", out.created_tables.len()));
+                    }
+                    if !out.charts.is_empty() {
+                        detail_parts.push(format!("图表 {} 张", out.charts.len()));
+                    }
+                    if !out.exported_files.is_empty() {
+                        detail_parts.push(format!("导出 {} 份", out.exported_files.len()));
+                    }
+                    detail_parts.push(format!("{}ms", out.elapsed_ms));
+
+                    let mut llm_lines = vec![format!(
+                        "Python Workbench 剧本「{}」执行成功（耗时 {}ms，共执行 {} 项原生桥接动作）。",
+                        title,
+                        out.elapsed_ms,
+                        out.actions.len()
+                    )];
+                    if !action_summaries.is_empty() {
+                        llm_lines.push(format!(
+                            "执行轨迹：{}",
+                            action_summaries.iter().take(12).cloned().collect::<Vec<_>>().join("；")
+                        ));
+                    }
+                    if !out.created_tables.is_empty() {
+                        let tdesc: Vec<String> = out
+                            .created_tables
+                            .iter()
+                            .map(|(n, r)| format!("{}({})", n, format_cn_rows(*r)))
+                            .collect();
+                        llm_lines.push(format!("已物化新表：{}", tdesc.join("、")));
+                    }
+                    if !out.exported_files.is_empty() {
+                        llm_lines.push(format!("已导出文件：{}", out.exported_files.join("、")));
+                    }
+                    if !out.charts.is_empty() {
+                        let cdesc: Vec<String> = out.charts.iter().map(|c| c.title.clone()).collect();
+                        llm_lines.push(format!("已渲染原生图表：{}", cdesc.join("、")));
+                    }
+                    if !out.tainted_secret_columns.is_empty()
+                        && posture == SecurityPosture::PublicAirlock
+                    {
+                        llm_lines.push(format!(
+                            "【数据面护栏】本次本地计算涉及涉密列 [{}]，已自动注册至出境空气锁双向脱敏。",
+                            out.tainted_secret_columns.join(", ")
+                        ));
+                    }
+                    if let Some((ref tbl, ref reason, rows)) = out.pending_l2_approval {
+                        llm_lines.push(format!(
+                            "【L2 预演等待确认】已为「{}」生成原地差异预演（影响 {} 行，说明：{}），请告知用户核对并点击「确认生效」或「另存为新表」。",
+                            tbl, rows, reason
+                        ));
+                    }
+                    if let Some(ref sm) = out.summary_markdown {
+                        llm_lines.push(format!("【剧本摘要】\n{}", sm));
+                    }
+                    if !out.stdout_log.is_empty() {
+                        llm_lines.push(format!("【标准输出】\n{}", out.stdout_log));
+                    }
+
+                    ToolExecutionOutcome {
+                        risk,
+                        ok: true,
+                        label_cn: format!("Python 剧本 · {}", title),
+                        detail_cn: detail_parts.join(" · "),
+                        llm_result_text: llm_lines.join("\n"),
+                        elapsed_ms: ms,
+                        artifact: Some(AgentArtifactPayload::PythonWorkbenchResult {
+                            title,
+                            script: code.to_string(),
+                            action_summaries,
+                            created_tables: out.created_tables,
+                            exported_files: out.exported_files,
+                            headers: out.preview_headers,
+                            sample_rows: out.preview_rows,
+                            total_rows: out.preview_total_rows,
+                            stdout_log: out.stdout_log,
+                            tainted_secret_columns: out.tainted_secret_columns,
+                            elapsed_ms: out.elapsed_ms,
+                        }),
+                        charts: out.charts,
+                        pending_l2_approval: out.pending_l2_approval,
+                        tweaks: Vec::new(),
+                        snapshot_mutated: out.snapshot_mutated,
+                    }
+                }
+                Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "Python 剧本报错", e, ms),
+            }
+        }
+
+        "generate_chart" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("分析图表")
+                .trim()
+                .to_string();
+            let subtitle = args
+                .get("subtitle")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let x_label = args
+                .get("x_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("维度")
+                .trim()
+                .to_string();
+            let y_label = args
+                .get("y_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("指标")
+                .trim()
+                .to_string();
+            let kind = match args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bar")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "line" | "trend" => AgentChartKind::Line,
+                _ => AgentChartKind::Bar,
+            };
+            let mut points = Vec::new();
+            if let Some(arr) = args.get("points").and_then(|v| v.as_array()) {
+                for item in arr.iter().take(24) {
+                    let lbl = item
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().chars().take(16).collect::<String>())
+                        .unwrap_or_default();
+                    let val = item.get("value").and_then(|v| v.as_f64());
+                    if !lbl.is_empty()
+                        && let Some(v) = val
+                        && v.is_finite()
+                    {
+                        points.push(ChartDataPoint { label: lbl, value: v });
+                    }
+                }
+            }
+            let ms = started.elapsed().as_millis() as u64;
+            if points.len() < 2 {
+                return fail_outcome(
+                    ToolRiskLevel::L0ReadOnly,
+                    "图表数据不足",
+                    anyhow::anyhow!("generate_chart 至少需要 2 个有效数据点"),
+                    ms,
+                );
+            }
+            let pt_cnt = points.len();
+            let spec = AgentChartSpec {
+                title: title.clone(),
+                x_label,
+                y_label,
+                kind,
+                subtitle,
+                points,
+            };
+            ToolExecutionOutcome {
+                risk: ToolRiskLevel::L0ReadOnly,
+                ok: true,
+                label_cn: "生成交互图表".into(),
+                detail_cn: format!("{} · {} 个数据点", title, pt_cnt),
+                llm_result_text: format!("已在右侧产物面板渲染图表「{}」（共 {} 个数据点）。", title, pt_cnt),
+                elapsed_ms: ms,
+                artifact: None,
+                charts: vec![spec],
+                pending_l2_approval: None,
+                tweaks: Vec::new(),
+                snapshot_mutated: false,
+            }
+        }
+
+        "export_workbook" => {
+            let fname = args
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Aurry多表报告")
+                .trim();
+            let mask_secret = args
+                .get("mask_secret")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut sheets = Vec::new();
+            if let Some(arr) = args.get("sheets").and_then(|v| v.as_array()) {
+                for item in arr.iter().take(24) {
+                    let sname = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Sheet")
+                        .trim();
+                    let src = item
+                        .get("sql_or_table")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !sname.is_empty() && !src.is_empty() {
+                        let lower = src.to_ascii_lowercase();
+                        let sql = if lower.starts_with("select ") || lower.starts_with("with ") {
+                            src.to_string()
+                        } else if let Ok(tbl) = kernel.lock().resolve_table_ref(src) {
+                            format!("SELECT * FROM {}", tbl.qualified_sql())
+                        } else {
+                            format!("SELECT * FROM {}", aurry_storage::quote_ident(src))
+                        };
+                        let verdict = classify_sql_ast(&sql);
+                        if verdict.risk != ToolRiskLevel::L0ReadOnly {
+                            return fail_outcome(
+                                ToolRiskLevel::L2Destructive,
+                                "导出安全拦截",
+                                anyhow::anyhow!("Sheet「{}」仅允许只读表名或 SELECT SQL", sname),
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                        sheets.push((sname.to_string(), sql));
+                    }
+                }
+            }
+            if sheets.is_empty() {
+                return fail_outcome(
+                    ToolRiskLevel::L1Reversible,
+                    "工作簿为空",
+                    anyhow::anyhow!("sheets 至少需要提供 1 个有效工作表"),
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            let dir = dirs::desktop_dir()
+                .or_else(dirs::document_dir)
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let clean_stem = aurry_storage::sanitize_table_name(fname);
+            let dest = dir.join(format!("{}.xlsx", clean_stem));
+            let sheet_cnt = sheets.len();
+            let mut guard = kernel.lock();
+            let res = guard.dispatch(
+                WorkbenchAction::ExportQueriesToWorkbook {
+                    sheets,
+                    target_path: dest.clone(),
+                    mask_secret_columns: mask_secret,
+                },
+                "智能助手",
+            );
+            let rows = guard
+                .snapshot()
+                .ok()
+                .and_then(|s| s.last_export_receipt)
+                .map(|r| r.row_count)
+                .unwrap_or(0);
+            drop(guard);
+            let ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(()) => ToolExecutionOutcome {
+                    risk: ToolRiskLevel::L1Reversible,
+                    ok: true,
+                    label_cn: "导出多表工作簿".into(),
+                    detail_cn: format!("{} 个 Sheet · {}", sheet_cnt, format_cn_rows(rows)),
+                    llm_result_text: format!(
+                        "已导出多 Sheet Excel 工作簿（共 {} 个 Sheet，{}）至 {}",
+                        sheet_cnt,
+                        format_cn_rows(rows),
+                        dest.display()
+                    ),
+                    elapsed_ms: ms,
+                    artifact: None,
+                    charts: Vec::new(),
+                    pending_l2_approval: None,
+                    tweaks: Vec::new(),
+                    snapshot_mutated: true,
+                },
+                Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "多表导出失败", e, ms),
+            }
+        }
+
         "workspace_overview" => {
             let snap_res = kernel.lock().snapshot();
             let ms = started.elapsed().as_millis() as u64;
@@ -277,6 +971,7 @@ pub fn execute_tool_call(
                         llm_result_text: lines.join("\n"),
                         elapsed_ms: ms,
                         artifact: None,
+                        charts: Vec::new(),
                         pending_l2_approval: None,
                         tweaks: Vec::new(),
                         snapshot_mutated: false,
@@ -354,6 +1049,7 @@ pub fn execute_tool_call(
                                         total_rows: affected,
                                         elapsed_ms: mp.elapsed_ms,
                                     }),
+                                    charts: Vec::new(),
                                     pending_l2_approval: Some((tbl_nm, verdict.summary_cn, affected)),
                                     tweaks: Vec::new(),
                                     snapshot_mutated: true,
@@ -382,6 +1078,7 @@ pub fn execute_tool_call(
                     ),
                     elapsed_ms: ms,
                     artifact: None,
+                    charts: Vec::new(),
                     pending_l2_approval: None,
                     tweaks: Vec::new(),
                     snapshot_mutated: false,
@@ -404,7 +1101,8 @@ pub fn execute_tool_call(
                 match res {
                     Ok(()) => {
                         if let Some(page) = snap.and_then(|s| s.sheet_page) {
-                            let llm_summary = format_page_for_llm(&page, posture, airlock);
+                            let llm_summary =
+                                format_page_for_llm(&page, posture, local_trusted_context, airlock);
                             let sample_rows: Vec<Vec<String>> = page
                                 .rows
                                 .iter()
@@ -444,6 +1142,7 @@ pub fn execute_tool_call(
                                     total_rows: page.total_rows,
                                     elapsed_ms: page.elapsed_ms,
                                 }),
+                                charts: Vec::new(),
                                 pending_l2_approval: None,
                                 tweaks: Vec::new(),
                                 snapshot_mutated: true,
@@ -457,6 +1156,7 @@ pub fn execute_tool_call(
                             llm_result_text: "SQL 语句已成功执行。".into(),
                             elapsed_ms: ms,
                             artifact: None,
+                            charts: Vec::new(),
                             pending_l2_approval: None,
                             tweaks: Vec::new(),
                             snapshot_mutated: true,
@@ -465,11 +1165,20 @@ pub fn execute_tool_call(
                     Err(e) => return fail_outcome(verdict.risk, "SQL 执行出错", e, ms),
                 }
             } else {
-                let res = kernel.lock().query_readonly_for_agent(&sql, 60);
+                // v4.5 零阻塞：微秒级取出只读连接池与敏感度映射后立即释放 kernel 锁，再在独立 agent_conn 上执行查询
+                let (read_pool, col_sens) = {
+                    let k = kernel.lock();
+                    (
+                        k.read_pool().load_full(),
+                        k.all_column_highest_sensitivities(),
+                    )
+                };
+                let res = read_pool.query_readonly_on_agent(&sql, 60, &col_sens);
                 let ms = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(page) => {
-                        let llm_summary = format_page_for_llm(&page, posture, airlock);
+                        let llm_summary =
+                            format_page_for_llm(&page, posture, local_trusted_context, airlock);
                         let sample_rows: Vec<Vec<String>> = page
                             .rows
                             .iter()
@@ -504,6 +1213,7 @@ pub fn execute_tool_call(
                                 total_rows: page.total_rows,
                                 elapsed_ms: page.elapsed_ms,
                             }),
+                            charts: Vec::new(),
                             pending_l2_approval: None,
                             tweaks: Vec::new(),
                             snapshot_mutated: false,
@@ -533,7 +1243,16 @@ pub fn execute_tool_call(
                 "hour" => TemporalGranularity::Hour,
                 _ => TemporalGranularity::Auto,
             };
-            let res = kernel.lock().profile_column(col, gran);
+            let res = if let Some(tbl) = args
+                .get("table_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                kernel.lock().profile_table_column(tbl, col, gran)
+            } else {
+                kernel.lock().profile_column(col, gran)
+            };
             let ms = started.elapsed().as_millis() as u64;
             match res {
                 Ok(prof) => {
@@ -587,6 +1306,7 @@ pub fn execute_tool_call(
                         llm_result_text: out,
                         elapsed_ms: ms,
                         artifact: None,
+                        charts: Vec::new(),
                         pending_l2_approval: None,
                         tweaks: Vec::new(),
                         snapshot_mutated: false,
@@ -718,6 +1438,7 @@ pub fn execute_tool_call(
                     llm_result_text: msg,
                     elapsed_ms: ms,
                     artifact: None,
+                    charts: Vec::new(),
                     pending_l2_approval: None,
                     tweaks,
                     snapshot_mutated: true,
@@ -808,6 +1529,102 @@ pub fn execute_tool_call(
                     guard.dispatch(WorkbenchAction::UndoLastMutation, "智能助手")?;
                     Ok("已无损撤回最近一次表数据修改".into())
                 }
+                "promote_shadow_table" => {
+                    let tname = args
+                        .get("table_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let target_sc = args
+                        .get("schema_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("main")
+                        .trim()
+                        .to_string();
+                    let overwrite = args
+                        .get("overwrite")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let snap = guard.snapshot()?;
+                    let card = snap
+                        .folio_cards
+                        .into_iter()
+                        .find(|c| {
+                            c.table_ref.schema == crate::python_bridge::SHADOW_STAGE_SCHEMA
+                                && (c.table_ref.name == tname
+                                    || format!("{}.{}", c.table_ref.schema, c.table_ref.name)
+                                        == tname)
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("未在影子草稿分区 __aurry_stage 中找到表「{}」", tname)
+                        })?;
+                    let src_name = card.table_ref.name.clone();
+                    guard.dispatch(
+                        WorkbenchAction::PromoteShadowTable {
+                            table: card.table_ref,
+                            target_schema: if target_sc.is_empty() {
+                                "main".into()
+                            } else {
+                                target_sc.clone()
+                            },
+                            overwrite,
+                        },
+                        "智能助手",
+                    )?;
+                    Ok(format!(
+                        "已将影子草稿表「{}」转正至正式分区「{}」（overwrite={}）",
+                        src_name, target_sc, overwrite
+                    ))
+                }
+                "discard_shadow_schema" => {
+                    guard.dispatch(WorkbenchAction::DiscardShadowSchema, "智能助手")?;
+                    Ok("已清空影子草稿分区 __aurry_stage 中的全部草稿表".into())
+                }
+                "attach_external_db" => {
+                    let fpath = args
+                        .get("file_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if fpath.is_empty() {
+                        return Err(anyhow::anyhow!("attach_external_db 必须提供 file_path"));
+                    }
+                    let alias = args
+                        .get("alias")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    guard.dispatch(
+                        WorkbenchAction::AttachExternalDatabase {
+                            path: PathBuf::from(fpath),
+                            alias: alias.clone(),
+                        },
+                        "智能助手",
+                    )?;
+                    Ok(format!(
+                        "已只读挂载外部参考库「{}」{}",
+                        fpath,
+                        alias.map(|a| format!("（别名 {}）", a)).unwrap_or_default()
+                    ))
+                }
+                "detach_external_db" => {
+                    let alias = args
+                        .get("alias")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if alias.is_empty() {
+                        return Err(anyhow::anyhow!("detach_external_db 必须提供 alias"));
+                    }
+                    guard.dispatch(
+                        WorkbenchAction::DetachExternalDatabase {
+                            alias: alias.clone(),
+                        },
+                        "智能助手",
+                    )?;
+                    Ok(format!("已安全卸载外部只读参考库「{}」", alias))
+                }
                 _ => Err(anyhow::anyhow!("未知资产管理指令：{}", op)),
             })();
             drop(guard);
@@ -821,6 +1638,7 @@ pub fn execute_tool_call(
                     llm_result_text: msg,
                     elapsed_ms: ms,
                     artifact: None,
+                    charts: Vec::new(),
                     pending_l2_approval: None,
                     tweaks: Vec::new(),
                     snapshot_mutated: true,
@@ -857,6 +1675,78 @@ pub fn execute_tool_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
+            let dir = dirs::desktop_dir()
+                .or_else(dirs::document_dir)
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let clean_stem = aurry_storage::sanitize_table_name(fname);
+
+            // 若传入 tables 数组，走批量分文件目录导出（ExportTablesToDirectory）
+            if let Some(tbl_arr) = args.get("tables").and_then(|v| v.as_array())
+                && !tbl_arr.is_empty()
+            {
+                let mut guard = kernel.lock();
+                let mut refs = Vec::new();
+                for item in tbl_arr {
+                    if let Some(name) = item.as_str()
+                        && let Ok(tref) = guard.resolve_table_ref(name)
+                    {
+                        refs.push(tref);
+                    }
+                }
+                if refs.is_empty() {
+                    drop(guard);
+                    let ms = started.elapsed().as_millis() as u64;
+                    return fail_outcome(
+                        ToolRiskLevel::L1Reversible,
+                        "批量导出失败",
+                        anyhow::anyhow!("tables 数组中未匹配到当前库中存在的表"),
+                        ms,
+                    );
+                }
+                let out_dir = dir.join(&clean_stem);
+                let count = refs.len();
+                let res = guard.dispatch(
+                    WorkbenchAction::ExportTablesToDirectory {
+                        tables: refs,
+                        target_dir: out_dir.clone(),
+                        options: ExportOptions {
+                            format: fmt,
+                            csv_utf8_bom: true,
+                            mask_secret_columns: mask_secret,
+                            sheet_name: None,
+                        },
+                    },
+                    "智能助手",
+                );
+                drop(guard);
+                let ms = started.elapsed().as_millis() as u64;
+                return match res {
+                    Ok(()) => {
+                        let msg = format!(
+                            "已将 {} 张表批量导出为 {} 文件至目录 {}",
+                            count,
+                            fmt.extension().to_uppercase(),
+                            out_dir.display()
+                        );
+                        ToolExecutionOutcome {
+                            risk: ToolRiskLevel::L1Reversible,
+                            ok: true,
+                            label_cn: "批量导出目录".into(),
+                            detail_cn: msg.clone(),
+                            llm_result_text: msg,
+                            elapsed_ms: ms,
+                            artifact: None,
+                            charts: Vec::new(),
+                            pending_l2_approval: None,
+                            tweaks: Vec::new(),
+                            snapshot_mutated: true,
+                        }
+                    }
+                    Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "批量导出失败", e, ms),
+                };
+            }
+
             let sql = if src.to_ascii_lowercase().starts_with("select ")
                 || src.to_ascii_lowercase().starts_with("with ")
             {
@@ -864,11 +1754,6 @@ pub fn execute_tool_call(
             } else {
                 format!("SELECT * FROM {}", aurry_storage::quote_ident(src))
             };
-            let dir = dirs::desktop_dir()
-                .or_else(dirs::document_dir)
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let clean_stem = aurry_storage::sanitize_table_name(fname);
             let dest = dir.join(format!("{}.{}", clean_stem, fmt.extension()));
 
             let mut guard = kernel.lock();
@@ -904,6 +1789,7 @@ pub fn execute_tool_call(
                         llm_result_text: msg,
                         elapsed_ms: ms,
                         artifact: None,
+                        charts: Vec::new(),
                         pending_l2_approval: None,
                         tweaks: Vec::new(),
                         snapshot_mutated: true,
@@ -1000,6 +1886,7 @@ pub fn execute_tool_call(
                         stdout_log: py_out.stdout_log,
                         elapsed_ms: py_out.elapsed_ms,
                     }),
+                    charts: Vec::new(),
                     pending_l2_approval: None,
                     tweaks: Vec::new(),
                     snapshot_mutated: true,
@@ -1053,6 +1940,7 @@ pub fn execute_tool_call(
                         llm_result_text: text,
                         elapsed_ms: ms,
                         artifact: None,
+                        charts: Vec::new(),
                         pending_l2_approval: None,
                         tweaks: Vec::new(),
                         snapshot_mutated: false,
@@ -1131,15 +2019,51 @@ pub fn execute_tool_call(
                     )?;
                     Ok(format!("已结晶为个人口令「{}」，日后直接输入即可一键重放", trigger))
                 }
+                "save_python_recipe" => {
+                    let trigger = args
+                        .get("trigger")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let desc = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0 Token Python 自动化配方")
+                        .to_string();
+                    let script = args
+                        .get("prompt_template")
+                        .or_else(|| args.get("content"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    guard.dispatch(
+                        WorkbenchAction::SavePythonRecipe {
+                            trigger: trigger.clone(),
+                            description: desc,
+                            script,
+                        },
+                        "智能助手",
+                    )?;
+                    Ok(format!(
+                        "已固化为 0 Token 本地 Python 配方「{}」，后续在底部指令栏输入该口令即可零联网、零 Token 确定性复跑",
+                        trigger
+                    ))
+                }
                 "list_skills" => {
                     let snap = guard.snapshot()?;
                     if snap.procedural_skills.is_empty() {
-                        Ok("当前尚未保存个人 /口令。".into())
+                        Ok("当前尚未保存个人 /口令或 Python 配方。".into())
                     } else {
                         Ok(snap
                             .procedural_skills
                             .iter()
-                            .map(|s| format!("- {} ({}): {}", s.trigger, s.description, s.prompt_template))
+                            .map(|s| {
+                                let tag = match s.kind {
+                                    aurry_proto::SkillKind::PythonRecipe => "[PY配方·0 Token]",
+                                    aurry_proto::SkillKind::Prompt => "[AI口令]",
+                                };
+                                format!("- {} {} ({})", s.trigger, tag, s.description)
+                            })
                             .collect::<Vec<_>>()
                             .join("\n"))
                     }
@@ -1157,6 +2081,7 @@ pub fn execute_tool_call(
                     llm_result_text: msg,
                     elapsed_ms: ms,
                     artifact: None,
+                    charts: Vec::new(),
                     pending_l2_approval: None,
                     tweaks: Vec::new(),
                     snapshot_mutated: true,
@@ -1224,6 +2149,7 @@ pub fn execute_tool_call(
                 llm_result_text: msg,
                 elapsed_ms: ms,
                 artifact: None,
+                charts: Vec::new(),
                 pending_l2_approval: None,
                 tweaks: Vec::new(),
                 snapshot_mutated: true,
@@ -1262,6 +2188,7 @@ fn infer_secret_entity_category(col_name: &str) -> &'static str {
 fn format_page_for_llm(
     page: &aurry_proto::SheetPage,
     posture: SecurityPosture,
+    local_trusted_context: bool,
     airlock: &mut AirlockSession,
 ) -> String {
     let mut lines = vec![format!(
@@ -1277,7 +2204,25 @@ fn format_page_for_llm(
         .collect();
     lines.push(format!("列定义：{}", col_desc.join(", ")));
 
-    let sample_limit = page.rows.len().min(12);
+    let has_secret_col = page
+        .columns
+        .iter()
+        .any(|c| c.sensitivity == SensitivityLevel::Secret);
+    let max_sample_rows = if local_trusted_context || posture == SecurityPosture::TrustedIntranet {
+        60
+    } else if has_secret_col {
+        12
+    } else {
+        20
+    };
+    let max_cell_chars = if local_trusted_context || posture == SecurityPosture::TrustedIntranet {
+        160
+    } else if has_secret_col {
+        64
+    } else {
+        80
+    };
+    let sample_limit = page.rows.len().min(max_sample_rows);
     if sample_limit > 0 {
         // 先将本次查询命中的所有涉密列真值动态注册入会话空气锁（绝不提前用 *** 破坏可逆映射）
         if posture == SecurityPosture::PublicAirlock {
@@ -1311,7 +2256,7 @@ fn format_page_for_llm(
                 .enumerate()
                 .map(|(ci, _col)| {
                     let raw = row.get(ci).and_then(|v| v.as_deref()).unwrap_or("NULL");
-                    raw.chars().take(48).collect()
+                    raw.chars().take(max_cell_chars).collect()
                 })
                 .collect();
             lines.push(format!("{}. {}", ri + 1, cells.join(" | ")));
@@ -1335,6 +2280,7 @@ fn fail_outcome(
         llm_result_text: format!("执行失败：{}。请根据错误信息自我修正参数或语句后重试。", msg),
         elapsed_ms,
         artifact: None,
+        charts: Vec::new(),
         pending_l2_approval: None,
         tweaks: Vec::new(),
         snapshot_mutated: false,
