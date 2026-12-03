@@ -2270,7 +2270,7 @@ impl AurryWorkspace {
                                             .bg(if active {
                                                 bg
                                             } else {
-                                                rgba(0x00000000).into()
+                                                Hsla::transparent_black()
                                             })
                                             .flex()
                                             .items_center()
@@ -2654,13 +2654,13 @@ impl AurryWorkspace {
                                     .bg(if is_sel {
                                         pal.accent_soft
                                     } else {
-                                        rgba(0x00000000).into()
+                                        Hsla::transparent_black()
                                     })
                                     .border_1()
                                     .border_color(if is_sel {
                                         pal.accent_border
                                     } else {
-                                        rgba(0x00000000).into()
+                                        Hsla::transparent_black()
                                     })
                                     .hover(|s| {
                                         if is_sel {
@@ -3014,13 +3014,13 @@ impl AurryWorkspace {
                                     .bg(if on {
                                         pal.pulse_soft
                                     } else {
-                                        rgba(0x00000000).into()
+                                        Hsla::transparent_black()
                                     })
                                     .border_1()
                                     .border_color(if on {
                                         pal.pulse_border
                                     } else {
-                                        rgba(0x00000000).into()
+                                        Hsla::transparent_black()
                                     })
                                     .text_size(ts.micro)
                                     .font_weight(if on {
@@ -3160,7 +3160,7 @@ impl AurryWorkspace {
                                                     .bg(if on {
                                                         pal.accent_soft
                                                     } else {
-                                                        rgba(0x00000000).into()
+                                                        Hsla::transparent_black()
                                                     })
                                                     .flex()
                                                     .items_center()
@@ -3233,7 +3233,7 @@ impl AurryWorkspace {
                                                     .bg(if on {
                                                         pal.accent_soft
                                                     } else {
-                                                        rgba(0x00000000).into()
+                                                        Hsla::transparent_black()
                                                     })
                                                     .flex()
                                                     .items_center()
@@ -3305,7 +3305,7 @@ impl AurryWorkspace {
                                                     .bg(if on {
                                                         pal.accent_soft
                                                     } else {
-                                                        rgba(0x00000000).into()
+                                                        Hsla::transparent_black()
                                                     })
                                                     .flex()
                                                     .items_center()
@@ -3406,7 +3406,7 @@ impl AurryWorkspace {
                                         .bg(if on {
                                             pal.accent_soft
                                         } else {
-                                            rgba(0x00000000).into()
+                                            Hsla::transparent_black()
                                         })
                                         .font_family(mono_font_family())
                                         .text_size(px(10.5))
@@ -3480,7 +3480,7 @@ impl AurryWorkspace {
                                                 .bg(if on {
                                                     pal.jade_soft
                                                 } else {
-                                                    rgba(0x00000000).into()
+                                                    Hsla::transparent_black()
                                                 })
                                                 .flex()
                                                 .items_center()
@@ -3555,7 +3555,7 @@ impl AurryWorkspace {
                                                 .bg(if on {
                                                     pal.pulse_soft
                                                 } else {
-                                                    rgba(0x00000000).into()
+                                                    Hsla::transparent_black()
                                                 })
                                                 .flex()
                                                 .items_center()

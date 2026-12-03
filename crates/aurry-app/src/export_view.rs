@@ -1457,11 +1457,7 @@ impl AurryWorkspace {
                                             .map(|r_idx| {
                                                 let row_cells = &rows_for_list[r_idx];
                                                 let row_bg = if r_idx % 2 == 1 {
-                                                    if pal.is_dark {
-                                                        rgba(0xFFFFFF04).into()
-                                                    } else {
-                                                        rgba(0x0F172A03).into()
-                                                    }
+                                                    pal.grid().zebra
                                                 } else {
                                                     pal.surface
                                                 };

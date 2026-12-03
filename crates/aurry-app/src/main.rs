@@ -5,14 +5,19 @@
 
 extern crate gpui_kit as gpui;
 
+mod agent_inspector;
 mod agent_view;
 mod ascii_pond;
 mod control_view;
+mod ds;
 mod export_view;
 mod folio_view;
 mod import_view;
+mod latest_task;
 mod omni_dock;
 mod palette;
+mod sheet_profile;
+mod sheet_spotlight;
 mod sheet_view;
 mod sql_lsp;
 mod ui_kit;

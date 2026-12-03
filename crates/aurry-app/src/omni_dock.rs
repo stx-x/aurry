@@ -60,11 +60,7 @@ impl AurryWorkspace {
                         .pl(px(10.0))
                         .pr(px(5.0))
                         .rounded_full()
-                        .bg(if pal.is_dark {
-                            rgba(0x182538FF)
-                        } else {
-                            rgba(0xEAF2FCFF)
-                        })
+                        .bg(pal.dock_pill())
                         .border_1()
                         .border_color(pal.accent_border)
                         .flex()
@@ -134,18 +130,10 @@ impl AurryWorkspace {
                             .shadow(pal.hud_glow_shadow(false))
                     })
                     .when(!in_control, |d| {
-                        d.bg(if pal.is_dark {
-                            rgba(0x182032FF)
-                        } else {
-                            rgba(0xE8EEF6FF)
-                        })
+                        d.bg(pal.dock_button())
                         .border_color(pal.border_strong)
                         .hover(|s| {
-                            s.bg(if pal.is_dark {
-                                rgba(0x212D45FF)
-                            } else {
-                                rgba(0xDCE6F2FF)
-                            })
+                            s.bg(pal.dock_button_hover())
                             .border_color(pal.accent_border)
                         })
                     })
@@ -1613,11 +1601,7 @@ impl AurryWorkspace {
                                             pal.border
                                         })
                                         .hover(|s| {
-                                            let hov_bg: Hsla = if pal.is_dark {
-                                                rgba(0x1D3354FF).into()
-                                            } else {
-                                                rgba(0xE0F2FEFF).into()
-                                            };
+                                            let hov_bg = pal.dock_item_hover();
                                             s.border_color(pal.accent).bg(hov_bg)
                                         })
                                         .flex()
@@ -2155,11 +2139,7 @@ impl AurryWorkspace {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(if pal.is_dark {
-                rgba(0x05080FF0)
-            } else {
-                rgba(0xF1F5F9F2)
-            })
+            .bg(pal.scrim_strong())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()

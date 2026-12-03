@@ -50,3 +50,6 @@ jobs:
 
       - name: Run workspace test suite
         run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Perf gate (北极星性能门禁)
+        run: cargo test -p aurry-core --locked --target ${{ matrix.target }} --test perf_gate -- --ignored --nocapture --test-threads=1

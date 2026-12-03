@@ -10,7 +10,7 @@ members = [
 exclude = ["patches/rustpython-host_env"]
 
 [workspace.package]
-version = "4.5.2"
+version = "4.5.3"
 edition = "2024"
 license = "Apache-2.0"
 

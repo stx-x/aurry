@@ -826,10 +826,6 @@ fn build_openai_payload(
         "messages": json_msgs,
         "stream": true,
     });
-    // max_output_tokens == 0 表示不限制输出，完全交由模型原生上限决定
-    if config.max_output_tokens > 0 {
-        payload["max_tokens"] = json!(config.max_output_tokens);
-    }
 
     let model_lower = config.model.to_ascii_lowercase();
     let is_openai_reasoning_series = model_lower.starts_with("o1")
@@ -837,6 +833,14 @@ fn build_openai_payload(
         || model_lower.starts_with("o4")
         || model_lower.starts_with("gpt-5");
     let is_deepseek_reasoner = model_lower.contains("reasoner");
+
+    // 显式下发输出上限（"不限"= 模型原生最大输出）；OpenAI 推理系列只接受 max_completion_tokens
+    let max_out = config.effective_max_output_tokens();
+    if is_openai_reasoning_series {
+        payload["max_completion_tokens"] = json!(max_out);
+    } else {
+        payload["max_tokens"] = json!(max_out);
+    }
 
     // 思考深度透传：OpenAI 推理系列传 reasoning_effort；通义千问/硅基流动传 enable_thinking
     if is_openai_reasoning_series {
@@ -919,14 +923,8 @@ fn build_anthropic_payload(
         }
     }
 
-    // Anthropic 协议强制要求传入 max_tokens：用户设为 0（不限）时自动取该模型原生最大输出上限（如 64K）
-    let max_out = if config.max_output_tokens == 0 {
-        infer_model_capabilities(&config.model, config.provider)
-            .max_output_tokens
-            .unwrap_or(64_000)
-    } else {
-        config.max_output_tokens
-    };
+    // Anthropic 协议强制要求 max_tokens："不限"时取模型原生最大输出
+    let max_out = config.effective_max_output_tokens();
     let mut payload = if let Some(budget) = config.reasoning_effort.anthropic_budget_tokens() {
         json!({
             "model": config.model.trim(),
@@ -1017,11 +1015,8 @@ fn build_gemini_payload(
 
     let mut gen_cfg = json!({
         "temperature": config.temperature.clamp(0.0, 2.0),
+        "maxOutputTokens": config.effective_max_output_tokens(),
     });
-    // max_output_tokens == 0 表示不限制输出，交由 Gemini 模型原生最大输出决定
-    if config.max_output_tokens > 0 {
-        gen_cfg["maxOutputTokens"] = json!(config.max_output_tokens);
-    }
     let gemini_budget = config.reasoning_effort.gemini_budget_tokens();
     if gemini_budget > 0 || config.model.to_ascii_lowercase().contains("2.5") {
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": gemini_budget });
@@ -1796,5 +1791,40 @@ mod airlock_diff_tests {
         cfg.model = "gemini-2.5-pro".into();
         cfg.context_window_tokens = 0;
         assert_eq!(cfg.effective_context_window(), 1_048_576);
+    }
+
+    /// "不限"输出必须显式下发模型原生上限，而不是省略字段（部分网关缺省值偏低）
+    #[test]
+    fn unlimited_output_sends_model_native_max_explicitly() {
+        let mut cfg = LlmConfig::default();
+        assert_eq!(cfg.max_output_tokens, 0);
+
+        cfg.provider = LlmProviderPreset::DeepSeek;
+        cfg.model = "deepseek-chat".into();
+        let (p, _) = build_openai_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert_eq!(p["max_tokens"], json!(8_192));
+
+        cfg.model = "deepseek-reasoner".into();
+        let (p, _) = build_openai_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert_eq!(p["max_tokens"], json!(65_536));
+
+        // OpenAI 推理系列只接受 max_completion_tokens
+        cfg.provider = LlmProviderPreset::OpenAi;
+        cfg.model = "o3-mini".into();
+        let (p, _) = build_openai_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert!(p.get("max_tokens").is_none());
+        assert_eq!(p["max_completion_tokens"], json!(32_768));
+
+        // 用户手动指定时严格使用手动值
+        cfg.max_output_tokens = 4_000;
+        let (p, _) = build_openai_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert_eq!(p["max_completion_tokens"], json!(4_000));
+
+        // Gemini 显式下发 maxOutputTokens
+        cfg.max_output_tokens = 0;
+        cfg.provider = LlmProviderPreset::Gemini;
+        cfg.model = "gemini-2.5-pro".into();
+        let (p, _) = build_gemini_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert_eq!(p["generationConfig"]["maxOutputTokens"], json!(65_536));
     }
 }

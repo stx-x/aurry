@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 pub mod actor;
-pub use actor::KernelHandle;
+pub use actor::{KernelEvent, KernelHandle};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings,
     AssetClassificationItem, AttachedDatabaseInfo, ColumnProfile, ExportReceipt, FolioTableCard,
@@ -43,6 +43,8 @@ pub struct WorkbenchSnapshot {
     pub sheet_page: Option<SheetPage>,
     /// 当前视图剥离筛选/排序前的原始基表 SQL（供前端流式全表筛选反复切换关键词零叠套）
     pub active_base_sql: Option<String>,
+    /// 当前基表可走 rowid 索引通道时的物理表限定名（与内核筛选同一判定）
+    pub active_physical_table_sql: Option<String>,
     pub pending_mutation: Option<MutationPreview>,
     /// M3：当前活跃的零向导导入预演会话（一级待导画卷 ⇄ 二级单表深看）
     pub import_session: Option<ImportSession>,
@@ -79,6 +81,56 @@ struct CatalogCache {
     completions: Vec<SchemaCompletionItem>,
 }
 
+/// SQLite 元数据与系统钥匙串快照缓存（按域按需失效）：
+/// 排序、筛选、切页等高频操作不再反复执行设置/记忆/口令/近期表查询或触碰系统钥匙串；
+/// 涉密出境审计哈希链 (`airlock_audit_logs`) 刻意不缓存，确保外部篡改磁盘 SQLite 时可实时告警。
+#[derive(Debug)]
+struct MetaSnapshotCache {
+    cached_db_key: String,
+    settings_dirty: bool,
+    recents_dirty: bool,
+    vault_dirty: bool,
+    memories_dirty: bool,
+    skills_dirty: bool,
+    settings: AppSettings,
+    llm_api_key_masked: Option<String>,
+    raw_recent_tables: Vec<TableRef>,
+    recent_user_dbs: Vec<RecentUserDb>,
+    vault_passwords: Vec<VaultPasswordItem>,
+    workspace_memories: Vec<WorkspaceMemoryItem>,
+    procedural_skills: Vec<ProceduralSkill>,
+    reload_count: u64,
+}
+
+impl MetaSnapshotCache {
+    fn new_dirty() -> Self {
+        Self {
+            cached_db_key: String::new(),
+            settings_dirty: true,
+            recents_dirty: true,
+            vault_dirty: true,
+            memories_dirty: true,
+            skills_dirty: true,
+            settings: AppSettings::default(),
+            llm_api_key_masked: None,
+            raw_recent_tables: Vec::new(),
+            recent_user_dbs: Vec::new(),
+            vault_passwords: Vec::new(),
+            workspace_memories: Vec::new(),
+            procedural_skills: Vec::new(),
+            reload_count: 0,
+        }
+    }
+
+    fn mark_all_dirty(&mut self) {
+        self.settings_dirty = true;
+        self.recents_dirty = true;
+        self.vault_dirty = true;
+        self.memories_dirty = true;
+        self.skills_dirty = true;
+    }
+}
+
 /// Aurry v4 核心微内核（人机同权 Action 总线 + Agent 内部遥测黑匣子）
 pub struct WorkbenchKernel {
     duck: DuckStore,
@@ -104,6 +156,7 @@ pub struct WorkbenchKernel {
     last_export_receipt: Option<ExportReceipt>,
     resume_fallback_notice: Option<(PathBuf, String)>,
     catalog_cache: Mutex<CatalogCache>,
+    meta_cache: Mutex<MetaSnapshotCache>,
     /// v4.5 涉密词表缓存（随目录与敏感度标定失效，彻底消除 Agent 每轮重扫 12 张大表的阻塞）
     secret_entities_cache: Mutex<Option<Vec<(String, String)>>>,
     /// v4.5 人类近期操作环形缓冲区（最近 8 条，注入 `<workspace_state>` 让 AI 与用户共享视野）
@@ -192,6 +245,7 @@ impl WorkbenchKernel {
                 folio_cards: Vec::new(),
                 completions: Vec::new(),
             }),
+            meta_cache: Mutex::new(MetaSnapshotCache::new_dirty()),
             secret_entities_cache: Mutex::new(None),
             recent_human_actions: Mutex::new(VecDeque::with_capacity(8)),
             llm_secret_gen: std::sync::atomic::AtomicU64::new(1),
@@ -201,6 +255,35 @@ impl WorkbenchKernel {
     fn invalidate_catalog_cache(&self) {
         self.catalog_cache.lock().dirty = true;
         *self.secret_entities_cache.lock() = None;
+    }
+
+    fn invalidate_meta_all(&self) {
+        self.meta_cache.lock().mark_all_dirty();
+    }
+
+    fn invalidate_meta_settings(&self) {
+        self.meta_cache.lock().settings_dirty = true;
+    }
+
+    fn invalidate_meta_recents(&self) {
+        self.meta_cache.lock().recents_dirty = true;
+    }
+
+    fn invalidate_meta_vault(&self) {
+        self.meta_cache.lock().vault_dirty = true;
+    }
+
+    fn invalidate_meta_memories(&self) {
+        self.meta_cache.lock().memories_dirty = true;
+    }
+
+    fn invalidate_meta_skills(&self) {
+        self.meta_cache.lock().skills_dirty = true;
+    }
+
+    /// 供测试观测：当前内核累计触发了多少次 SQLite / 钥匙串元数据缓存重载
+    pub fn meta_cache_reload_count(&self) -> u64 {
+        self.meta_cache.lock().reload_count
     }
 
     /// 获取无锁 DuckDB 只读三通道并发池（UI / Agent / Export）与全连接中断总线
@@ -437,6 +520,7 @@ impl WorkbenchKernel {
                 let _ = self.meta.clear_memory_ephemeral_marks();
                 self.duck = DuckStore::open_in_memory()?;
                 self.invalidate_catalog_cache();
+                self.invalidate_meta_all();
                 self.focused_table = None;
                 self.active_base_sql = None;
                 self.active_filters.clear();
@@ -463,6 +547,7 @@ impl WorkbenchKernel {
                 self.duck = DuckStore::open_user_file(&path, create)?;
                 self.restore_persisted_attached_databases();
                 self.invalidate_catalog_cache();
+                self.invalidate_meta_all();
                 self.focused_table = None;
                 self.active_base_sql = None;
                 self.active_filters.clear();
@@ -498,6 +583,7 @@ impl WorkbenchKernel {
                 let _ = self
                     .meta
                     .migrate_agent_conversations("__memory__", &new_key, &new_label);
+                self.invalidate_meta_all();
                 for att in prev_attached {
                     if let Ok(info) =
                         self.duck
@@ -655,6 +741,7 @@ impl WorkbenchKernel {
                 if let WorkspaceKind::UserFile(ref p) = *self.duck.kind() {
                     let _ = self.meta.record_session_target(Some(p), Some(&table));
                 }
+                self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::TableFocus,
                     actor,
@@ -670,6 +757,7 @@ impl WorkbenchKernel {
                 self.invalidate_catalog_cache();
                 let db_key = self.duck.db_key();
                 let _ = self.meta.remove_recent_table(&db_key, &table);
+                self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
@@ -691,6 +779,7 @@ impl WorkbenchKernel {
                 self.invalidate_catalog_cache();
                 let db_key = self.duck.db_key();
                 let _ = self.meta.remove_recent_table(&db_key, &table);
+                self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
@@ -709,6 +798,7 @@ impl WorkbenchKernel {
                 self.invalidate_catalog_cache();
                 let db_key = self.duck.db_key();
                 let _ = self.meta.remove_recent_table(&db_key, &table);
+                self.invalidate_meta_recents();
                 if self.focused_table.as_ref() == Some(&table) {
                     self.focused_table = None;
                     self.active_base_sql = None;
@@ -1004,35 +1094,22 @@ impl WorkbenchKernel {
                     return Err(err);
                 }
             }
-            WorkbenchAction::AdoptGlobalTableFilterResult {
-                query,
-                filtered_sql,
-                total_rows,
-                initial_rows,
-                elapsed_ms,
-            } => {
+            WorkbenchAction::AdoptGlobalTableFilterResult { query, page } => {
                 let cleaned = query.trim().to_string();
                 if cleaned.is_empty() {
                     return Ok(());
                 }
+                let total_rows = page.total_rows;
+                let elapsed_ms = page.elapsed_ms;
+                let final_sql = page.sql.clone();
                 self.global_search_filter = Some(cleaned.clone());
-                if let Some(ref mut page) = self.sheet_page {
-                    page.sql = filtered_sql.clone();
-                    page.global_search_query = Some(cleaned.clone());
-                    page.total_rows = total_rows;
-                    page.rows = initial_rows;
-                    page.offset = 0;
-                    page.elapsed_ms = elapsed_ms;
-                    page.direct_table_sql = None;
-                    page.view_rid_table = None;
-                    page.row_count_estimated = false;
-                }
+                self.sheet_page = Some(page);
                 self.pending_mutation = None;
                 self.log_telemetry(
                     AgentTelemetryKind::FilterOrSort,
                     actor,
                     &format!("全表流式筛选 [{}]", cleaned),
-                    Some(&filtered_sql),
+                    Some(&final_sql),
                     None,
                     Some(total_rows),
                     Some(elapsed_ms),
@@ -1799,9 +1876,11 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::AddVaultPassword { label, password } => {
                 self.meta.add_vault_password(&label, &password)?;
+                self.invalidate_meta_vault();
             }
             WorkbenchAction::RemoveVaultPassword { id } => {
                 self.meta.remove_vault_password(id)?;
+                self.invalidate_meta_vault();
             }
             WorkbenchAction::UpdateLlmConfig { config, api_key } => {
                 let pkey = config.active_keychain_key();
@@ -1814,6 +1893,7 @@ impl WorkbenchKernel {
                         self.meta.set_llm_api_key(&pkey, trimmed)?;
                     }
                 }
+                self.invalidate_meta_settings();
                 self.llm_secret_gen
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.log_telemetry(
@@ -1828,14 +1908,17 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::ClearLlmApiKey { provider_key } => {
                 self.meta.clear_llm_api_key(&provider_key)?;
+                self.invalidate_meta_settings();
                 self.llm_secret_gen
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             WorkbenchAction::AddCustomSecretTerm { term } => {
                 self.meta.add_custom_secret_term(&term)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::RemoveCustomSecretTerm { term } => {
                 self.meta.remove_custom_secret_term(&term)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::AddWorkspaceMemory {
                 scope,
@@ -1849,9 +1932,11 @@ impl WorkbenchKernel {
                 };
                 self.meta
                     .add_workspace_memory(&effective_scope, &title, &content)?;
+                self.invalidate_meta_memories();
             }
             WorkbenchAction::RemoveWorkspaceMemory { id } => {
                 self.meta.remove_workspace_memory(id)?;
+                self.invalidate_meta_memories();
             }
             WorkbenchAction::SaveProceduralSkill {
                 trigger,
@@ -1860,6 +1945,7 @@ impl WorkbenchKernel {
             } => {
                 self.meta
                     .save_procedural_skill(&trigger, &description, &prompt_template)?;
+                self.invalidate_meta_skills();
             }
             WorkbenchAction::SavePythonRecipe {
                 trigger,
@@ -1872,6 +1958,7 @@ impl WorkbenchKernel {
                     &script,
                     aurry_proto::SkillKind::PythonRecipe,
                 )?;
+                self.invalidate_meta_skills();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
@@ -1884,6 +1971,7 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::RemoveProceduralSkill { id } => {
                 self.meta.remove_procedural_skill(id)?;
+                self.invalidate_meta_skills();
             }
             WorkbenchAction::ClearAirlockAuditLogs => {
                 self.meta.clear_airlock_audit_logs()?;
@@ -1918,30 +2006,39 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::SetTheme(theme) => {
                 self.meta.patch_theme(theme)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetFontScale(scale) => {
                 self.meta.patch_font_scale(scale)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetUiFontSize(size) => {
                 self.meta.patch_ui_font_size(size)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetEditorFontFamily(family) => {
                 self.meta.patch_editor_font_family(family)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetEditorFontSize(size) => {
                 self.meta.patch_editor_font_size(size)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetChatFontSize(size) => {
                 self.meta.patch_chat_font_size(size)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetAmbientPondEnabled(enabled) => {
                 self.meta.patch_ambient_pond_enabled(enabled)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetFolioViewMode(mode) => {
                 self.meta.patch_folio_view_mode(mode)?;
+                self.invalidate_meta_settings();
             }
             WorkbenchAction::SetSecurityPosture(posture) => {
                 self.meta.patch_security_posture(posture)?;
+                self.invalidate_meta_settings();
                 self.log_telemetry(
                     AgentTelemetryKind::SecurityPosture,
                     actor,
@@ -1966,18 +2063,7 @@ impl WorkbenchKernel {
         };
         let db_key = self.duck.db_key();
         let focused_ctx = self.focused_table.clone();
-        // 物理表直开 OR 已在 `__aurry_scratch.__aurry_view_mat` 中物化加速的视图，均可直走列式 rowid 索引快排！
-        let physical_tbl_sql = focused_ctx
-            .as_ref()
-            .filter(|t| !t.is_view)
-            .map(|t| t.qualified_sql())
-            .filter(|q| base.trim().eq_ignore_ascii_case(&format!("SELECT * FROM {}", q)))
-            .or_else(|| {
-                self.sheet_page
-                    .as_ref()
-                    .and_then(|p| p.direct_table_sql.clone())
-                    .filter(|d| d.starts_with("__aurry_scratch."))
-            });
+        let physical_tbl_sql = self.resolve_physical_table_sql(&base);
         let page = match self.duck.query_with_filters_and_sort_fast(
             &base,
             physical_tbl_sql.as_deref(),
@@ -2022,6 +2108,22 @@ impl WorkbenchKernel {
         Ok(())
     }
 
+    /// 判断当前基表能否走物理表 rowid 索引通道（物理表直开，或已物化到 `__aurry_scratch` 的加速表）。
+    /// 内核筛选与 UI 流式筛选共用这一判定，保证两条路径选择同一种执行方式。
+    pub fn resolve_physical_table_sql(&self, base: &str) -> Option<String> {
+        self.focused_table
+            .as_ref()
+            .filter(|t| !t.is_view)
+            .map(|t| t.qualified_sql())
+            .filter(|q| base.trim().eq_ignore_ascii_case(&format!("SELECT * FROM {}", q)))
+            .or_else(|| {
+                self.sheet_page
+                    .as_ref()
+                    .and_then(|p| p.direct_table_sql.clone())
+                    .filter(|d| d.starts_with("__aurry_scratch."))
+            })
+    }
+
     /// 双击表头计算指定列的统计与分布画像（直接作用于当前视图 SQL，支持日期按年/季/月/周/日/时切换）
     pub fn profile_column(
         &self,
@@ -2045,28 +2147,81 @@ impl WorkbenchKernel {
     }
 
     pub fn snapshot(&self) -> Result<WorkbenchSnapshot> {
-        let settings = self.meta.load_settings()?;
         let (schemas, folio_cards, completions) = self.load_or_refresh_catalog()?;
         let db_key = self.duck.db_key();
-        let raw_recents = self.meta.list_recent_tables(&db_key, 8).unwrap_or_default();
-        let recent_tables: Vec<TableRef> = raw_recents
-            .into_iter()
-            .filter(|rt| folio_cards.iter().any(|c| &c.table_ref == rt))
-            .collect();
-        let recent_user_dbs = self.meta.list_recent_user_dbs(5)?;
         let attached_databases = self.duck.list_attached_databases();
-        let vault_passwords = self.meta.list_vault_passwords_masked().unwrap_or_default();
-        let active_llm_key = settings.llm_config.active_keychain_key();
-        let llm_api_key_masked = self.meta.get_llm_api_key_masked(&active_llm_key);
-        let workspace_memories = self
-            .meta
-            .list_workspace_memories(&db_key)
-            .unwrap_or_default();
-        let procedural_skills = self.meta.list_procedural_skills().unwrap_or_default();
+
+        let (
+            settings,
+            llm_api_key_masked,
+            raw_recents,
+            recent_user_dbs,
+            vault_passwords,
+            workspace_memories,
+            procedural_skills,
+        ) = {
+            let mut mc = self.meta_cache.lock();
+            if mc.cached_db_key != db_key {
+                mc.cached_db_key = db_key.clone();
+                mc.recents_dirty = true;
+                mc.memories_dirty = true;
+            }
+            let mut reloaded = false;
+            if mc.settings_dirty {
+                let s = self.meta.load_settings()?;
+                let active_llm_key = s.llm_config.active_keychain_key();
+                mc.llm_api_key_masked = self.meta.get_llm_api_key_masked(&active_llm_key);
+                mc.settings = s;
+                mc.settings_dirty = false;
+                reloaded = true;
+            }
+            if mc.recents_dirty {
+                mc.raw_recent_tables = self.meta.list_recent_tables(&db_key, 8).unwrap_or_default();
+                mc.recent_user_dbs = self.meta.list_recent_user_dbs(5)?;
+                mc.recents_dirty = false;
+                reloaded = true;
+            }
+            if mc.vault_dirty {
+                mc.vault_passwords = self.meta.list_vault_passwords_masked().unwrap_or_default();
+                mc.vault_dirty = false;
+                reloaded = true;
+            }
+            if mc.memories_dirty {
+                mc.workspace_memories = self
+                    .meta
+                    .list_workspace_memories(&db_key)
+                    .unwrap_or_default();
+                mc.memories_dirty = false;
+                reloaded = true;
+            }
+            if mc.skills_dirty {
+                mc.procedural_skills = self.meta.list_procedural_skills().unwrap_or_default();
+                mc.skills_dirty = false;
+                reloaded = true;
+            }
+            if reloaded {
+                mc.reload_count = mc.reload_count.saturating_add(1);
+            }
+            (
+                mc.settings.clone(),
+                mc.llm_api_key_masked.clone(),
+                mc.raw_recent_tables.clone(),
+                mc.recent_user_dbs.clone(),
+                mc.vault_passwords.clone(),
+                mc.workspace_memories.clone(),
+                mc.procedural_skills.clone(),
+            )
+        };
+        // 第四道铁闸 SHA-256 防篡改链始终实时校验磁盘 SQLite，确保外部篡改即时告警
         let (airlock_audit_logs, airlock_chain_intact) = self
             .meta
             .list_airlock_audit_logs(24)
             .unwrap_or_else(|_| (Vec::new(), true));
+
+        let recent_tables: Vec<TableRef> = raw_recents
+            .into_iter()
+            .filter(|rt| folio_cards.iter().any(|c| &c.table_ref == rt))
+            .collect();
 
         Ok(WorkbenchSnapshot {
             workspace_kind: self.duck.kind().clone(),
@@ -2081,6 +2236,11 @@ impl WorkbenchKernel {
             focused_table: self.focused_table.clone(),
             sheet_page: self.sheet_page.clone(),
             active_base_sql: self.active_base_sql.clone(),
+            active_physical_table_sql: self
+                .active_base_sql
+                .clone()
+                .or_else(|| self.sheet_page.as_ref().map(|p| p.sql.clone()))
+                .and_then(|b| self.resolve_physical_table_sql(&b)),
             pending_mutation: self.pending_mutation.clone(),
             import_session: self.import_session.clone(),
             import_inspect_page: self.import_inspect_page.clone(),
@@ -3611,6 +3771,135 @@ mod tests {
         assert!(snap2.airlock_chain_intact, "SHA-256 防篡改哈希链应校验完整");
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn meta_snapshot_cache_skips_reloads_on_sheet_ops_and_invalidates_precisely() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta_path = dir.path().join("meta.sqlite");
+        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+        kernel.dispatch(
+            WorkbenchAction::ExecuteSheetSql {
+                sql: "CREATE TABLE t_cache AS SELECT i AS id, '西湖_' || CAST(i AS VARCHAR) AS name FROM range(1, 51) r(i);".into(),
+                summary_tag: None,
+            },
+            "测试",
+        )?;
+        let snap0 = kernel.snapshot()?;
+        let tbl = snap0
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.name == "t_cache")
+            .unwrap()
+            .table_ref
+            .clone();
+        kernel.dispatch(WorkbenchAction::FocusTable { table: tbl }, "用户")?;
+        let _ = kernel.snapshot()?;
+        let base_reloads = kernel.meta_cache_reload_count();
+
+        // 高频表格交互：排序、列筛、全表筛、清筛、切视图都不应触发任何 SQLite / 钥匙串元数据重载
+        kernel.dispatch(
+            WorkbenchAction::ToggleColumnSort {
+                column: "id".into(),
+                multi: false,
+            },
+            "用户",
+        )?;
+        let _ = kernel.snapshot()?;
+        kernel.dispatch(
+            WorkbenchAction::SetColumnFilter {
+                column: "id".into(),
+                expression: Some(">10".into()),
+            },
+            "用户",
+        )?;
+        let _ = kernel.snapshot()?;
+        kernel.dispatch(
+            WorkbenchAction::SetGlobalTableFilter {
+                query: Some("西湖".into()),
+            },
+            "用户",
+        )?;
+        let _ = kernel.snapshot()?;
+        kernel.dispatch(WorkbenchAction::ClearColumnFilters, "用户")?;
+        let _ = kernel.snapshot()?;
+        kernel.dispatch(WorkbenchAction::SwitchStage(SpatialStage::Folio), "用户")?;
+        let _ = kernel.snapshot()?;
+
+        assert_eq!(
+            kernel.meta_cache_reload_count(),
+            base_reloads,
+            "排序/筛选/切页期间元数据缓存必须 100% 命中，零额外 SQLite/钥匙串查询"
+        );
+
+        // 真正修改设置 / 记忆 / 审计时必须立即失效并反映在快照中
+        kernel.dispatch(
+            WorkbenchAction::SetTheme(aurry_proto::ThemePreference::PaperLight),
+            "用户",
+        )?;
+        let s_theme = kernel.snapshot()?;
+        assert_eq!(s_theme.settings.theme, aurry_proto::ThemePreference::PaperLight);
+        assert_eq!(kernel.meta_cache_reload_count(), base_reloads + 1);
+
+        kernel.dispatch(
+            WorkbenchAction::AddWorkspaceMemory {
+                scope: "current".into(),
+                title: "缓存失效校验".into(),
+                content: "修改记忆后应立即可见".into(),
+            },
+            "用户",
+        )?;
+        let s_mem = kernel.snapshot()?;
+        assert_eq!(s_mem.workspace_memories.len(), 1);
+        assert_eq!(kernel.meta_cache_reload_count(), base_reloads + 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_actor_event_bus_broadcasts_accurate_topic_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta_path = dir.path().join("meta.sqlite");
+        let kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+        let handle = KernelHandle::spawn(kernel)?;
+        let mut rx = handle.subscribe_events();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            handle
+                .dispatch_and_snapshot(
+                    WorkbenchAction::CreateSchema {
+                        name: "审计分区".into(),
+                    },
+                    "用户",
+                )
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap(), KernelEvent::CatalogChanged);
+
+            handle
+                .dispatch_and_snapshot(
+                    WorkbenchAction::SetTheme(aurry_proto::ThemePreference::PaperLight),
+                    "用户",
+                )
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap(), KernelEvent::SettingsChanged);
+
+            handle
+                .dispatch_and_snapshot(WorkbenchAction::SwitchStage(SpatialStage::AgentSpace), "用户")
+                .await
+                .unwrap();
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                KernelEvent::StageChanged(SpatialStage::AgentSpace)
+            );
+        });
+        handle.shutdown_graceful();
         Ok(())
     }
 }

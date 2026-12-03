@@ -36,6 +36,7 @@ use crate::agent_view::{
 };
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
+use crate::latest_task::LatestTask;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
     PythonLspProvider, SqlLspCompletionProvider, apply_duckdb_diagnostic,
@@ -101,7 +102,6 @@ pub(crate) struct LiveGlobalFilterState {
     pub stopped_early: bool,
     pub started_at: Instant,
     pub elapsed_ms: u64,
-    pub cancel_flag: Arc<AtomicBool>,
 }
 
 pub struct AurryWorkspace {
@@ -153,7 +153,6 @@ pub struct AurryWorkspace {
     /// 悬浮指令舱上方动态 AI 建议缓存（按库/舞台/表/列上下文键值索引）
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
-    pub(crate) ai_suggestions_seq: u64,
 
     /// SQL 编辑器工作舱状态
     pub(crate) sql_pane_open: bool,
@@ -191,11 +190,8 @@ pub struct AurryWorkspace {
     pub(crate) spotlight_anim_epoch: u64,
     /// 流式全表筛选实时态与首行科幻光学放大镜动效
     pub(crate) live_filter: Option<LiveGlobalFilterState>,
-    pub(crate) live_filter_task: Option<Task<()>>,
-    pub(crate) live_filter_seq: u64,
-    pub(crate) first_row_fx_epoch: u64,
-    pub(crate) first_row_fx_active: bool,
-    pub(crate) first_row_fx_task: Option<Task<()>>,
+    pub(crate) live_filter_slot: LatestTask,
+    pub(crate) first_row_fx_slot: LatestTask,
     pub(crate) sheet_viewport_top_row: u64,
     pub(crate) sheet_viewport_sub_px: f32,
     pub(crate) sheet_viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
@@ -213,7 +209,6 @@ pub struct AurryWorkspace {
     pub(crate) sheet_cached_col_widths_epoch: u64,
     pub(crate) sheet_epoch: u64,
     pub(crate) sheet_fetch_cancel: CancellationToken,
-    pub(crate) action_seq: u64,
 
     /// 偏好页分模块导航、滑块、本机字体选择器、涉密治理中心 v2 与智能助手专业控制面
     pub(crate) control_section: ControlSection,
@@ -298,7 +293,7 @@ pub struct AurryWorkspace {
     pub(crate) toast_seq: u64,
 
     /// 统一并发宪章 · 结构化 GPUI Task 槽位（覆盖或销毁即自动取消旧异步任务，零孤儿任务泄露）
-    pub(crate) action_task: Option<Task<()>>,
+    pub(crate) action_slot: LatestTask,
     pub(crate) view_accel_task: Option<Task<()>>,
     pub(crate) sheet_tile_task: Option<Task<()>>,
     pub(crate) profile_task: Option<Task<()>>,
@@ -307,7 +302,7 @@ pub struct AurryWorkspace {
     pub(crate) agent_snap_refresh_task: Option<Task<()>>,
     pub(crate) agent_stream_ticker_task: Option<Task<()>>,
     pub(crate) agent_turn_started_at: Option<Instant>,
-    pub(crate) ai_suggestions_task: Option<Task<()>>,
+    pub(crate) ai_suggestions_slot: LatestTask,
     pub(crate) python_task: Option<Task<()>>,
     pub(crate) heavy_op_ticker_task: Option<Task<()>>,
     pub(crate) active_heavy_op: Option<ActiveHeavyOp>,
@@ -1076,7 +1071,6 @@ impl AurryWorkspace {
             focused_sheet_column: None,
             ai_suggestions_cache: HashMap::new(),
             ai_suggestions_loading_key: None,
-            ai_suggestions_seq: 0,
             sql_pane_open: false,
             last_sql_error: None,
             completion_items_shared,
@@ -1100,11 +1094,8 @@ impl AurryWorkspace {
             sheet_search_input,
             spotlight_anim_epoch: 0,
             live_filter: None,
-            live_filter_task: None,
-            live_filter_seq: 0,
-            first_row_fx_epoch: 0,
-            first_row_fx_active: false,
-            first_row_fx_task: None,
+            live_filter_slot: LatestTask::new(),
+            first_row_fx_slot: LatestTask::new(),
             sheet_viewport_top_row: 0,
             sheet_viewport_sub_px: 0.0,
             sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
@@ -1120,7 +1111,6 @@ impl AurryWorkspace {
             sheet_cached_col_widths_epoch: 0,
             sheet_epoch: 1,
             sheet_fetch_cancel: CancellationToken::new(),
-            action_seq: 0,
             control_section: ControlSection::General,
             security_subtab: SecuritySubTab::Overview,
             asset_radar_items: Vec::new(),
@@ -1190,7 +1180,7 @@ impl AurryWorkspace {
             python_cancel_flag: None,
             status_toast,
             toast_seq: 0,
-            action_task: None,
+            action_slot: LatestTask::new(),
             view_accel_task: None,
             sheet_tile_task: None,
             profile_task: None,
@@ -1199,7 +1189,7 @@ impl AurryWorkspace {
             agent_snap_refresh_task: None,
             agent_stream_ticker_task: None,
             agent_turn_started_at: None,
-            ai_suggestions_task: None,
+            ai_suggestions_slot: LatestTask::new(),
             python_task: None,
             heavy_op_ticker_task: None,
             active_heavy_op: None,
@@ -1288,7 +1278,7 @@ impl AurryWorkspace {
                     self.kernel.interrupt_write();
                     self.kernel.interrupt_agent();
                     self.kernel.interrupt_ui();
-                    self.action_task = None;
+                    self.action_slot.cancel();
                 }
                 HeavyOpKind::Python => {
                     if let Some(ref flag) = self.python_cancel_flag {
@@ -1465,7 +1455,7 @@ impl AurryWorkspace {
 
     /// 纯 UI 导航与外观偏好 0ms 乐观快路（严格遵守统一并发宪章）：
     /// - 本地 UI 状态立即生效 + 原子更新 `KernelHandle::latest_snapshot`；
-    /// - 持久化异步 `fire_and_forget` 入队 `KernelActor`，既不覆盖 `action_task` 槽位（不打断在途 SQL 回调/计时核销），
+    /// - 持久化异步 `fire_and_forget` 入队 `KernelActor`，既不覆盖 `action_slot` 槽位（不打断在途 SQL 回调/计时核销），
     ///   也不被后台重 SQL 队头阻塞（「返回工作台 / 设置 / 字号 / 思考深度」永远 0ms 秒响）。
     fn try_apply_optimistic_ui_action(
         &mut self,
@@ -1738,22 +1728,22 @@ impl AurryWorkspace {
             _ => None,
         };
 
-        self.action_seq = self.action_seq.wrapping_add(1);
-        let seq = self.action_seq;
+        let seq = self.action_slot.begin().generation;
         let heavy_op_id = heavy_label.map(|lbl| self.begin_heavy_op(lbl, HeavyOpKind::Write, cx));
 
         // 统一并发宪章铁律 1 & 2：全部 Action 一律异步发往单写者 KernelActor，UI 主线程 0 阻塞锁！
         let kernel = self.kernel.clone();
         let actor_owned = actor.to_string();
-        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.action_slot.attach_current(cx.spawn_in(window, async move |this, cx| {
             let res = kernel.dispatch_and_snapshot(action, actor_owned).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(op_id) = heavy_op_id {
                     this.end_heavy_op(op_id, cx);
                 }
-                if this.action_seq != seq {
+                if !this.action_slot.is_current(seq) {
                     return;
                 }
+                this.action_slot.finish(seq);
                 this.finish_apply_action(
                     res.map(|(snap, _pool)| snap),
                     resets_scroll,
@@ -2714,7 +2704,7 @@ impl AurryWorkspace {
         };
         let op_id = self.begin_heavy_op("正在应用筛选…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
             let res = kernel.dispatch_and_snapshot(action, "用户").await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.end_heavy_op(op_id, cx);
@@ -2913,8 +2903,7 @@ impl AurryWorkspace {
             return;
         }
 
-        self.ai_suggestions_seq = self.ai_suggestions_seq.wrapping_add(1);
-        let seq = self.ai_suggestions_seq;
+        let seq = self.ai_suggestions_slot.begin().generation;
         self.ai_suggestions_loading_key = Some(key.clone());
         let focus = self.build_focus_context();
         let kernel = self.kernel.clone();
@@ -2922,14 +2911,14 @@ impl AurryWorkspace {
         let delay_ms = if force { 10 } else { 360 };
         cx.notify();
 
-        self.ai_suggestions_task = Some(cx.spawn(async move |this, cx| {
+        self.ai_suggestions_slot.attach_current(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay_ms))
                 .await;
 
             // 若防抖窗口内上下文已切换则静默取消本次请求
             let still_current = this
-                .update(cx, |this, _| this.ai_suggestions_seq == seq)
+                .update(cx, |this, _| this.ai_suggestions_slot.is_current(seq))
                 .unwrap_or(false);
             if !still_current {
                 return;
@@ -4793,9 +4782,8 @@ impl AurryWorkspace {
 
         let kernel = self.kernel.clone();
         let sql_run = sql.clone();
-        self.action_seq = self.action_seq.wrapping_add(1);
-        let seq = self.action_seq;
-        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let seq = self.action_slot.begin().generation;
+        self.action_slot.attach_current(cx.spawn_in(window, async move |this, cx| {
             let res = kernel
                 .call(move |k| {
                     k.dispatch(
@@ -4915,7 +4903,7 @@ impl AurryWorkspace {
                             t.artifact = artifact;
                             t.chart = chart;
                         }
-                        if this.action_seq == seq {
+                        if this.action_slot.is_current(seq) {
                             this.finish_apply_action(
                                 Ok(snap),
                                 true,
@@ -5414,7 +5402,7 @@ impl AurryWorkspace {
             prompt: Some("选择一个或多个协同数据库（.duckdb / .sqlite）".into()),
         });
         let kernel = self.kernel.clone();
-        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && !paths.is_empty()
             {
@@ -5539,7 +5527,7 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("正在解析表格文件并做智能体检…", cx);
         let op_id = self.begin_heavy_op("正在解析导入文件…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
             let res = kernel
                 .dispatch_and_snapshot(WorkbenchAction::StageImportFiles { paths }, "用户")
                 .await;
@@ -5960,11 +5948,7 @@ impl AurryWorkspace {
         div()
             .absolute()
             .inset_0()
-            .bg(if pal.is_dark {
-                rgba(0x050914D6)
-            } else {
-                rgba(0xF1F5F9D8)
-            })
+            .bg(pal.scrim())
             .border_2()
             .border_color(pal.accent)
             .flex()

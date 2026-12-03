@@ -867,8 +867,10 @@ pub fn infer_model_capabilities(model_id: &str, provider: LlmProviderPreset) -> 
         || m.contains("claude-3.7")
     {
         (200_000, 32_768, true, true)
-    } else if m.contains("claude-3") {
+    } else if m.contains("claude-3-5") || m.contains("claude-3.5") {
         (200_000, 8_192, false, true)
+    } else if m.contains("claude-3") {
+        (200_000, 4_096, false, true)
     } else if m.contains("gpt-5") {
         (400_000, 32_768, true, true)
     } else if m.contains("gpt-4.1") {
@@ -878,7 +880,7 @@ pub fn infer_model_capabilities(model_id: &str, provider: LlmProviderPreset) -> 
     } else if m.contains("gpt-4o") || m.contains("gpt-4-turbo") {
         (128_000, 16_384, false, true)
     } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
-        (128_000, 16_384, true, true)
+        (128_000, 65_536, true, true)
     } else if m.contains("deepseek") {
         (128_000, 8_192, m.contains("v3.2") || m.contains("thinking"), true)
     } else if m.contains("qwq") || m.contains("qwen3") || m.contains("qwen-3") {
@@ -1057,13 +1059,23 @@ impl LlmConfig {
     /// 当前会话历史自动压缩阈值（按有效上下文窗口的 70% 动态分配并预留输出空间，安全且不浪费长窗口）
     pub fn effective_history_token_budget(&self) -> usize {
         let win = self.effective_context_window();
-        let reserved_out = if self.max_output_tokens == 0 {
-            (win / 8).min(16_384)
-        } else {
-            (self.max_output_tokens as usize).min(win / 4)
-        };
+        let reserved_out = (self.effective_max_output_tokens() as usize).min(win / 4);
         let usable = win.saturating_sub(reserved_out);
         ((usable * 7) / 10).clamp(6_000, 650_000)
+    }
+
+    /// 实际下发给接口的单次输出上限。
+    ///
+    /// `max_output_tokens == 0`（不限）时显式取该模型的原生最大输出，而不是省略字段：
+    /// 部分 OpenAI 兼容网关在缺省时会套用较低的默认值，省略反而会截短回答。
+    pub fn effective_max_output_tokens(&self) -> u32 {
+        if self.max_output_tokens > 0 {
+            self.max_output_tokens
+        } else {
+            infer_model_capabilities(&self.model, self.provider)
+                .max_output_tokens
+                .unwrap_or(8_192)
+        }
     }
 }
 
@@ -1581,14 +1593,8 @@ pub enum WorkbenchAction {
     },
     /// 设置或清除全表放大镜跨列过滤关键词（无需指定列名，原地仅筛选出命中行，支持叠加列筛选与排序）
     SetGlobalTableFilter { query: Option<String> },
-    /// 采纳前端流式全表筛选的已扫结果（零重复扫描：直接同步过滤 SQL、首屏命中行与精准总行数）
-    AdoptGlobalTableFilterResult {
-        query: String,
-        filtered_sql: String,
-        total_rows: u64,
-        initial_rows: Vec<Vec<Option<String>>>,
-        elapsed_ms: u64,
-    },
+    /// 采纳前端流式全表筛选的结果页（与内核筛选共用同一查询编译器，含有序 rowid 索引，接管后不重扫）
+    AdoptGlobalTableFilterResult { query: String, page: SheetPage },
     /// 清空当前所有列头漏斗筛选条件（含全局放大镜过滤）
     ClearColumnFilters,
     /// 手动切换列敏感分级（公开 / 敏感 / 涉密）并持久化至内务库

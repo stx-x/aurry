@@ -18,8 +18,9 @@ use duckdb::{Connection, InterruptHandle};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use crate::sheet_query::{SheetQuerySpec, compile_sheet_query};
 use crate::cn_format::{
-    classify_column_sensitivity, classify_column_sensitivity_with_reason, compare_zh_pinyin, has_cjk,
+    classify_column_sensitivity, classify_column_sensitivity_with_reason,
     pinyin_full, pinyin_initials, soften_secret_preview,
 };
 
@@ -211,23 +212,43 @@ pub struct DuckReadConnections {
     view_accel_max_cells: u64,
 }
 
-/// 实时流式全表筛选事件：发现第 1 行即刻零延迟推送触发光学放大镜聚焦，后续行逐批流式抵达
+/// 实时流式全表筛选事件：首行命中即刻推送，后续行成批到达，结束时携带可直接接管的视图元信息
 #[derive(Debug, Clone)]
 pub enum LiveGlobalFilterEvent {
     Batch {
         rows: Vec<Vec<Option<String>>>,
         total_matched: u64,
     },
+    /// 首屏已送达，正在补建剩余索引或计数
     Progress {
         total_matched: u64,
     },
     Done {
-        filtered_sql: String,
+        final_sql: String,
+        direct_table_sql: Option<String>,
+        view_rid_table: Option<String>,
+        sort_states: Vec<SortState>,
+        active_filters: Vec<ActiveColumnFilter>,
         total_matched: u64,
         elapsed_ms: u64,
         cancelled: bool,
     },
     Error(String),
+}
+
+impl LiveGlobalFilterEvent {
+    fn cancelled(started: Instant) -> Self {
+        Self::Done {
+            final_sql: String::new(),
+            direct_table_sql: None,
+            view_rid_table: None,
+            sort_states: Vec::new(),
+            active_filters: Vec::new(),
+            total_matched: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled: true,
+        }
+    }
 }
 
 impl DuckReadConnections {
@@ -590,15 +611,19 @@ impl DuckReadConnections {
         Ok((exact, accelerated))
     }
 
-    /// 实时流式全表筛选（运行于独立 `ui_conn`，完全不阻塞 UI 主线程与 `KernelActor`）：
-    /// - 命中第 1 行即刻 0ms 推送（供界面在首行触发科幻光学放大镜聚焦动效）；
-    /// - 第 2~16 行逐行/极速推送，后续按 28ms 节流批量抵达（首屏缓冲 `max_buffered_rows` 行）；
-    /// - 超出首屏缓冲行数后停止字符串分配，继续在 DuckDB 游标内精准累计 `total_matched`；
-    /// - 随时响应 `cancel_flag` 与 `interrupt_ui()` 毫秒级无损中断。
+    /// 实时流式全表筛选（运行于独立 `ui_conn`，不阻塞 UI 主线程与 `KernelActor`）。
+    ///
+    /// 与内核筛选共用 [`compile_sheet_query`]，排序口径（含拼音序）完全一致，并在结束时
+    /// 为物理表留下有序 rowid 索引，接管后深度滚动按索引回表，不会重跑筛选。
+    ///
+    /// - 无排序的物理表：边扫边推送，首行命中即刻送达；首屏缓冲满后只补建剩余 rowid（仅读谓词列）。
+    /// - 有排序的物理表：排序本身需要全量扫描，先建有序 rowid 索引再推送首屏。
+    /// - 非物理表（任意 SQL 视图）：直接流式读取最终 SQL 的首屏，必要时补一次计数。
     #[allow(clippy::too_many_arguments)]
     pub fn stream_global_filter_on_pool(
         &self,
         base_sql: &str,
+        physical_table_sql: Option<&str>,
         raw_filters: &[(String, String)],
         sort_reqs: &[(String, bool)],
         query: &str,
@@ -607,176 +632,204 @@ impl DuckReadConnections {
         mut on_event: impl FnMut(LiveGlobalFilterEvent),
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
 
         let started = Instant::now();
-        let statements = split_sql_statements(base_sql.trim().trim_end_matches(';'));
-        let last_raw = statements
-            .last()
-            .map(|s| s.as_str())
-            .unwrap_or(base_sql)
-            .trim()
-            .trim_end_matches(';');
-        let clean_base = strip_leading_sql_comments(last_raw);
-        if !is_select_like_sql(clean_base) {
-            bail!("当前数据视图不支持流式全表筛选");
-        }
-
+        let max_buf = max_buffered_rows.max(1);
         let conn = self.ui_conn.lock();
-        if cancel_flag.load(Ordering::Relaxed) {
-            on_event(LiveGlobalFilterEvent::Done {
-                filtered_sql: clean_base.to_string(),
-                total_matched: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cancelled: true,
-            });
-            return Ok(());
-        }
+        let cancelled = || cancel_flag.load(Ordering::Relaxed);
 
-        let mut desc_stmt = conn.prepare(&format!("DESCRIBE ({})", clean_base))?;
-        let cols: Vec<(String, String)> = desc_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let col_len = cols.len();
-        if col_len == 0 {
-            on_event(LiveGlobalFilterEvent::Done {
-                filtered_sql: clean_base.to_string(),
-                total_matched: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cancelled: false,
-            });
-            return Ok(());
-        }
-
-        let mut predicates = Vec::new();
-        for (col_name, expr) in raw_filters {
-            let trimmed = expr.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((_, dtype)) = cols.iter().find(|(n, _)| n == col_name) else {
-                continue;
-            };
-            let (pred_sql, _) = compile_column_filter_predicate(col_name, dtype, trimmed)?;
-            predicates.push(pred_sql);
-        }
-        let g_pred = build_global_filter_predicate(&cols, query);
-        predicates.push(g_pred);
-
-        let where_sql = predicates.join(" AND ");
-        let filtered_base = format!("SELECT * FROM ({}) AS __flt WHERE {}", clean_base, where_sql);
-        let order_terms: Vec<String> = sort_reqs
-            .iter()
-            .filter(|(c, _)| cols.iter().any(|(n, _)| n == c))
-            .map(|(c, desc)| {
-                format!(
-                    "{} {} NULLS LAST",
-                    quote_ident(c),
-                    if *desc { "DESC" } else { "ASC" }
-                )
-            })
-            .collect();
-        let final_sql = if order_terms.is_empty() {
-            filtered_base
-        } else {
-            format!(
-                "SELECT * FROM ({}) AS __ord ORDER BY {}",
-                filtered_base,
-                order_terms.join(", ")
-            )
+        let spec = SheetQuerySpec {
+            base_sql,
+            physical_table_sql,
+            filters: raw_filters,
+            global_search: Some(query),
+            sorts: sort_reqs,
         };
-
-        let mut stmt = conn.prepare(&final_sql)?;
-        let mut raw_rows = match stmt.query([]) {
-            Ok(r) => r,
+        let compiled = match compile_sheet_query(&conn, &spec, LIVE_PINYIN_PREFIX) {
+            Ok(c) => c,
             Err(e) => {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    on_event(LiveGlobalFilterEvent::Done {
-                        filtered_sql: final_sql,
-                        total_matched: 0,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        cancelled: true,
-                    });
+                if cancelled() {
+                    on_event(LiveGlobalFilterEvent::cancelled(started));
                     return Ok(());
                 }
-                return Err(e.into());
+                return Err(e);
+            }
+        };
+        let col_len = compiled.cols.len();
+        let done = |total: u64,
+                    direct: Option<&str>,
+                    rid: Option<&str>,
+                    was_cancelled: bool|
+         -> LiveGlobalFilterEvent {
+            LiveGlobalFilterEvent::Done {
+                final_sql: compiled.final_sql.clone(),
+                direct_table_sql: direct.map(str::to_string),
+                view_rid_table: rid.map(str::to_string),
+                sort_states: compiled.sort_states.clone(),
+                active_filters: compiled.compiled_filters.clone(),
+                total_matched: total,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: was_cancelled,
             }
         };
 
-        let mut total_matched: u64 = 0;
-        let mut pending_batch: Vec<Vec<Option<String>>> = Vec::new();
-        let mut last_flush = Instant::now();
-        let mut cancelled = false;
-
-        loop {
-            if cancel_flag.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            let next_res = raw_rows.next();
-            let row_opt = match next_res {
-                Ok(r) => r,
-                Err(e) => {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        cancelled = true;
-                        break;
+        match physical_table_sql {
+            // 有排序的物理表：先建有序索引（排序是阻塞算子，无法真正流式），再推送首屏
+            Some(tbl_q) if compiled.has_sorts() => {
+                let total = match compiled.build_rid_index(&conn, tbl_q, LIVE_RID_TABLE) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if cancelled() {
+                            on_event(done(0, None, None, true));
+                            return Ok(());
+                        }
+                        return Err(e);
                     }
-                    return Err(e.into());
+                };
+                if cancelled() {
+                    on_event(done(0, None, None, true));
+                    return Ok(());
                 }
-            };
-            let Some(r) = row_opt else {
-                break;
-            };
-            total_matched += 1;
-
-            if (total_matched as usize) <= max_buffered_rows {
-                let mut row_vals = Vec::with_capacity(col_len);
-                for i in 0..col_len {
-                    row_vals.push(value_ref_to_string(r.get_ref(i).ok()));
-                }
-                pending_batch.push(row_vals);
-
-                // 第 1 行零延迟立即送达（触发首行光学放大镜聚焦）；前 16 行高频逐行入表，后续按 28ms 批量丝滑送达
-                let should_flush = total_matched == 1
-                    || (total_matched <= 16 && last_flush.elapsed() >= Duration::from_millis(14))
-                    || total_matched <= 6
-                    || pending_batch.len() >= 24
-                    || last_flush.elapsed() >= Duration::from_millis(28);
-                if should_flush {
-                    let batch = std::mem::take(&mut pending_batch);
+                let mut rows =
+                    fetch_rows_by_rid_positions(&conn, tbl_q, LIVE_RID_TABLE, 0, max_buf, col_len)?;
+                if !rows.is_empty() {
+                    let rest = rows.split_off(1);
                     on_event(LiveGlobalFilterEvent::Batch {
-                        rows: batch,
-                        total_matched,
+                        rows,
+                        total_matched: total,
                     });
-                    last_flush = Instant::now();
+                    if !rest.is_empty() {
+                        on_event(LiveGlobalFilterEvent::Batch {
+                            rows: rest,
+                            total_matched: total,
+                        });
+                    }
                 }
-            } else {
-                if !pending_batch.is_empty() {
-                    let batch = std::mem::take(&mut pending_batch);
-                    on_event(LiveGlobalFilterEvent::Batch {
-                        rows: batch,
-                        total_matched,
-                    });
-                    last_flush = Instant::now();
-                } else if last_flush.elapsed() >= Duration::from_millis(75) {
-                    on_event(LiveGlobalFilterEvent::Progress { total_matched });
-                    last_flush = Instant::now();
+                on_event(done(total, Some(tbl_q), Some(LIVE_RID_TABLE), false));
+            }
+            // 无排序的物理表：真流式首屏 + 只补建剩余 rowid
+            Some(tbl_q) => {
+                let stream_sql = format!(
+                    "SELECT rowid AS __src_rid, * FROM {}{} LIMIT {}",
+                    tbl_q,
+                    compiled.where_clause(),
+                    max_buf
+                );
+                let mut rids: Vec<i64> = Vec::new();
+                let (hits, was_cancelled) = stream_live_rows(
+                    &conn,
+                    &stream_sql,
+                    true,
+                    col_len,
+                    cancel_flag,
+                    &mut rids,
+                    &mut on_event,
+                )?;
+                if was_cancelled {
+                    on_event(done(hits, None, None, true));
+                    return Ok(());
+                }
+
+                let build = (|| -> Result<u64> {
+                    conn.execute_batch(&format!(
+                        "CREATE OR REPLACE TABLE {} (__src_rid BIGINT);",
+                        LIVE_RID_TABLE
+                    ))?;
+                    for chunk in rids.chunks(1000) {
+                        let values = chunk
+                            .iter()
+                            .map(|r| format!("({})", r))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conn.execute_batch(&format!(
+                            "INSERT INTO {} VALUES {};",
+                            LIVE_RID_TABLE, values
+                        ))?;
+                    }
+                    if hits as usize >= max_buf {
+                        on_event(LiveGlobalFilterEvent::Progress { total_matched: hits });
+                        let exclude = if rids.is_empty() {
+                            String::new()
+                        } else {
+                            let list = rids
+                                .iter()
+                                .map(|r| r.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let joiner = if compiled.predicates.is_empty() {
+                                " WHERE "
+                            } else {
+                                " AND "
+                            };
+                            format!("{}rowid NOT IN ({})", joiner, list)
+                        };
+                        conn.execute_batch(&format!(
+                            "INSERT INTO {} SELECT rowid FROM {}{}{};",
+                            LIVE_RID_TABLE,
+                            tbl_q,
+                            compiled.where_clause(),
+                            exclude
+                        ))?;
+                        let total: i64 = conn.query_row(
+                            &format!("SELECT COUNT(*) FROM {}", LIVE_RID_TABLE),
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        Ok(total.max(0) as u64)
+                    } else {
+                        Ok(hits)
+                    }
+                })();
+                match build {
+                    Ok(total) => on_event(done(total, Some(tbl_q), Some(LIVE_RID_TABLE), false)),
+                    Err(e) => {
+                        if cancelled() {
+                            on_event(done(hits, None, None, true));
+                            return Ok(());
+                        }
+                        return Err(e);
+                    }
                 }
             }
+            // 任意 SQL 视图：流式读取最终 SQL 首屏，必要时补一次计数
+            None => {
+                let stream_sql = format!("{} LIMIT {}", compiled.final_sql, max_buf);
+                let mut rids = Vec::new();
+                let (hits, was_cancelled) = stream_live_rows(
+                    &conn,
+                    &stream_sql,
+                    false,
+                    col_len,
+                    cancel_flag,
+                    &mut rids,
+                    &mut on_event,
+                )?;
+                if was_cancelled {
+                    on_event(done(hits, None, None, true));
+                    return Ok(());
+                }
+                let total = if (hits as usize) < max_buf {
+                    hits
+                } else {
+                    on_event(LiveGlobalFilterEvent::Progress { total_matched: hits });
+                    match conn.query_row(
+                        &format!("SELECT COUNT(*) FROM ({}) AS __cnt", compiled.filtered_sql),
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        Ok(n) => n.max(0) as u64,
+                        Err(e) => {
+                            if cancelled() {
+                                on_event(done(hits, None, None, true));
+                                return Ok(());
+                            }
+                            return Err(e.into());
+                        }
+                    }
+                };
+                on_event(done(total, None, None, false));
+            }
         }
-
-        if !pending_batch.is_empty() {
-            on_event(LiveGlobalFilterEvent::Batch {
-                rows: pending_batch,
-                total_matched,
-            });
-        }
-        on_event(LiveGlobalFilterEvent::Done {
-            filtered_sql: final_sql,
-            total_matched,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            cancelled,
-        });
         Ok(())
     }
 
@@ -2443,9 +2496,9 @@ impl DuckStore {
         )
     }
 
-    /// v4.5.1 超宽大表（200万行×200列）列式 rowid 索引排序/筛选（支持全局放大镜跨列智能剪枝过滤）：
-    /// 当目标为物理表（`physical_table_sql = Some(...)`）时，仅读取 `rowid` 与排序/筛选涉及的列
-    /// 物化有序 `rowid` 索引至共享内存库 `__aurry_scratch.__aurry_view_rids`，彻底免去排序期扫描 200 列与滚屏期反复重排！
+    /// 超宽大表列式 rowid 索引排序/筛选（经由唯一查询编译器 [`compile_sheet_query`]）：
+    /// 当目标为物理表时，仅读取 `rowid`、排序列与谓词涉及列，物化有序 rowid 索引至
+    /// `__aurry_scratch.__aurry_view_rids`，滚屏时按索引回表取可视列，不再反复重排。
     #[allow(clippy::too_many_arguments)]
     pub fn query_with_filters_and_sort_fast(
         &self,
@@ -2458,297 +2511,123 @@ impl DuckStore {
         sens_override: impl Fn(&str) -> Option<SensitivityLevel>,
     ) -> Result<SheetPage> {
         let started = Instant::now();
-        let statements = split_sql_statements(base_sql.trim().trim_end_matches(';'));
-        let last_raw = statements
-            .last()
-            .map(|s| s.as_str())
-            .unwrap_or(base_sql)
-            .trim()
-            .trim_end_matches(';');
-        let clean_base = strip_leading_sql_comments(last_raw);
-        if !is_select_like_sql(clean_base) {
-            bail!("当前基础语句不支持列筛选或排序");
-        }
-
-        let mut desc_stmt = self.conn.prepare(&format!("DESCRIBE ({})", clean_base))?;
-        let cols: Vec<(String, String)> = desc_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        let mut predicates = Vec::new();
-        let mut compiled_filters = Vec::new();
-        for (col_name, expr) in raw_filters {
-            let trimmed = expr.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((_, dtype)) = cols.iter().find(|(n, _)| n == col_name) else {
-                continue;
-            };
-            let (pred_sql, filter_meta) =
-                compile_column_filter_predicate(col_name, dtype, trimmed)?;
-            predicates.push(pred_sql);
-            compiled_filters.push(filter_meta);
-        }
-
-        let cleaned_global_q = global_search_query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(ref gq) = cleaned_global_q {
-            let g_pred = build_global_filter_predicate(&cols, gq);
-            predicates.push(g_pred);
-        }
-
-        // 若无任何筛选与排序且是物理表，直接恢复物理表秒开模式
-        if predicates.is_empty() && sort_reqs.is_empty() && physical_table_sql.is_some() {
-            let tbl_q = physical_table_sql.unwrap();
-            let est_rows = self
-                .conn
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {}", tbl_q),
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-                .map(|n| n.max(0) as u64);
-            return self.query_sheet_page_fast(
-                clean_base,
-                None,
-                0,
-                limit,
-                Vec::new(),
-                Vec::new(),
-                Some(tbl_q.to_string()),
-                est_rows,
-                sens_override,
-            );
-        }
-
-        let filtered_sql = if predicates.is_empty() {
-            clean_base.to_string()
-        } else {
-            format!(
-                "SELECT * FROM ({}) AS __flt WHERE {}",
-                clean_base,
-                predicates.join(" AND ")
-            )
+        let spec = SheetQuerySpec {
+            base_sql,
+            physical_table_sql,
+            filters: raw_filters,
+            global_search: global_search_query,
+            sorts: sort_reqs,
         };
+        let compiled = compile_sheet_query(&self.conn, &spec, KERNEL_PINYIN_PREFIX)?;
 
-        let mut sort_states = Vec::new();
-        let mut join_clauses = Vec::new();
-        let mut order_terms = Vec::new();
-        let mut sort_col_names: Vec<String> = Vec::new();
-
-        for (idx, (column_name, descending)) in sort_reqs.iter().enumerate() {
-            let Some((_, target_dtype)) = cols.iter().find(|(n, _)| n == column_name) else {
-                continue;
-            };
-
-            let q_col = quote_ident(column_name);
-            let dir_kw = if *descending { "DESC" } else { "ASC" };
-            let pinyin_tbl = format!("__aurry_scratch.__aurry_pinyin_order_{}", idx);
-
-            let use_pinyin = is_text_duck_type(target_dtype) && {
-                let dist_sql = format!(
-                    "SELECT DISTINCT CAST({} AS VARCHAR) FROM ({}) AS __d WHERE {} IS NOT NULL LIMIT 50000",
-                    q_col, filtered_sql, q_col
+        // 无任何筛选与排序且是物理表：直接恢复物理表秒开模式
+        if compiled.predicates.is_empty() && !compiled.has_sorts() {
+            if let Some(tbl_q) = physical_table_sql {
+                let est_rows = self
+                    .conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {}", tbl_q), [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
+                    .map(|n| n.max(0) as u64);
+                return self.query_sheet_page_fast(
+                    &compiled.clean_base,
+                    None,
+                    0,
+                    limit,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(tbl_q.to_string()),
+                    est_rows,
+                    sens_override,
                 );
-                let mut stmt = self.conn.prepare(&dist_sql)?;
-                let mut dist_vals: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let contains_zh = dist_vals.iter().take(64).any(|s| has_cjk(s));
-                if contains_zh {
-                    dist_vals.sort_by(|a, b| compare_zh_pinyin(a, b));
-                    self.conn.execute_batch(&format!(
-                        "DROP TABLE IF EXISTS {0};
-                         CREATE TABLE {0} (val VARCHAR, ord BIGINT);",
-                        pinyin_tbl
-                    ))?;
-                    for chunk in dist_vals.chunks(400).enumerate() {
-                        let base_idx = chunk.0 * 400;
-                        let values_sql = chunk
-                            .1
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                format!(
-                                    "('{}', {})",
-                                    v.replace('\'', "''"),
-                                    (base_idx + i) as i64
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.conn.execute_batch(&format!(
-                            "INSERT INTO {} VALUES {};",
-                            pinyin_tbl, values_sql
-                        ))?;
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
+            }
+        }
 
-            if use_pinyin {
-                let alias = format!("__pm_{}", idx);
-                join_clauses.push(format!(
-                    "LEFT JOIN {} AS {} ON CAST(__q.{} AS VARCHAR) = {}.val",
-                    pinyin_tbl, alias, q_col, alias
-                ));
-                order_terms.push(format!("{}.ord {} NULLS LAST", alias, dir_kw));
+        if let Some(tbl_q) = physical_table_sql
+            && let Ok(total_rows) = compiled.build_rid_index(&self.conn, tbl_q, KERNEL_RID_TABLE)
+        {
+            let page_limit = limit.max(1);
+            let col_names: Vec<String> = compiled.cols.iter().map(|(n, _)| n.clone()).collect();
+            // 万行以上超宽表首屏仅先投影前 32 列秒出首帧，小表则一次拉全列
+            let initial_proj_count = if total_rows >= 10_000 && col_names.len() > 32 {
+                32
             } else {
-                order_terms.push(format!("__q.{} {} NULLS LAST", q_col, dir_kw));
-            }
-            if !sort_col_names.contains(column_name) {
-                sort_col_names.push(column_name.clone());
+                col_names.len()
+            };
+            let initial_proj = &col_names[..initial_proj_count];
+            let rows_partial = self
+                .read_pool
+                .load()
+                .fetch_sheet_tile_projected(
+                    &compiled.final_sql,
+                    Some(tbl_q),
+                    Some(KERNEL_RID_TABLE),
+                    initial_proj,
+                    0,
+                    page_limit,
+                    total_rows,
+                )
+                .unwrap_or_default();
+
+            // 宽表超过 32 列时，首屏 `page.rows` 用 None 填充右侧未投影列（UI 滑到右侧再按列组拉取）
+            let full_col_len = compiled.cols.len();
+            let mut samples: Vec<Vec<String>> = vec![Vec::new(); full_col_len];
+            let mut rows = Vec::with_capacity(rows_partial.len());
+            for mut r in rows_partial {
+                for (ci, bucket) in samples.iter_mut().enumerate().take(r.len()) {
+                    if bucket.len() < 12
+                        && let Some(Some(s)) = r.get(ci)
+                    {
+                        bucket.push(s.clone());
+                    }
+                }
+                if r.len() < full_col_len {
+                    r.resize(full_col_len, None);
+                }
+                rows.push(r);
             }
 
-            sort_states.push(SortState {
-                column: column_name.clone(),
-                descending: *descending,
-                pinyin_collation: use_pinyin,
+            let columns: Vec<SheetColumn> = compiled
+                .cols
+                .iter()
+                .enumerate()
+                .map(|(i, (name, data_type))| SheetColumn {
+                    is_numeric: is_numeric_duck_type(data_type),
+                    sensitivity: sens_override(name)
+                        .unwrap_or_else(|| classify_column_sensitivity(name, &samples[i])),
+                    name: name.clone(),
+                    data_type: data_type.clone(),
+                })
+                .collect();
+
+            return Ok(SheetPage {
+                sql: compiled.final_sql,
+                direct_table_sql: Some(tbl_q.to_string()),
+                view_rid_table: Some(KERNEL_RID_TABLE.to_string()),
+                summary_tag: None,
+                columns,
+                rows,
+                total_rows,
+                row_count_estimated: false,
+                offset: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                sort_states: compiled.sort_states,
+                active_filters: compiled.compiled_filters,
+                global_search_query: compiled.global_search,
             });
         }
 
-        let final_sql = if order_terms.is_empty() {
-            filtered_sql
-        } else if join_clauses.is_empty() {
-            format!(
-                "SELECT * FROM ({}) AS __q ORDER BY {}",
-                filtered_sql,
-                order_terms.join(", ")
-            )
-        } else {
-            format!(
-                "SELECT __q.* FROM ({}) AS __q {} ORDER BY {}",
-                filtered_sql,
-                join_clauses.join(" "),
-                order_terms.join(", ")
-            )
-        };
-
-        // 极速列式 rowid 索引通道：仅读 rowid + 排序列（不碰其余 198 列！）物化至共享内存库 __aurry_scratch
-        if let Some(tbl_q) = physical_table_sql {
-            let rid_tbl = "__aurry_scratch.__aurry_view_rids";
-            let mut inner_proj = vec!["rowid AS __src_rid".to_string()];
-            for cname in &sort_col_names {
-                inner_proj.push(quote_ident(cname));
-            }
-            let where_clause = if predicates.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", predicates.join(" AND "))
-            };
-            let order_clause = if order_terms.is_empty() {
-                String::new()
-            } else {
-                format!(" ORDER BY {}", order_terms.join(", "))
-            };
-            let build_rid_sql = format!(
-                "CREATE OR REPLACE TABLE {rid_tbl} AS
-                 SELECT __q.__src_rid
-                 FROM (SELECT {proj} FROM {tbl_q}{where_clause}) AS __q
-                 {joins}{order_clause};",
-                rid_tbl = rid_tbl,
-                proj = inner_proj.join(", "),
-                tbl_q = tbl_q,
-                where_clause = where_clause,
-                joins = join_clauses.join(" "),
-                order_clause = order_clause,
-            );
-            if self.conn.execute_batch(&build_rid_sql).is_ok() {
-                let total_rows: u64 = self
-                    .conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {}", rid_tbl), [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .map(|n| n.max(0) as u64)
-                    .unwrap_or(0);
-
-                let page_limit = limit.max(1);
-                let col_names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
-                // 万行以上超宽表首屏仅先投影前 32 列秒出首帧，小表则一次拉全列保证测试与预览完整
-                let initial_proj_count = if total_rows >= 10_000 && col_names.len() > 32 {
-                    32
-                } else {
-                    col_names.len()
-                };
-                let initial_proj = &col_names[..initial_proj_count];
-                let rows_partial = self
-                    .read_pool
-                    .load()
-                    .fetch_sheet_tile_projected(
-                        &final_sql,
-                        Some(tbl_q),
-                        Some(rid_tbl),
-                        initial_proj,
-                        0,
-                        page_limit,
-                        total_rows,
-                    )
-                    .unwrap_or_default();
-
-                // 若宽表超过 32 列，首屏 `page.rows` 用 None 填充右侧未投影列（UI 2D 瓦片只用 [0..24] 首块，滑到右侧瞬间按列组投影拉取）
-                let full_col_len = cols.len();
-                let mut samples: Vec<Vec<String>> = vec![Vec::new(); full_col_len];
-                let mut rows = Vec::with_capacity(rows_partial.len());
-                for mut r in rows_partial {
-                    for (ci, bucket) in samples.iter_mut().enumerate().take(r.len()) {
-                        if bucket.len() < 12
-                            && let Some(Some(s)) = r.get(ci)
-                        {
-                            bucket.push(s.clone());
-                        }
-                    }
-                    if r.len() < full_col_len {
-                        r.resize(full_col_len, None);
-                    }
-                    rows.push(r);
-                }
-
-                let columns: Vec<SheetColumn> = cols
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (name, data_type))| SheetColumn {
-                        is_numeric: is_numeric_duck_type(&data_type),
-                        sensitivity: sens_override(&name)
-                            .unwrap_or_else(|| classify_column_sensitivity(&name, &samples[i])),
-                        name,
-                        data_type,
-                    })
-                    .collect();
-
-                return Ok(SheetPage {
-                    sql: final_sql,
-                    direct_table_sql: Some(tbl_q.to_string()),
-                    view_rid_table: Some(rid_tbl.to_string()),
-                    summary_tag: None,
-                    columns,
-                    rows,
-                    total_rows,
-                    row_count_estimated: false,
-                    offset: 0,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    sort_states,
-                    active_filters: compiled_filters,
-                    global_search_query: cleaned_global_q,
-                });
-            }
-        }
-
         let mut page = self.query_sheet_page(
-            &final_sql,
+            &compiled.final_sql,
             None,
             0,
             limit,
-            sort_states,
-            compiled_filters,
+            compiled.sort_states,
+            compiled.compiled_filters,
             sens_override,
         )?;
-        page.global_search_query = cleaned_global_q;
+        page.global_search_query = compiled.global_search;
         Ok(page)
     }
 
@@ -4539,7 +4418,7 @@ fn is_numeric_duck_type(dtype: &str) -> bool {
         || u.contains("REAL")
 }
 
-fn is_text_duck_type(dtype: &str) -> bool {
+pub(crate) fn is_text_duck_type(dtype: &str) -> bool {
     let u = dtype.to_ascii_uppercase();
     u.contains("CHAR") || u.contains("TEXT") || u.contains("STRING")
 }
@@ -4971,7 +4850,7 @@ fn parse_streaming_cell_value(cell: Option<&str>, norm_type: &str) -> duckdb::ty
 /// - 自动跳过 BLOB/BYTEA/BIT 二进制列，避免强转异常；
 /// - 纯文本关键词跳过 INT/DOUBLE/DATE/BOOLEAN 列，200 列宽表提速 4~5×；
 /// - 完整转义 LIKE 通配符 `%` / `_` / `\` 与单引号，保证字面精确包含匹配。
-fn build_global_filter_predicate(cols: &[(String, String)], query: &str) -> String {
+pub(crate) fn build_global_filter_predicate(cols: &[(String, String)], query: &str) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() || cols.is_empty() {
         return "1 = 1".to_string();
@@ -5304,6 +5183,145 @@ fn format_compact_metric(v: f64) -> String {
     } else {
         format!("{:.2}", v)
     }
+}
+
+/// 内核主连接使用的拼音映射表前缀与有序 rowid 索引表
+pub(crate) const KERNEL_PINYIN_PREFIX: &str = "__aurry_scratch.__aurry_pinyin_order";
+pub(crate) const KERNEL_RID_TABLE: &str = "__aurry_scratch.__aurry_view_rids";
+/// UI 流式筛选连接使用的拼音映射表前缀与有序 rowid 索引表（与内核隔离，互不覆盖）
+pub(crate) const LIVE_PINYIN_PREFIX: &str = "__aurry_scratch.__aurry_live_pinyin";
+pub(crate) const LIVE_RID_TABLE: &str = "__aurry_scratch.__aurry_live_rids";
+
+/// 流式读取一条查询：首行即刻推送，前 6 行逐行推送，之后按 24 行或 28ms 成批推送。
+/// `has_rid = true` 时第 0 列是源表 rowid（收集到 `rids_out`，不进入行数据）。
+/// 返回 `(命中行数, 是否被取消)`。
+fn stream_live_rows(
+    conn: &Connection,
+    sql: &str,
+    has_rid: bool,
+    col_len: usize,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    rids_out: &mut Vec<i64>,
+    on_event: &mut dyn FnMut(LiveGlobalFilterEvent),
+) -> Result<(u64, bool)> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let cancelled = || cancel_flag.load(Ordering::Relaxed);
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            if cancelled() {
+                return Ok((0, true));
+            }
+            return Err(e.into());
+        }
+    };
+    let mut raw_rows = match stmt.query([]) {
+        Ok(r) => r,
+        Err(e) => {
+            if cancelled() {
+                return Ok((0, true));
+            }
+            return Err(e.into());
+        }
+    };
+
+    let offset = usize::from(has_rid);
+    let mut hits: u64 = 0;
+    let mut pending: Vec<Vec<Option<String>>> = Vec::new();
+    let mut last_flush = Instant::now();
+    loop {
+        if cancelled() {
+            if !pending.is_empty() {
+                on_event(LiveGlobalFilterEvent::Batch {
+                    rows: std::mem::take(&mut pending),
+                    total_matched: hits,
+                });
+            }
+            return Ok((hits, true));
+        }
+        let row = match raw_rows.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(e) => {
+                if cancelled() {
+                    return Ok((hits, true));
+                }
+                return Err(e.into());
+            }
+        };
+        if has_rid {
+            rids_out.push(row.get::<_, i64>(0).unwrap_or(-1));
+        }
+        let mut vals = Vec::with_capacity(col_len);
+        for i in 0..col_len {
+            vals.push(value_ref_to_string(row.get_ref(i + offset).ok()));
+        }
+        pending.push(vals);
+        hits += 1;
+        if hits <= 6 || pending.len() >= 24 || last_flush.elapsed() >= Duration::from_millis(28) {
+            on_event(LiveGlobalFilterEvent::Batch {
+                rows: std::mem::take(&mut pending),
+                total_matched: hits,
+            });
+            last_flush = Instant::now();
+        }
+    }
+    if !pending.is_empty() {
+        on_event(LiveGlobalFilterEvent::Batch {
+            rows: pending,
+            total_matched: hits,
+        });
+    }
+    Ok((hits, false))
+}
+
+/// 按有序 rowid 索引表的位置区间 `[offset, offset + limit)` 回表读取整行（保持索引顺序）
+fn fetch_rows_by_rid_positions(
+    conn: &Connection,
+    tbl_q: &str,
+    rid_tbl: &str,
+    offset: usize,
+    limit: usize,
+    col_len: usize,
+) -> Result<Vec<Vec<Option<String>>>> {
+    let mut rid_stmt = conn.prepare(&format!(
+        "SELECT __src_rid FROM {} WHERE rowid >= {} AND rowid < {}",
+        rid_tbl,
+        offset,
+        offset + limit
+    ))?;
+    let rids: Vec<i64> = rid_stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .flatten()
+        .collect();
+    if rids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = rids
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT rowid, * FROM {} WHERE rowid IN ({})",
+        tbl_q, list
+    ))?;
+    let mut raw = stmt.query([])?;
+    let mut by_rid: HashMap<i64, Vec<Option<String>>> = HashMap::with_capacity(rids.len());
+    while let Some(r) = raw.next()? {
+        let rid: i64 = r.get(0)?;
+        let mut vals = Vec::with_capacity(col_len);
+        for i in 0..col_len {
+            vals.push(value_ref_to_string(r.get_ref(i + 1).ok()));
+        }
+        by_rid.insert(rid, vals);
+    }
+    Ok(rids
+        .into_iter()
+        .filter_map(|rid| by_rid.remove(&rid))
+        .collect())
 }
 
 #[cfg(test)]
@@ -5651,59 +5669,187 @@ mod value_formatting_tests {
         assert_eq!(r_rid.hits[0].col_idx, 2);
     }
 
-    #[test]
-    fn stream_global_filter_emits_first_row_immediately_and_streams_cleanly() {
-        let store = DuckStore::open_in_memory().expect("open memory duckdb");
-        store
-            .conn
-            .execute_batch(
-                "CREATE TABLE t_stream_live AS
-                 SELECT i AS id,
-                        CASE WHEN i % 10 = 0 THEN '华东_星海_' || CAST(i AS VARCHAR) ELSE '普通_' || CAST(i AS VARCHAR) END AS title
-                 FROM range(1, 201) AS r(i);",
-            )
-            .expect("seed stream table");
+    /// 流式筛选测试辅助：收集全部事件
+    struct LiveRun {
+        first_batch: Option<(usize, u64)>,
+        rows: Vec<Vec<Option<String>>>,
+        done: Option<LiveGlobalFilterEvent>,
+    }
 
-        let pool = store.read_pool().load_full();
+    fn run_live(
+        pool: &DuckReadConnections,
+        tbl: Option<&str>,
+        sorts: &[(String, bool)],
+        query: &str,
+        max_buf: usize,
+    ) -> LiveRun {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let mut first_batch_len = None;
-        let mut collected = Vec::new();
-        let mut done_total = None;
-
+        let mut run = LiveRun {
+            first_batch: None,
+            rows: Vec::new(),
+            done: None,
+        };
         pool.stream_global_filter_on_pool(
             "SELECT * FROM \"main\".\"t_stream_live\"",
+            tbl,
             &[],
-            &[],
-            "星海",
-            512,
+            sorts,
+            query,
+            max_buf,
             &cancel,
             |ev| match ev {
                 LiveGlobalFilterEvent::Batch {
                     rows,
                     total_matched,
                 } => {
-                    if first_batch_len.is_none() {
-                        first_batch_len = Some((rows.len(), total_matched));
+                    if run.first_batch.is_none() {
+                        run.first_batch = Some((rows.len(), total_matched));
                     }
-                    collected.extend(rows);
-                }
-                LiveGlobalFilterEvent::Done {
-                    total_matched,
-                    cancelled,
-                    ..
-                } => {
-                    assert!(!cancelled);
-                    done_total = Some(total_matched);
+                    run.rows.extend(rows);
                 }
                 LiveGlobalFilterEvent::Progress { .. } => {}
                 LiveGlobalFilterEvent::Error(e) => panic!("unexpected stream error: {e}"),
+                done @ LiveGlobalFilterEvent::Done { .. } => run.done = Some(done),
             },
         )
         .expect("stream global filter");
+        run
+    }
 
-        // 第 1 行必须零延迟单独即时送达（用于触发前端首行科幻光学放大镜聚焦）
-        assert_eq!(first_batch_len, Some((1, 1)));
-        assert_eq!(collected.len(), 20);
-        assert_eq!(done_total, Some(20));
+    fn seed_live_table(rows: u64) -> DuckStore {
+        let store = DuckStore::open_in_memory().expect("open memory duckdb");
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TABLE t_stream_live AS
+                 SELECT i AS id,
+                        CASE WHEN i % 10 = 0
+                             THEN (CASE i % 3 WHEN 0 THEN '张' WHEN 1 THEN '李' ELSE '王' END)
+                                  || '_星海_' || CAST(i AS VARCHAR)
+                             ELSE '普通_' || CAST(i AS VARCHAR) END AS title
+                 FROM range(1, {}) AS r(i);",
+                rows + 1
+            ))
+            .expect("seed stream table");
+        store
+    }
+
+    #[test]
+    fn stream_global_filter_emits_first_row_immediately_and_streams_cleanly() {
+        let store = seed_live_table(200);
+        let pool = store.read_pool().load_full();
+        let run = run_live(&pool, None, &[], "星海", 512);
+        // 第 1 行必须单独即时送达（前端据此触发首行动效）
+        assert_eq!(run.first_batch, Some((1, 1)));
+        assert_eq!(run.rows.len(), 20);
+        match run.done {
+            Some(LiveGlobalFilterEvent::Done {
+                total_matched,
+                cancelled,
+                view_rid_table,
+                ..
+            }) => {
+                assert!(!cancelled);
+                assert_eq!(total_matched, 20);
+                assert!(view_rid_table.is_none(), "非物理表不建 rowid 索引");
+            }
+            other => panic!("unexpected done: {other:?}"),
+        }
+    }
+
+    /// 回归：流式筛选接管后必须留下有序 rowid 索引，深度滚动按索引回表，且首屏与索引顺序一致
+    #[test]
+    fn stream_global_filter_on_physical_table_builds_rid_index_for_deep_scroll() {
+        let store = seed_live_table(20_000);
+        let pool = store.read_pool().load_full();
+        let tbl = "\"main\".\"t_stream_live\"";
+        let run = run_live(&pool, Some(tbl), &[], "星海", 512);
+        assert_eq!(run.first_batch.map(|b| b.0), Some(1));
+        assert_eq!(run.rows.len(), 512);
+
+        let Some(LiveGlobalFilterEvent::Done {
+            final_sql,
+            direct_table_sql,
+            view_rid_table,
+            total_matched,
+            cancelled,
+            ..
+        }) = run.done
+        else {
+            panic!("missing done");
+        };
+        assert!(!cancelled);
+        assert_eq!(total_matched, 2_000);
+        assert_eq!(direct_table_sql.as_deref(), Some(tbl));
+        let rid_tbl = view_rid_table.expect("物理表流式筛选必须建立 rowid 索引");
+
+        let cols = vec!["id".to_string(), "title".to_string()];
+        // 首屏与索引前 512 位完全一致（接管后不会跳行）
+        let head = pool
+            .fetch_sheet_tile_projected(&final_sql, Some(tbl), Some(&rid_tbl), &cols, 0, 512, 2_000)
+            .expect("head via rid");
+        assert_eq!(head, run.rows);
+
+        // 深度滚动：按索引回表，命中行全部包含关键词，且无重复
+        let started = Instant::now();
+        let deep = pool
+            .fetch_sheet_tile_projected(
+                &final_sql,
+                Some(tbl),
+                Some(&rid_tbl),
+                &cols,
+                1_900,
+                100,
+                2_000,
+            )
+            .expect("deep via rid");
+        assert!(started.elapsed().as_millis() < 500, "深滚取块应走索引而非重扫");
+        assert_eq!(deep.len(), 100);
+        assert!(deep
+            .iter()
+            .all(|r| r[1].as_deref().is_some_and(|t| t.contains("星海"))));
+        let mut all_ids = std::collections::HashSet::new();
+        for off in (0..2_000).step_by(500) {
+            for r in pool
+                .fetch_sheet_tile_projected(&final_sql, Some(tbl), Some(&rid_tbl), &cols, off, 500, 2_000)
+                .unwrap()
+            {
+                assert!(all_ids.insert(r[0].clone()), "索引中不应出现重复行");
+            }
+        }
+        assert_eq!(all_ids.len(), 2_000);
+    }
+
+    /// 回归：流式筛选与内核筛选共用同一编译器，中文排序（拼音序）结果完全一致
+    #[test]
+    fn stream_global_filter_sorting_matches_kernel_pinyin_order() {
+        let store = seed_live_table(5_000);
+        let pool = store.read_pool().load_full();
+        let tbl = "\"main\".\"t_stream_live\"";
+        let sorts = vec![("title".to_string(), false)];
+
+        let live = run_live(&pool, Some(tbl), &sorts, "星海", 512);
+        let kernel_page = store
+            .query_with_filters_and_sort_fast(
+                "SELECT * FROM \"main\".\"t_stream_live\"",
+                Some(tbl),
+                &[],
+                Some("星海"),
+                &sorts,
+                512,
+                |_| None,
+            )
+            .expect("kernel sorted filter");
+
+        assert!(kernel_page.sort_states[0].pinyin_collation, "中文列应启用拼音序");
+        let live_ids: Vec<_> = live.rows.iter().map(|r| r[0].clone()).collect();
+        let kernel_ids: Vec<_> = kernel_page.rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(live_ids.len(), 500);
+        assert_eq!(live_ids, kernel_ids);
+        // 拼音序：李(li) < 王(wang) < 张(zhang)
+        let first = live.rows.first().unwrap()[1].clone().unwrap();
+        let last = live.rows.last().unwrap()[1].clone().unwrap();
+        assert!(first.starts_with('李'), "got {first}");
+        assert!(last.starts_with('张'), "got {last}");
     }
 }

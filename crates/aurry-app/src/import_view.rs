@@ -78,7 +78,7 @@ impl AurryWorkspace {
 
         let commit_bg = if is_merging { pal.pulse } else { pal.accent };
         let commit_fg = if is_merging {
-            rgb(0xFFFFFF).into()
+            pal.on_vivid()
         } else {
             pal.accent_fg
         };
@@ -493,7 +493,7 @@ impl AurryWorkspace {
                                             IconName::Check,
                                             10.0,
                                             if merge_active {
-                                                rgb(0xFFFFFF).into()
+                                                pal.on_vivid()
                                             } else {
                                                 pal.accent_fg
                                             },
@@ -1111,7 +1111,7 @@ impl AurryWorkspace {
                             .justify_center()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x1A1102))
+                            .text_color(pal.on_amber())
                             .on_click(cx.listener(move |this, _, win, cx| {
                                 let pwd = this.import_password_input.read(cx).value().to_string();
                                 let rem = this.import_remember_password;
@@ -1250,16 +1250,8 @@ impl AurryWorkspace {
         let h_handle_for_rows = self.import_inspect_h_scroll_handle.clone();
         let cols_for_rows = cols.clone();
         let widths_for_rows = col_px_widths.clone();
-        let row_hover_tint: Hsla = if pal.is_dark {
-            rgba(0x38BDF814).into()
-        } else {
-            rgba(0x0284C70D).into()
-        };
-        let cell_hover_tint: Hsla = if pal.is_dark {
-            rgba(0x38BDF826).into()
-        } else {
-            rgba(0x0284C71C).into()
-        };
+        let row_hover_tint = pal.grid().row_hover;
+        let cell_hover_tint = pal.grid().cell_hover;
 
         div()
             .size_full()
@@ -1842,11 +1834,7 @@ impl AurryWorkspace {
                                                 }
                                                 let rdata = &rows[r_idx];
                                                 let zebra_bg = if r_idx % 2 == 1 {
-                                                    if pal.is_dark {
-                                                        rgba(0xFFFFFF04).into()
-                                                    } else {
-                                                        rgba(0x0F172A04).into()
-                                                    }
+                                                    pal.grid().zebra
                                                 } else {
                                                     pal.surface
                                                 };
@@ -2458,6 +2446,6 @@ impl AurryWorkspace {
             .items_center()
             .when(on, |d| d.justify_end())
             .when(!on, |d| d.justify_start())
-            .child(div().size(px(12.0)).rounded_full().bg(rgb(0xFFFFFF)))
+            .child(div().size(px(12.0)).rounded_full().bg(pal.toggle_knob()))
     }
 }

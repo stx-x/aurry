@@ -151,11 +151,7 @@ impl AurryWorkspace {
                             .h(px(26.0))
                             .px(px(12.0))
                             .rounded_full()
-                            .bg(if pal.is_dark {
-                                rgba(0x13243BFF)
-                            } else {
-                                rgba(0xE0F2FEFF)
-                            })
+                            .bg(pal.chip_tint())
                             .border_1()
                             .border_color(pal.accent_border)
                             .hover(|s| s.bg(pal.accent_soft).border_color(pal.accent))
@@ -1372,11 +1368,7 @@ impl AurryWorkspace {
                             .w_full()
                             .when(r_i < 2, |d| d.border_b_1().border_color(pal.hairline))
                             .bg(if r_i % 2 == 1 {
-                                if pal.is_dark {
-                                    rgba(0xFFFFFF04).into()
-                                } else {
-                                    rgba(0x0F172A04).into()
-                                }
+                                pal.grid().zebra
                             } else {
                                 pal.surface
                             })

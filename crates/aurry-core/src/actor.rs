@@ -7,12 +7,105 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use aurry_proto::{
-    ExportOptions, ExportReceipt, SensitivityLevel, TableRef, WorkbenchAction,
+    ExportOptions, ExportReceipt, SensitivityLevel, SpatialStage, TableRef, WorkbenchAction,
 };
 use aurry_storage::{DuckReadConnections, EphemeralSecret};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::{WorkbenchKernel, WorkbenchSnapshot};
+
+/// 内核按主题发布的增量事件（供未来拆分的独立视图订阅，无需全局重绘）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelEvent {
+    WorkspaceSwitched,
+    CatalogChanged,
+    SheetChanged,
+    SettingsChanged,
+    StageChanged(SpatialStage),
+    AuditAppended,
+    ImportChanged,
+    ExportCompleted,
+}
+
+/// 将 `WorkbenchAction` 归类为对应的增量事件主题
+pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
+    match action {
+        WorkbenchAction::OpenMemoryWorkspace
+        | WorkbenchAction::OpenUserDatabase { .. }
+        | WorkbenchAction::SaveMemoryToUserDatabase { .. }
+        | WorkbenchAction::SeedSampleAuditWorkspace => KernelEvent::WorkspaceSwitched,
+
+        WorkbenchAction::CreateSchema { .. }
+        | WorkbenchAction::RenameTable { .. }
+        | WorkbenchAction::MoveTableToSchema { .. }
+        | WorkbenchAction::SoftDeleteTable { .. }
+        | WorkbenchAction::RestoreLastDeletedTable
+        | WorkbenchAction::AttachExternalDatabase { .. }
+        | WorkbenchAction::ToggleAttachedDatabaseMode { .. }
+        | WorkbenchAction::DetachExternalDatabase { .. }
+        | WorkbenchAction::PromoteShadowTable { .. }
+        | WorkbenchAction::DiscardShadowSchema
+        | WorkbenchAction::SetColumnSensitivity { .. } => KernelEvent::CatalogChanged,
+
+        WorkbenchAction::FocusTable { .. }
+        | WorkbenchAction::ExecuteSheetSql { .. }
+        | WorkbenchAction::LoadSheetWindow { .. }
+        | WorkbenchAction::SortByColumn { .. }
+        | WorkbenchAction::ToggleColumnSort { .. }
+        | WorkbenchAction::SetColumnFilter { .. }
+        | WorkbenchAction::SetGlobalTableFilter { .. }
+        | WorkbenchAction::AdoptGlobalTableFilterResult { .. }
+        | WorkbenchAction::ClearColumnFilters
+        | WorkbenchAction::CommitPendingMutation
+        | WorkbenchAction::MaterializePendingMutationAsTable { .. }
+        | WorkbenchAction::CancelPendingMutation
+        | WorkbenchAction::UndoLastMutation
+        | WorkbenchAction::ResetSheetToBaseTable => KernelEvent::SheetChanged,
+
+        WorkbenchAction::SwitchStage(st) => KernelEvent::StageChanged(st.clone()),
+
+        WorkbenchAction::StageImportFiles { .. }
+        | WorkbenchAction::StageClipboardText { .. }
+        | WorkbenchAction::UnlockLockedImportFile { .. }
+        | WorkbenchAction::UpdateStagedImport { .. }
+        | WorkbenchAction::RemoveStagedImport { .. }
+        | WorkbenchAction::ToggleAllStagedImports { .. }
+        | WorkbenchAction::SetAllStagedImportSchema { .. }
+        | WorkbenchAction::ToggleImportTableStorageMode { .. }
+        | WorkbenchAction::InspectStagedTable { .. }
+        | WorkbenchAction::SetImportOptions { .. }
+        | WorkbenchAction::CommitImportSession
+        | WorkbenchAction::DiscardImportSession => KernelEvent::ImportChanged,
+
+        WorkbenchAction::ExportQueryResult { .. }
+        | WorkbenchAction::ExportTablesToWorkbook { .. }
+        | WorkbenchAction::ExportQueriesToWorkbook { .. }
+        | WorkbenchAction::ExportTablesToDirectory { .. } => KernelEvent::ExportCompleted,
+
+        WorkbenchAction::ClearAirlockAuditLogs => KernelEvent::AuditAppended,
+
+        WorkbenchAction::AddVaultPassword { .. }
+        | WorkbenchAction::RemoveVaultPassword { .. }
+        | WorkbenchAction::UpdateLlmConfig { .. }
+        | WorkbenchAction::ClearLlmApiKey { .. }
+        | WorkbenchAction::AddCustomSecretTerm { .. }
+        | WorkbenchAction::RemoveCustomSecretTerm { .. }
+        | WorkbenchAction::AddWorkspaceMemory { .. }
+        | WorkbenchAction::RemoveWorkspaceMemory { .. }
+        | WorkbenchAction::SaveProceduralSkill { .. }
+        | WorkbenchAction::SavePythonRecipe { .. }
+        | WorkbenchAction::RemoveProceduralSkill { .. }
+        | WorkbenchAction::SetTheme(_)
+        | WorkbenchAction::SetFontScale(_)
+        | WorkbenchAction::SetUiFontSize(_)
+        | WorkbenchAction::SetEditorFontFamily(_)
+        | WorkbenchAction::SetEditorFontSize(_)
+        | WorkbenchAction::SetChatFontSize(_)
+        | WorkbenchAction::SetAmbientPondEnabled(_)
+        | WorkbenchAction::SetFolioViewMode(_)
+        | WorkbenchAction::SetSecurityPosture(_) => KernelEvent::SettingsChanged,
+    }
+}
 
 type SensOverrideMap = HashMap<(String, String, String), SensitivityLevel>;
 
@@ -57,6 +150,7 @@ pub struct KernelHandle {
     write_busy: Arc<AtomicBool>,
     pending_write_jobs: Arc<AtomicUsize>,
     agent_write_active: Arc<AtomicBool>,
+    event_tx: broadcast::Sender<KernelEvent>,
 }
 
 impl KernelHandle {
@@ -83,6 +177,7 @@ impl KernelHandle {
         let agent_write_active = Arc::new(AtomicBool::new(false));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<KernelJob>();
+        let (event_tx, _) = broadcast::channel::<KernelEvent>(128);
 
         let snap_ref = Arc::clone(&latest_snapshot);
         let pool_ref = Arc::clone(&read_pool);
@@ -158,7 +253,18 @@ impl KernelHandle {
             write_busy,
             pending_write_jobs,
             agent_write_active,
+            event_tx,
         })
+    }
+
+    /// 订阅内核增量主题事件（`CatalogChanged` / `SheetChanged` / `SettingsChanged` 等）
+    pub fn subscribe_events(&self) -> broadcast::Receiver<KernelEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// 向所有订阅者广播一条增量事件（无订阅者时零开销忽略）
+    pub fn emit_event(&self, event: KernelEvent) {
+        let _ = self.event_tx.send(event);
     }
 
     /// 无锁 O(1) 读取最近一次发布的界面态势快照（UI 主线程 0 阻塞）
@@ -345,18 +451,21 @@ impl KernelHandle {
         });
     }
 
-    /// 异步派发一个 `WorkbenchAction` 并立刻返回最新快照与只读池，同时原子刷新 `latest_snapshot`
+    /// 异步派发一个 `WorkbenchAction` 并立刻返回最新快照与只读池，同时原子刷新 `latest_snapshot` 与增量事件总线
     pub async fn dispatch_and_snapshot(
         &self,
         action: WorkbenchAction,
         actor: impl Into<String>,
     ) -> Result<(WorkbenchSnapshot, Arc<DuckReadConnections>)> {
         let actor_owned = actor.into();
+        let event = classify_action_event(&action);
         let snap_ref = Arc::clone(&self.latest_snapshot);
+        let event_tx = self.event_tx.clone();
         self.call(move |k| {
             k.dispatch(action, &actor_owned)?;
             let snap = k.snapshot()?;
             snap_ref.store(Arc::new(snap.clone()));
+            let _ = event_tx.send(event);
             let pool = k.read_pool().load_full();
             Ok::<_, anyhow::Error>((snap, pool))
         })
@@ -399,6 +508,7 @@ impl KernelHandle {
             },
             false,
         );
+        self.emit_event(KernelEvent::ExportCompleted);
         Ok(receipt)
     }
 
@@ -428,6 +538,7 @@ impl KernelHandle {
             },
             false,
         );
+        self.emit_event(KernelEvent::ExportCompleted);
         Ok(receipt)
     }
 
@@ -499,6 +610,7 @@ impl KernelHandle {
             },
             false,
         );
+        self.emit_event(KernelEvent::ExportCompleted);
         Ok(receipt)
     }
 

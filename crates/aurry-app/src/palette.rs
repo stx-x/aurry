@@ -310,6 +310,209 @@ impl InkPalette {
     }
 }
 
+/// 数据表格交互色调（斑马纹、悬停、行列高亮、滚动条）
+#[derive(Debug, Clone, Copy)]
+pub struct GridTones {
+    pub zebra: Hsla,
+    pub row_hover: Hsla,
+    pub cell_hover: Hsla,
+    pub row_highlight: Hsla,
+    pub col_highlight: Hsla,
+    pub crosshair: Hsla,
+    pub scrollbar_thumb: Hsla,
+    pub scrollbar_thumb_hover: Hsla,
+}
+
+/// 检索扫描类反馈色调（扫描光束、首行聚焦镜头、锁定角标）
+#[derive(Debug, Clone, Copy)]
+pub struct ScanTones {
+    pub beam: Hsla,
+    pub ice: Hsla,
+    pub lens_fill: Hsla,
+    pub badge_bg: Hsla,
+    pub badge_fg: Hsla,
+}
+
+impl InkPalette {
+    pub fn grid(&self) -> GridTones {
+        if self.is_dark {
+            GridTones {
+                zebra: rgba(0xFFFFFF04).into(),
+                row_hover: rgba(0x38BDF814).into(),
+                cell_hover: rgba(0x38BDF826).into(),
+                row_highlight: rgba(0x38BDF822).into(),
+                col_highlight: rgba(0x38BDF81C).into(),
+                crosshair: rgba(0x38BDF838).into(),
+                scrollbar_thumb: rgba(0x94A3B866).into(),
+                scrollbar_thumb_hover: rgba(0xCBD5E199).into(),
+            }
+        } else {
+            GridTones {
+                zebra: rgba(0x0F172A04).into(),
+                row_hover: rgba(0x0284C70D).into(),
+                cell_hover: rgba(0x0284C71C).into(),
+                row_highlight: rgba(0x0284C717).into(),
+                col_highlight: rgba(0x0284C712).into(),
+                crosshair: rgba(0x0284C726).into(),
+                scrollbar_thumb: rgba(0x47556955).into(),
+                scrollbar_thumb_hover: rgba(0x33415588).into(),
+            }
+        }
+    }
+
+    pub fn scan(&self) -> ScanTones {
+        let beam: Hsla = rgb(0x38BDF8).into();
+        let ice: Hsla = rgb(0xE0F2FE).into();
+        if self.is_dark {
+            ScanTones {
+                beam,
+                ice,
+                lens_fill: rgba(0x0EA5E928).into(),
+                badge_bg: rgba(0x0C4A6ECC).into(),
+                badge_fg: ice,
+            }
+        } else {
+            ScanTones {
+                beam,
+                ice,
+                lens_fill: rgba(0x38BDF824).into(),
+                badge_bg: rgba(0xE0F2FEE6).into(),
+                badge_fg: self.accent,
+            }
+        }
+    }
+
+    /// 浮层背后的轻量景深遮罩
+    pub fn veil(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x02061724).into()
+        } else {
+            rgba(0x0F172A12).into()
+        }
+    }
+
+    /// 代码舱展开时顶栏胶囊底色
+    pub fn chamber_active_bg(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x131D2EFF).into()
+        } else {
+            rgba(0xEFF6FFFF).into()
+        }
+    }
+
+    /// 鲜艳填充色（紫晶 / 主色）上的前景文字
+    pub fn on_vivid(&self) -> Hsla {
+        rgb(0xFFFFFF).into()
+    }
+
+    /// 琥珀填充色上的前景文字
+    pub fn on_amber(&self) -> Hsla {
+        rgb(0x1A1102).into()
+    }
+
+    /// 开关拨钮
+    pub fn toggle_knob(&self) -> Hsla {
+        rgb(0xFFFFFF).into()
+    }
+
+    /// 主色系浅底标签（库名胶囊等）
+    pub fn chip_tint(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x13243BFF).into()
+        } else {
+            rgba(0xE0F2FEFF).into()
+        }
+    }
+
+    /// 指令坞：胶囊底色 / 按钮 / 按钮悬停 / 列表项悬停
+    pub fn dock_pill(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x182538FF).into()
+        } else {
+            rgba(0xEAF2FCFF).into()
+        }
+    }
+
+    pub fn dock_button(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x182032FF).into()
+        } else {
+            rgba(0xE8EEF6FF).into()
+        }
+    }
+
+    pub fn dock_button_hover(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x212D45FF).into()
+        } else {
+            rgba(0xDCE6F2FF).into()
+        }
+    }
+
+    pub fn dock_item_hover(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x1D3354FF).into()
+        } else {
+            rgba(0xE0F2FEFF).into()
+        }
+    }
+
+    /// 全屏模态遮罩（强 / 常规）
+    pub fn scrim_strong(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x05080FF0).into()
+        } else {
+            rgba(0xF1F5F9F2).into()
+        }
+    }
+
+    pub fn scrim(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x050914D6).into()
+        } else {
+            rgba(0xF1F5F9D8).into()
+        }
+    }
+
+    /// Markdown 行内代码文字色
+    pub fn code_inline(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x93C5FDFF).into()
+        } else {
+            self.accent
+        }
+    }
+
+    /// 时间轴刻度（常态 / 悬停）
+    pub fn tick_dim(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0xFFFFFF36).into()
+        } else {
+            rgba(0x0F172A2B).into()
+        }
+    }
+
+    pub fn tick_hover(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0xFFFFFF94).into()
+        } else {
+            rgba(0x0F172A78).into()
+        }
+    }
+
+    /// 分类图表系列色（前 5 类 + 「其他」）
+    pub fn chart_series(&self) -> [Hsla; 6] {
+        [
+            self.accent,
+            self.pulse,
+            self.jade_ok,
+            self.amber_warn,
+            rgb(0xEC4899).into(),
+            self.ink_faint,
+        ]
+    }
+}
+
 /// 动态字号比例尺（由偏好页连续滑块实时驱动界面与编辑器字号）
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]

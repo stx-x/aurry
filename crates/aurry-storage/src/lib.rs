@@ -3,6 +3,7 @@ pub mod duck_store;
 pub mod io_export;
 pub mod io_import;
 pub mod meta_store;
+pub mod sheet_query;
 
 pub use duck_store::{
     DuckReadConnections, DuckStore, GlobalSheetSearchHit, GlobalSheetSearchResult,
