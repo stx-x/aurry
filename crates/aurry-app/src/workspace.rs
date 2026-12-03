@@ -2,23 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
 use aurry_agent::{
     AgentArtifactPayload, AgentEvent, AgentRuntime, AgentSessionState, PythonWorkbenchConfig,
-    infer_chart_spec_from_table, run_workbench_script,
+    infer_chart_spec_from_table, run_workbench_script_cancellable,
 };
-use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
+use aurry_core::{KernelHandle, WorkbenchSnapshot};
 use aurry_proto::{
     AirlockDiffReport, AppSettings, AssetClassificationItem, ColumnProfile, ContextualChip,
     CustomLlmEndpoint, ExportFormat, ExportOptions, FocusContext, InlineTweakSpan, LlmConfig,
     LlmProviderPreset, LlmProviderSavedProfile, LlmWireFormat, SchemaCompletionItem, SheetPage,
-    SpatialStage, TableRef, TemporalGranularity, ThemePreference, WorkbenchAction,
+    SpatialStage, TableRef, TemporalGranularity, ThemePreference, WorkbenchAction, WorkspaceKind,
 };
 use aurry_storage::cn_format::{format_audit_timestamp, format_cn_rows};
-use aurry_storage::{DuckReadConnections, is_supported_tabular_path, quote_ident};
+use aurry_storage::{is_supported_tabular_path, quote_ident};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
@@ -44,8 +42,8 @@ use crate::sql_lsp::{
 };
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
 use crate::{
-    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, RunActiveSql, ToggleAgentSpace,
-    ToggleSqlChamber, ToggleSqlComment,
+    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, RunActiveSql,
+    ToggleAgentSpace, ToggleSqlChamber, ToggleSqlComment,
 };
 
 /// 旗舰设置中心三大独立模块导航
@@ -77,8 +75,23 @@ pub(crate) struct PythonEditorRunResult {
     pub(crate) charts_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeavyOpKind {
+    Write,
+    Export,
+    Python,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveHeavyOp {
+    pub(crate) id: u64,
+    pub(crate) label: String,
+    pub(crate) started_at: Instant,
+    pub(crate) kind: HeavyOpKind,
+}
+
 pub struct AurryWorkspace {
-    pub(crate) kernel: Arc<Mutex<WorkbenchKernel>>,
+    pub(crate) kernel: KernelHandle,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) focus_handle: FocusHandle,
 
@@ -92,9 +105,12 @@ pub struct AurryWorkspace {
     /// 唯一稳定业务基准页（永远只记录 Folio 或 Sheet，彻底消灭 设置⇄沉浸 互相卡死死循环）
     pub(crate) base_stage: SpatialStage,
 
-    /// 全屏沉浸式与悬浮对话流（星轨协同 v2 真流式 Agent Harness + 轻量多会话）
+    /// 全屏沉浸式与悬浮对话流（星轨协同 v2 真流式 Agent Harness + 跨重启持久化多会话）
     pub(crate) agent_runtime: Arc<AgentRuntime>,
     pub(crate) agent_session_state: Arc<Mutex<AgentSessionState>>,
+    pub(crate) active_agent_session_uid: String,
+    pub(crate) active_agent_session_ws_key: String,
+    pub(crate) active_agent_session_ws_label: String,
     pub(crate) agent_turns: Vec<AgentTurnRecord>,
     pub(crate) agent_sessions: Vec<AgentSessionRecord>,
     pub(crate) next_agent_session_id: usize,
@@ -145,11 +161,21 @@ pub struct AurryWorkspace {
     pub(crate) copied_flash_seq: u64,
 
     /// 千万行 64 位双向虚拟表格状态（零 f32 精度溢出 + moka W-TinyLFU 缓存 + 无锁只读通道）
-    pub(crate) read_pool: Arc<ArcSwap<DuckReadConnections>>,
     pub(crate) col_widths: HashMap<String, f32>,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) selection_anchor: Option<(usize, usize)>,
     pub(crate) selection_focus: Option<(usize, usize)>,
+    /// 点击行号列 / 表头高亮整行或整列（支持交叉十字焦点）
+    pub(crate) highlighted_sheet_row: Option<u64>,
+    pub(crate) highlighted_sheet_col: Option<usize>,
+    /// 宽表「列位定位器」悬浮毛玻璃搜列面板（支持拼音/列名/列号秒跳并自动高亮整列）
+    pub(crate) column_spotlight_open: bool,
+    pub(crate) column_spotlight_input: Entity<InputState>,
+    /// 全局放大镜：跨全表任意列向量化原地行过滤（无需指定列名，智能类型剪枝 + 实时仅展示命中行）
+    pub(crate) sheet_search_open: bool,
+    pub(crate) sheet_search_input: Entity<InputState>,
+    pub(crate) sheet_search_loading: bool,
+    pub(crate) sheet_search_seq: u64,
     pub(crate) sheet_viewport_top_row: u64,
     pub(crate) sheet_viewport_sub_px: f32,
     pub(crate) sheet_viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
@@ -244,21 +270,37 @@ pub struct AurryWorkspace {
     pub(crate) python_editor: Entity<EditorState>,
     pub(crate) last_python_output: Option<PythonEditorRunResult>,
     pub(crate) python_running: bool,
+    pub(crate) python_started_at: Option<Instant>,
+    pub(crate) python_cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) status_toast: Option<String>,
     pub(crate) toast_seq: u64,
+
+    /// 统一并发宪章 · 结构化 GPUI Task 槽位（覆盖或销毁即自动取消旧异步任务，零孤儿任务泄露）
+    pub(crate) action_task: Option<Task<()>>,
+    pub(crate) view_accel_task: Option<Task<()>>,
+    pub(crate) sheet_tile_task: Option<Task<()>>,
+    pub(crate) sheet_search_task: Option<Task<()>>,
+    pub(crate) profile_task: Option<Task<()>>,
+    pub(crate) export_task: Option<Task<()>>,
+    pub(crate) agent_task: Option<Task<()>>,
+    pub(crate) agent_snap_refresh_task: Option<Task<()>>,
+    pub(crate) agent_stream_ticker_task: Option<Task<()>>,
+    pub(crate) agent_turn_started_at: Option<Instant>,
+    pub(crate) ai_suggestions_task: Option<Task<()>>,
+    pub(crate) python_task: Option<Task<()>>,
+    pub(crate) heavy_op_ticker_task: Option<Task<()>>,
+    pub(crate) active_heavy_op: Option<ActiveHeavyOp>,
+    pub(crate) heavy_op_seq: u64,
 }
 
 impl AurryWorkspace {
     pub fn new(
-        kernel: Arc<Mutex<WorkbenchKernel>>,
+        kernel: KernelHandle,
         allow_immediate_close: Arc<Mutex<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snapshot = kernel
-            .lock()
-            .snapshot()
-            .expect("加载工作台初始快照失败");
+        let snapshot = (*kernel.latest_snapshot()).clone();
 
         Self::sync_gpui_theme(&snapshot.settings, cx);
 
@@ -273,6 +315,12 @@ impl AurryWorkspace {
 
         let column_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入包含词、>33 或 10..50")
+        });
+        let column_spotlight_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜列名、拼音首字母或列号（如 #120）…")
+        });
+        let sheet_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("全表过滤任意字段值（回车立即筛选，清空恢复全表）…")
         });
 
         let font_search_input = cx.new(|cx| {
@@ -495,6 +543,37 @@ impl AurryWorkspace {
                 InputEvent::Change => {
                     this.filter_error_msg = None;
                     cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &column_spotlight_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().to_string();
+                    this.jump_to_first_matching_column(&query, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &sheet_search_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.apply_sheet_global_filter_now(window, cx);
+                }
+                InputEvent::Change => {
+                    this.schedule_sheet_global_filter(window, cx);
                 }
                 _ => {}
             },
@@ -880,17 +959,29 @@ impl AurryWorkspace {
         let allow_flag = allow_immediate_close.clone();
         let entity_weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_win, cx| {
+            // 铁律 1：关窗前先将活跃沉浸式对话排队写入 meta.sqlite（FIFO 先于 Shutdown 执行），再无锁判停 + 秒断算子
             if *allow_flag.lock() {
-                let _ = kernel_for_close.lock().shutdown();
+                if let Some(view) = entity_weak.upgrade() {
+                    view.update(cx, |this, _| {
+                        this.persist_active_agent_session();
+                    });
+                }
+                kernel_for_close.shutdown_graceful();
                 return true;
             }
-            let needs_prompt = kernel_for_close.lock().needs_memory_close_prompt();
+            let needs_prompt = kernel_for_close.needs_memory_close_prompt();
             if !needs_prompt {
-                let _ = kernel_for_close.lock().shutdown();
+                if let Some(view) = entity_weak.upgrade() {
+                    view.update(cx, |this, _| {
+                        this.persist_active_agent_session();
+                    });
+                }
+                kernel_for_close.shutdown_graceful();
                 return true;
             }
             if let Some(view) = entity_weak.upgrade() {
                 view.update(cx, |this, cx| {
+                    this.persist_active_agent_session();
                     this.close_confirm_open = true;
                     cx.notify();
                 });
@@ -898,7 +989,6 @@ impl AurryWorkspace {
             false
         });
 
-        let read_pool = kernel.lock().read_pool();
         let sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>> =
             Cache::builder().max_capacity(256).build();
         if let Some(ref page) = snapshot.sheet_page {
@@ -915,6 +1005,18 @@ impl AurryWorkspace {
             .as_ref()
             .map(|(_, msg)| msg.clone());
 
+        // 启动时从 meta.sqlite 恢复沉浸式业务对话（最新活跃会话原地续接，全部历史会话入悬浮清单，永不因关闭软件丢失！）
+        let (
+            init_uid,
+            init_ws_key,
+            init_ws_label,
+            init_turns,
+            init_state,
+            init_archived,
+            next_sid,
+        ) = Self::load_persisted_agent_sessions_for_boot(&kernel, &snapshot.workspace_kind);
+        let init_selected_turn = init_turns.len().checked_sub(1);
+
         Self {
             kernel,
             snapshot,
@@ -925,12 +1027,15 @@ impl AurryWorkspace {
             db_menu_open: false,
             base_stage: initial_base,
             agent_runtime: Arc::new(AgentRuntime::new()),
-            agent_session_state: Arc::new(Mutex::new(AgentSessionState::new())),
-            agent_turns: Vec::new(),
-            agent_sessions: Vec::new(),
-            next_agent_session_id: 1,
+            agent_session_state: init_state,
+            active_agent_session_uid: init_uid,
+            active_agent_session_ws_key: init_ws_key,
+            active_agent_session_ws_label: init_ws_label,
+            agent_turns: init_turns,
+            agent_sessions: init_archived,
+            next_agent_session_id: next_sid,
             agent_session_menu_open: false,
-            selected_agent_turn: None,
+            selected_agent_turn: init_selected_turn,
             agent_streaming_cancel: None,
             agent_floating_bubble_open: false,
             agent_thinking_expanded: HashSet::new(),
@@ -961,11 +1066,18 @@ impl AurryWorkspace {
             profile_temporal_granularity: TemporalGranularity::Auto,
             copied_flash_cell: None,
             copied_flash_seq: 0,
-            read_pool,
             col_widths: HashMap::new(),
             resizing_col: None,
             selection_anchor: None,
             selection_focus: None,
+            highlighted_sheet_row: None,
+            highlighted_sheet_col: None,
+            column_spotlight_open: false,
+            column_spotlight_input,
+            sheet_search_open: false,
+            sheet_search_input,
+            sheet_search_loading: false,
+            sheet_search_seq: 0,
             sheet_viewport_top_row: 0,
             sheet_viewport_sub_px: 0.0,
             sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
@@ -1045,8 +1157,131 @@ impl AurryWorkspace {
             python_editor,
             last_python_output: None,
             python_running: false,
+            python_started_at: None,
+            python_cancel_flag: None,
             status_toast,
             toast_seq: 0,
+            action_task: None,
+            view_accel_task: None,
+            sheet_tile_task: None,
+            sheet_search_task: None,
+            profile_task: None,
+            export_task: None,
+            agent_task: None,
+            agent_snap_refresh_task: None,
+            agent_stream_ticker_task: None,
+            agent_turn_started_at: None,
+            ai_suggestions_task: None,
+            python_task: None,
+            heavy_op_ticker_task: None,
+            active_heavy_op: None,
+            heavy_op_seq: 0,
+        }
+    }
+
+    pub(crate) fn begin_heavy_op(
+        &mut self,
+        label: impl Into<String>,
+        kind: HeavyOpKind,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.heavy_op_seq = self.heavy_op_seq.wrapping_add(1);
+        let op_id = self.heavy_op_seq;
+        self.active_heavy_op = Some(ActiveHeavyOp {
+            id: op_id,
+            label: label.into(),
+            started_at: Instant::now(),
+            kind,
+        });
+        // 仅在有重型计算/导出运行时每 250ms 刷新一次耗时；
+        // Write 类任务同时以 `kernel.has_pending_write_jobs()` 为单一事实来源自动核销，杜绝 SQL 已结束但右上角继续计时的泄露
+        self.heavy_op_ticker_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let Some(op) = this.active_heavy_op.as_ref() else {
+                            return false;
+                        };
+                        if op.id != op_id {
+                            return false;
+                        }
+                        if op.kind == HeavyOpKind::Write
+                            && !this.kernel.has_pending_write_jobs()
+                            && op.started_at.elapsed() >= Duration::from_millis(250)
+                        {
+                            this.active_heavy_op = None;
+                            this.heavy_op_ticker_task = None;
+                            cx.notify();
+                            return false;
+                        }
+                        if op.kind == HeavyOpKind::Python && !this.python_running {
+                            this.active_heavy_op = None;
+                            this.heavy_op_ticker_task = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+        op_id
+    }
+
+    pub(crate) fn end_heavy_op(&mut self, op_id: u64, cx: &mut Context<Self>) {
+        if self.active_heavy_op.as_ref().is_some_and(|op| op.id == op_id) {
+            self.active_heavy_op = None;
+            self.heavy_op_ticker_task = None;
+            cx.notify();
+        }
+    }
+
+    /// 顶栏「停止」按钮：一键跨线程物理中断当前运行中的 DuckDB 导出、Python 剧本或重型建表/SQL 算子
+    pub(crate) fn cancel_active_heavy_op(&mut self, cx: &mut Context<Self>) {
+        if let Some(op) = self.active_heavy_op.take() {
+            self.heavy_op_ticker_task = None;
+            match op.kind {
+                HeavyOpKind::Export => {
+                    self.kernel.interrupt_export();
+                    self.export_task = None;
+                }
+                HeavyOpKind::Write => {
+                    if let Some(ref flag) = self.python_cancel_flag {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    self.kernel.interrupt_write();
+                    self.kernel.interrupt_agent();
+                    self.kernel.interrupt_ui();
+                    self.action_task = None;
+                }
+                HeavyOpKind::Python => {
+                    if let Some(ref flag) = self.python_cancel_flag {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    self.kernel.interrupt_write();
+                    self.kernel.interrupt_agent();
+                    self.kernel.interrupt_ui();
+                }
+            }
+            self.show_ephemeral_toast(format!("已发送中断信号，正在停止「{}」…", op.label), cx);
+            cx.notify();
+            return;
+        }
+        // 兜底：若底层引擎仍有在途写算子（如 AI 助手正在建大表），同样支持一键物理秒断
+        if self.kernel.has_pending_write_jobs() {
+            self.kernel.interrupt_write();
+            self.kernel.interrupt_agent();
+            self.kernel.interrupt_ui();
+            self.show_ephemeral_toast("已发送中断信号，正在停止底层 DuckDB 计算…", cx);
+            cx.notify();
         }
     }
 
@@ -1200,6 +1435,162 @@ impl AurryWorkspace {
         .detach();
     }
 
+    /// 纯 UI 导航与外观偏好 0ms 乐观快路（严格遵守统一并发宪章）：
+    /// - 本地 UI 状态立即生效 + 原子更新 `KernelHandle::latest_snapshot`；
+    /// - 持久化异步 `fire_and_forget` 入队 `KernelActor`，既不覆盖 `action_task` 槽位（不打断在途 SQL 回调/计时核销），
+    ///   也不被后台重 SQL 队头阻塞（「返回工作台 / 设置 / 字号 / 思考深度」永远 0ms 秒响）。
+    fn try_apply_optimistic_ui_action(
+        &mut self,
+        action: &WorkbenchAction,
+        actor: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut theme_dirty = false;
+        let mut clears_ai_suggest = false;
+        let mut triggers_ai_suggest = false;
+
+        match action {
+            WorkbenchAction::SwitchStage(next_stage) => {
+                self.snapshot.stage = next_stage.clone();
+                if matches!(
+                    next_stage,
+                    SpatialStage::Folio
+                        | SpatialStage::Sheet
+                        | SpatialStage::ImportStaging
+                        | SpatialStage::ExportStaging
+                ) {
+                    self.base_stage = next_stage.clone();
+                }
+                self.db_menu_open = false;
+                self.export_popover_open = false;
+                self.folio_export_popover_open = false;
+                self.import_schema_popover_open = false;
+                let st_clone = next_stage.clone();
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.stage = st_clone.clone();
+                });
+            }
+            WorkbenchAction::SetTheme(t) => {
+                self.snapshot.settings.theme = *t;
+                theme_dirty = true;
+                let t_val = *t;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.theme = t_val;
+                });
+            }
+            WorkbenchAction::SetFontScale(sc) => {
+                self.snapshot.settings.font_scale = *sc;
+                self.snapshot.settings.ui_font_size = match sc {
+                    aurry_proto::FontScale::Standard => 13.0,
+                    aurry_proto::FontScale::Relaxed => 14.5,
+                };
+                theme_dirty = true;
+                let sc_val = *sc;
+                let sz_val = self.snapshot.settings.ui_font_size;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.font_scale = sc_val;
+                    s.settings.ui_font_size = sz_val;
+                });
+            }
+            WorkbenchAction::SetUiFontSize(sz) => {
+                let clamped = sz.clamp(11.0, 17.0);
+                self.snapshot.settings.ui_font_size = clamped;
+                theme_dirty = true;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.ui_font_size = clamped;
+                });
+            }
+            WorkbenchAction::SetEditorFontFamily(fam) => {
+                let trimmed = fam.trim();
+                if !trimmed.is_empty() {
+                    let owned = trimmed.to_string();
+                    self.snapshot.settings.editor_font_family = owned.clone();
+                    theme_dirty = true;
+                    self.kernel.patch_latest_snapshot(move |s| {
+                        s.settings.editor_font_family = owned.clone();
+                    });
+                }
+            }
+            WorkbenchAction::SetEditorFontSize(sz) => {
+                let clamped = sz.clamp(11.0, 22.0);
+                self.snapshot.settings.editor_font_size = clamped;
+                theme_dirty = true;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.editor_font_size = clamped;
+                });
+            }
+            WorkbenchAction::SetChatFontSize(sz) => {
+                let clamped = sz.clamp(12.0, 20.0);
+                self.snapshot.settings.chat_font_size = clamped;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.chat_font_size = clamped;
+                });
+            }
+            WorkbenchAction::SetAmbientPondEnabled(on) => {
+                let v = *on;
+                self.snapshot.settings.ambient_pond_enabled = v;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.ambient_pond_enabled = v;
+                });
+            }
+            WorkbenchAction::SetFolioViewMode(mode) => {
+                let m = *mode;
+                self.snapshot.settings.folio_view_mode = m;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.folio_view_mode = m;
+                });
+            }
+            WorkbenchAction::SetSecurityPosture(posture) => {
+                let p = *posture;
+                self.snapshot.settings.security_posture = p;
+                clears_ai_suggest = true;
+                triggers_ai_suggest = true;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.security_posture = p;
+                });
+            }
+            WorkbenchAction::UpdateLlmConfig {
+                config,
+                api_key: None,
+            } if config.active_keychain_key()
+                == self.snapshot.settings.llm_config.active_keychain_key() =>
+            {
+                let cfg_clone = config.clone();
+                self.snapshot.settings.llm_config = cfg_clone.clone();
+                clears_ai_suggest = true;
+                triggers_ai_suggest = true;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.llm_config = cfg_clone.clone();
+                });
+            }
+            _ => return false,
+        }
+
+        if theme_dirty {
+            Self::sync_gpui_theme(&self.snapshot.settings, cx);
+        }
+        if clears_ai_suggest {
+            self.ai_suggestions_cache.clear();
+            self.ai_suggestions_loading_key = None;
+        }
+
+        let action_owned = action.clone();
+        let actor_owned = actor.to_string();
+        let refresh_meta = matches!(action, WorkbenchAction::UpdateLlmConfig { .. });
+        self.kernel.fire_and_forget(
+            move |k| {
+                let _ = k.dispatch(action_owned, &actor_owned);
+            },
+            refresh_meta,
+        );
+
+        if triggers_ai_suggest {
+            self.request_ai_suggestions(false, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn apply_action(
         &mut self,
         action: WorkbenchAction,
@@ -1207,6 +1598,26 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.try_apply_optimistic_ui_action(&action, actor, cx) {
+            return;
+        }
+
+        // 若本地 Python 剧本正在运行中，阻止中途切换数据库（避免半截脚本写入到新库或排队卡住），明确提示先点「停止」
+        if self.python_running
+            && matches!(
+                action,
+                WorkbenchAction::OpenMemoryWorkspace
+                    | WorkbenchAction::OpenUserDatabase { .. }
+                    | WorkbenchAction::SaveMemoryToUserDatabase { .. }
+            )
+        {
+            self.show_ephemeral_toast(
+                "Python 剧本正在运行中，请先点击右上角「停止」后再切换数据库",
+                cx,
+            );
+            return;
+        }
+
         let resets_scroll = matches!(
             action,
             WorkbenchAction::FocusTable { .. }
@@ -1214,6 +1625,7 @@ impl AurryWorkspace {
                 | WorkbenchAction::SortByColumn { .. }
                 | WorkbenchAction::ToggleColumnSort { .. }
                 | WorkbenchAction::SetColumnFilter { .. }
+                | WorkbenchAction::SetGlobalTableFilter { .. }
                 | WorkbenchAction::ClearColumnFilters
                 | WorkbenchAction::ResetSheetToBaseTable
                 | WorkbenchAction::CommitPendingMutation
@@ -1260,93 +1672,73 @@ impl AurryWorkspace {
                 | WorkbenchAction::ToggleColumnSort { .. }
                 | WorkbenchAction::SortByColumn { .. }
                 | WorkbenchAction::SetColumnFilter { .. }
+                | WorkbenchAction::SetGlobalTableFilter { .. }
                 | WorkbenchAction::ClearColumnFilters
                 | WorkbenchAction::FocusTable { .. }
         );
 
-        let is_heavy_async = matches!(
-            action,
-            WorkbenchAction::FocusTable { .. }
-                | WorkbenchAction::ExecuteSheetSql { .. }
-                | WorkbenchAction::SortByColumn { .. }
-                | WorkbenchAction::ToggleColumnSort { .. }
-                | WorkbenchAction::SetColumnFilter { .. }
-                | WorkbenchAction::ClearColumnFilters
-                | WorkbenchAction::ResetSheetToBaseTable
-                | WorkbenchAction::OpenUserDatabase { .. }
-                | WorkbenchAction::SaveMemoryToUserDatabase { .. }
-                | WorkbenchAction::CommitPendingMutation
-                | WorkbenchAction::MaterializePendingMutationAsTable { .. }
-                | WorkbenchAction::UndoLastMutation
-                | WorkbenchAction::CommitImportSession
-                | WorkbenchAction::StageImportFiles { .. }
-                | WorkbenchAction::ExportQueryResult { .. }
-                | WorkbenchAction::ExportTablesToWorkbook { .. }
-                | WorkbenchAction::ExportQueriesToWorkbook { .. }
-                | WorkbenchAction::ExportTablesToDirectory { .. }
-                | WorkbenchAction::PromoteShadowTable { .. }
-                | WorkbenchAction::DiscardShadowSchema
-                | WorkbenchAction::SeedSampleAuditWorkspace
-        );
+        let heavy_label: Option<&'static str> = match &action {
+            WorkbenchAction::ExecuteSheetSql { sql, .. } => {
+                let up = sql.trim_start().to_ascii_uppercase();
+                if up.starts_with("CREATE ") {
+                    Some("正在物化建表…")
+                } else {
+                    Some("正在执行 SQL…")
+                }
+            }
+            WorkbenchAction::SortByColumn { .. } | WorkbenchAction::ToggleColumnSort { .. } => {
+                Some("正在排序…")
+            }
+            WorkbenchAction::SetColumnFilter { .. } => Some("正在筛选…"),
+            WorkbenchAction::SetGlobalTableFilter { .. } => Some("正在全表过滤…"),
+            WorkbenchAction::OpenUserDatabase { .. } => Some("正在打开数据库…"),
+            WorkbenchAction::OpenMemoryWorkspace => Some("正在切换内存库…"),
+            WorkbenchAction::SaveMemoryToUserDatabase { .. } => Some("正在转存数据库…"),
+            WorkbenchAction::AttachExternalDatabase { .. } => Some("正在挂载外部库…"),
+            WorkbenchAction::CommitPendingMutation => Some("正在提交修改…"),
+            WorkbenchAction::MaterializePendingMutationAsTable { .. } => Some("正在另存为新表…"),
+            WorkbenchAction::UndoLastMutation => Some("正在撤回修改…"),
+            WorkbenchAction::CommitImportSession => Some("正在写入数据表…"),
+            WorkbenchAction::StageImportFiles { .. } => Some("正在解析导入文件…"),
+            WorkbenchAction::PromoteShadowTable { .. } => Some("正在转正影子表…"),
+            WorkbenchAction::SeedSampleAuditWorkspace => Some("正在生成示例库…"),
+            _ => None,
+        };
 
         self.action_seq = self.action_seq.wrapping_add(1);
         let seq = self.action_seq;
+        let heavy_op_id = heavy_label.map(|lbl| self.begin_heavy_op(lbl, HeavyOpKind::Write, cx));
 
-        if is_heavy_async {
-            let kernel = self.kernel.clone();
-            let actor_owned = actor.to_string();
-            cx.spawn_in(window, async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let mut k = kernel.lock();
-                        k.dispatch(action, &actor_owned)?;
-                        let snap = k.snapshot()?;
-                        let pool = k.read_pool();
-                        Ok::<_, anyhow::Error>((snap, pool))
-                    })
-                    .await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.action_seq != seq {
-                        return;
-                    }
-                    this.finish_apply_action(
-                        res,
-                        resets_scroll,
-                        clears_profile,
-                        clears_ai_suggest_cache,
-                        triggers_ai_suggest,
-                        updates_completions,
-                        window,
-                        cx,
-                    );
-                });
-            })
-            .detach();
-            return;
-        }
-
-        let res = {
-            let mut k = self.kernel.lock();
-            k.dispatch(action, actor)
-                .and_then(|_| Ok((k.snapshot()?, k.read_pool())))
-        };
-        self.finish_apply_action(
-            res,
-            resets_scroll,
-            clears_profile,
-            clears_ai_suggest_cache,
-            triggers_ai_suggest,
-            updates_completions,
-            window,
-            cx,
-        );
+        // 统一并发宪章铁律 1 & 2：全部 Action 一律异步发往单写者 KernelActor，UI 主线程 0 阻塞锁！
+        let kernel = self.kernel.clone();
+        let actor_owned = actor.to_string();
+        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = kernel.dispatch_and_snapshot(action, actor_owned).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(op_id) = heavy_op_id {
+                    this.end_heavy_op(op_id, cx);
+                }
+                if this.action_seq != seq {
+                    return;
+                }
+                this.finish_apply_action(
+                    res.map(|(snap, _pool)| snap),
+                    resets_scroll,
+                    clears_profile,
+                    clears_ai_suggest_cache,
+                    triggers_ai_suggest,
+                    updates_completions,
+                    window,
+                    cx,
+                );
+            });
+        }));
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish_apply_action(
         &mut self,
-        res: anyhow::Result<(WorkbenchSnapshot, Arc<ArcSwap<DuckReadConnections>>)>,
+        res: anyhow::Result<WorkbenchSnapshot>,
         resets_scroll: bool,
         clears_profile: bool,
         clears_ai_suggest_cache: bool,
@@ -1356,8 +1748,7 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         match res {
-            Ok((next_snap, next_pool)) => {
-                self.read_pool = next_pool;
+            Ok(next_snap) => {
                 let theme_dirty = next_snap.settings.theme != self.snapshot.settings.theme
                     || (next_snap.settings.ui_font_size - self.snapshot.settings.ui_font_size)
                         .abs()
@@ -1394,6 +1785,11 @@ impl AurryWorkspace {
                     self.open_filter_column = None;
                     self.sheet_export_full_table = false;
                     self.focused_sheet_column = None;
+                    self.sheet_search_open = false;
+                    self.sheet_search_loading = false;
+                    self.sheet_search_task = None;
+                    self.sheet_search_input
+                        .update(cx, |inp, cx| inp.set_value("", window, cx));
                 }
 
                 if resets_scroll {
@@ -1522,15 +1918,21 @@ impl AurryWorkspace {
                 None
             };
             if name_opt.is_some() || hdr_opt.is_some() {
-                let _ = self.kernel.lock().dispatch(
-                    WorkbenchAction::UpdateStagedImport {
-                        id: staged.id,
-                        target_name: name_opt,
-                        target_schema: None,
-                        selected: None,
-                        header_row_idx: hdr_opt,
+                let id = staged.id;
+                self.kernel.fire_and_forget(
+                    move |k| {
+                        let _ = k.dispatch(
+                            WorkbenchAction::UpdateStagedImport {
+                                id,
+                                target_name: name_opt,
+                                target_schema: None,
+                                selected: None,
+                                header_row_idx: hdr_opt,
+                            },
+                            "用户",
+                        );
                     },
-                    "用户",
+                    false,
                 );
             }
         }
@@ -1542,14 +1944,19 @@ impl AurryWorkspace {
                 .trim()
                 .to_string();
             if !edited_merge.is_empty() && edited_merge != session.merged_table_name {
-                let _ = self.kernel.lock().dispatch(
-                    WorkbenchAction::SetImportOptions {
-                        conflict_policy: None,
-                        merge_into_single: None,
-                        merged_table_name: Some(edited_merge),
-                        add_source_column: None,
+                self.kernel.fire_and_forget(
+                    move |k| {
+                        let _ = k.dispatch(
+                            WorkbenchAction::SetImportOptions {
+                                conflict_policy: None,
+                                merge_into_single: None,
+                                merged_table_name: Some(edited_merge),
+                                add_source_column: None,
+                            },
+                            "用户",
+                        );
                     },
-                    "用户",
+                    false,
                 );
             }
         }
@@ -1691,24 +2098,40 @@ impl AurryWorkspace {
         }
     }
 
-    /// 切换批量导出工作台右侧实时预览的数据表（零阻塞读取前 500 行及精准列密级）
+    /// 切换批量导出工作台右侧实时预览的数据表（异步零阻塞读取前 500 行及精准列密级）
     pub(crate) fn inspect_export_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
         self.export_inspected_table = Some(table.clone());
-        let page_res = self.kernel.lock().preview_table_for_export(&table, 500);
-        match page_res {
-            Ok(page) => {
-                self.export_inspect_page = Some(page);
-                self.export_inspect_scroll_handle
-                    .scroll_to_item(0, ScrollStrategy::Top);
-                self.export_inspect_h_scroll_handle
-                    .set_offset(point(px(0.0), px(0.0)));
-            }
-            Err(err) => {
-                self.export_inspect_page = None;
-                self.show_ephemeral_toast(format!("预览表失败：{}", err), cx);
-            }
-        }
+        let kernel = self.kernel.clone();
+        let target = table.clone();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let tbl_for_call = target.clone();
+            let page_res = kernel
+                .call(move |k| k.preview_table_for_export(&tbl_for_call, 500))
+                .await
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                if this.export_inspected_table.as_ref() != Some(&target) {
+                    return;
+                }
+                match page_res {
+                    Ok(page) => {
+                        this.export_inspect_page = Some(page);
+                        this.export_inspect_scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.export_inspect_h_scroll_handle
+                            .set_offset(point(px(0.0), px(0.0)));
+                    }
+                    Err(err) => {
+                        this.export_inspect_page = None;
+                        this.show_ephemeral_toast(format!("预览表失败：{}", err), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 悬浮指令舱 ⇄ 全屏沉浸对话切换（进入或退出沉浸空间均自动收起悬浮回复卡，回到纯净业务画布）
@@ -1792,15 +2215,28 @@ impl AurryWorkspace {
         }
     }
 
-    /// 刷新涉密治理中心「库表密级雷达」与「脱敏实测沙盘」实体字典
+    /// 异步刷新涉密治理中心「库表密级雷达」与「脱敏实测沙盘」实体字典（0 UI 阻塞）
     pub(crate) fn refresh_asset_radar(&mut self, cx: &mut Context<Self>) {
-        let guard = self.kernel.lock();
-        if let Ok(items) = guard.scan_asset_classification() {
-            self.asset_radar_items = items;
-        }
-        self.airlock_sim_entities = guard.collect_secret_entity_values(500);
-        drop(guard);
-        cx.notify();
+        let kernel = self.kernel.clone();
+        cx.spawn(async move |this, cx| {
+            let res = kernel
+                .call(|guard| {
+                    let items = guard.scan_asset_classification().ok();
+                    let ents = guard.collect_secret_entity_values(500);
+                    (items, ents)
+                })
+                .await;
+            if let Ok((items_opt, ents)) = res {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(items) = items_opt {
+                        this.asset_radar_items = items;
+                    }
+                    this.airlock_sim_entities = ents;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// 统一运行当前激活的代码舱（SQL 模式跑 DuckDB，Python 模式跑内置 RustPython Workbench 沙箱）
@@ -1848,120 +2284,125 @@ impl AurryWorkspace {
             return;
         }
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         self.python_running = true;
-        cx.notify();
+        self.python_started_at = Some(Instant::now());
+        self.python_cancel_flag = Some(cancel_flag.clone());
+        self.last_python_output = None;
+        let op_id = self.begin_heavy_op("正在运行 Python 剧本…", HeavyOpKind::Python, cx);
 
-        let kernel = Arc::clone(&self.kernel);
+        let kernel = self.kernel.clone();
         let cfg = PythonWorkbenchConfig {
             posture: aurry_proto::SecurityPosture::TrustedIntranet,
             approval_mode: aurry_proto::ToolApprovalMode::Standard,
             local_trusted_context: true,
-            timeout_secs: 45,
-            max_bridge_calls: 256,
+            // 用户手动执行的本地剧本不设人为超时与调用次数上限，随时可通过「停止」秒断
+            timeout_secs: 0,
+            max_bridge_calls: 0,
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let k_for_py = kernel.clone();
         let _ = std::thread::Builder::new()
             .name("aurry-local-py-editor".into())
             .spawn(move || {
-                let res = run_workbench_script(&trimmed, kernel, cfg);
+                let res =
+                    run_workbench_script_cancellable(&trimmed, k_for_py, cfg, Some(cancel_flag));
                 let _ = tx.send(res);
             });
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.python_running = false;
-                            match res {
-                                Ok(out) => {
-                                    let mut parts = vec![format!("{} 项动作", out.actions.len())];
-                                    if !out.created_tables.is_empty() {
-                                        parts.push(format!("新表 {} 张", out.created_tables.len()));
-                                    }
-                                    if !out.charts.is_empty() {
-                                        parts.push(format!("图表 {} 张", out.charts.len()));
-                                    }
-                                    if !out.exported_files.is_empty() {
-                                        parts.push(format!("导出 {} 份", out.exported_files.len()));
-                                    }
-                                    if out.pending_l2_approval.is_some() {
-                                        parts.push("已生成 L2 修改预演待确认".into());
-                                    }
-                                    let summary = parts.join(" · ");
-                                    let combined_stdout = match out.summary_markdown {
-                                        Some(sm) if !out.stdout_log.is_empty() => {
-                                            format!("{}\n\n{}", sm, out.stdout_log)
-                                        }
-                                        Some(sm) => sm,
-                                        None => out.stdout_log,
-                                    };
-                                    let toast = format!(
-                                        "Python 剧本完成（{}ms · {}）",
-                                        out.elapsed_ms, summary
-                                    );
-                                    this.last_python_output = Some(PythonEditorRunResult {
-                                        ok: true,
-                                        elapsed_ms: out.elapsed_ms,
-                                        summary,
-                                        stdout: combined_stdout,
-                                        created_tables: out.created_tables,
-                                        exported_files: out.exported_files,
-                                        charts_count: out.charts.len(),
-                                    });
-                                    if out.snapshot_mutated {
-                                        let snap_res = { this.kernel.lock().snapshot() };
-                                        if let Ok(snap) = snap_res {
-                                            *this.completion_items_shared.lock() =
-                                                snap.completions.clone();
-                                            this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
-                                            this.snapshot = snap;
-                                        }
-                                    }
-                                    this.show_ephemeral_toast(toast, cx);
+        self.python_task = Some(cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(res) => {
+                    let next_snap = if res.as_ref().is_ok_and(|o| o.snapshot_mutated) {
+                        kernel.snapshot().await.ok()
+                    } else {
+                        None
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.python_running = false;
+                        this.python_started_at = None;
+                        this.python_cancel_flag = None;
+                        this.end_heavy_op(op_id, cx);
+                        match res {
+                            Ok(out) => {
+                                let mut parts = vec![format!("{} 项动作", out.actions.len())];
+                                if !out.created_tables.is_empty() {
+                                    parts.push(format!("新表 {} 张", out.created_tables.len()));
                                 }
-                                Err(e) => {
-                                    let msg = format!("{}", e);
-                                    this.last_python_output = Some(PythonEditorRunResult {
-                                        ok: false,
-                                        elapsed_ms: 0,
-                                        summary: "执行报错".into(),
-                                        stdout: msg,
-                                        created_tables: Vec::new(),
-                                        exported_files: Vec::new(),
-                                        charts_count: 0,
-                                    });
-                                    cx.notify();
+                                if !out.charts.is_empty() {
+                                    parts.push(format!("图表 {} 张", out.charts.len()));
                                 }
+                                if !out.exported_files.is_empty() {
+                                    parts.push(format!("导出 {} 份", out.exported_files.len()));
+                                }
+                                if out.pending_l2_approval.is_some() {
+                                    parts.push("已生成 L2 修改预演待确认".into());
+                                }
+                                let summary = parts.join(" · ");
+                                let combined_stdout = match out.summary_markdown {
+                                    Some(sm) if !out.stdout_log.is_empty() => {
+                                        format!("{}\n\n{}", sm, out.stdout_log)
+                                    }
+                                    Some(sm) => sm,
+                                    None => out.stdout_log,
+                                };
+                                let toast = format!(
+                                    "Python 剧本完成（{}ms · {}）",
+                                    out.elapsed_ms, summary
+                                );
+                                this.last_python_output = Some(PythonEditorRunResult {
+                                    ok: true,
+                                    elapsed_ms: out.elapsed_ms,
+                                    summary,
+                                    stdout: combined_stdout,
+                                    created_tables: out.created_tables,
+                                    exported_files: out.exported_files,
+                                    charts_count: out.charts.len(),
+                                });
+                                if let Some(snap) = next_snap {
+                                    *this.completion_items_shared.lock() =
+                                        snap.completions.clone();
+                                    this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
+                                    this.snapshot = snap;
+                                }
+                                this.show_ephemeral_toast(toast, cx);
                             }
+                            Err(e) => {
+                                let msg = format!("{}", e);
+                                this.last_python_output = Some(PythonEditorRunResult {
+                                    ok: false,
+                                    elapsed_ms: 0,
+                                    summary: "执行报错".into(),
+                                    stdout: msg,
+                                    created_tables: Vec::new(),
+                                    exported_files: Vec::new(),
+                                    charts_count: 0,
+                                });
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.python_running = false;
+                        this.python_started_at = None;
+                        this.python_cancel_flag = None;
+                        this.end_heavy_op(op_id, cx);
+                        this.last_python_output = Some(PythonEditorRunResult {
+                            ok: false,
+                            elapsed_ms: 0,
+                            summary: "沙箱线程异常退出".into(),
+                            stdout: "Python 沙箱通道意外中断".into(),
+                            created_tables: Vec::new(),
+                            exported_files: Vec::new(),
+                            charts_count: 0,
                         });
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(24))
-                            .await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.python_running = false;
-                            this.last_python_output = Some(PythonEditorRunResult {
-                                ok: false,
-                                elapsed_ms: 0,
-                                summary: "沙箱线程异常退出".into(),
-                                stdout: "Python 沙箱通道意外中断".into(),
-                                created_tables: Vec::new(),
-                                exported_files: Vec::new(),
-                                charts_count: 0,
-                            });
-                            cx.notify();
-                        });
-                        break;
-                    }
+                        cx.notify();
+                    });
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn toggle_python_line_comments(
@@ -2150,34 +2591,38 @@ impl AurryWorkspace {
                 Some(trimmed)
             },
         };
-        let res = {
-            let mut k = self.kernel.lock();
-            k.dispatch(action, "用户").and_then(|_| k.snapshot())
-        };
-        match res {
-            Ok(next_snap) => {
-                self.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
-                if let Some(ref page) = next_snap.sheet_page {
-                    let sql_copy = page.sql.clone();
-                    self.sql_editor.update(cx, |ed, cx| {
-                        ed.set_value(sql_copy, window, cx);
-                    });
+        let op_id = self.begin_heavy_op("正在应用筛选…", HeavyOpKind::Write, cx);
+        let kernel = self.kernel.clone();
+        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = kernel.dispatch_and_snapshot(action, "用户").await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_heavy_op(op_id, cx);
+                match res {
+                    Ok((next_snap, _)) => {
+                        this.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
+                        if let Some(ref page) = next_snap.sheet_page {
+                            let sql_copy = page.sql.clone();
+                            this.sql_editor.update(cx, |ed, cx| {
+                                ed.set_value(sql_copy, window, cx);
+                            });
+                        }
+                        this.snapshot = next_snap;
+                        this.open_filter_column = None;
+                        this.filter_error_msg = None;
+                        if let Some(ref prof) = this.column_profile {
+                            let cname = prof.column_name.clone();
+                            let gran = this.profile_temporal_granularity;
+                            this.request_column_profile_with_granularity(cname, gran, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.filter_error_msg = Some(format!("{}", err));
+                        cx.notify();
+                    }
                 }
-                self.snapshot = next_snap;
-                self.open_filter_column = None;
-                self.filter_error_msg = None;
-                if let Some(ref prof) = self.column_profile {
-                    let cname = prof.column_name.clone();
-                    let gran = self.profile_temporal_granularity;
-                    self.request_column_profile_with_granularity(cname, gran, cx);
-                }
-                cx.notify();
-            }
-            Err(err) => {
-                self.filter_error_msg = Some(format!("{}", err));
-                cx.notify();
-            }
-        }
+            });
+        }));
     }
 
     pub(crate) fn request_column_profile(&mut self, col_name: String, cx: &mut Context<Self>) {
@@ -2196,11 +2641,11 @@ impl AurryWorkspace {
         let target_col = col_name.clone();
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { kernel.lock().profile_column(&target_col, granularity) })
-                .await;
+        self.profile_task = Some(cx.spawn(async move |this, cx| {
+            let res = kernel
+                .call(move |k| k.profile_column(&target_col, granularity))
+                .await
+                .and_then(|r| r);
 
             let _ = this.update(cx, |this, cx| {
                 this.profile_loading_col = None;
@@ -2214,8 +2659,7 @@ impl AurryWorkspace {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// 构建实时焦点态势快照（支撑隐式视线指代：当前库/表/聚焦列/框选范围/活跃筛选排序）
@@ -2357,7 +2801,7 @@ impl AurryWorkspace {
         let delay_ms = if force { 10 } else { 360 };
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
+        self.ai_suggestions_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay_ms))
                 .await;
@@ -2371,50 +2815,40 @@ impl AurryWorkspace {
             }
 
             let rx = runtime.spawn_ai_suggestions(focus, kernel);
-            loop {
-                match rx.try_recv() {
-                    Ok(result) => {
-                        let _ = this.update(cx, |this, cx| {
-                            if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
-                                this.ai_suggestions_loading_key = None;
-                            }
-                            match result {
-                                Ok(chips) if !chips.is_empty() => {
-                                    if this.ai_suggestions_cache.len() >= 24 {
-                                        this.ai_suggestions_cache.clear();
-                                    }
-                                    this.ai_suggestions_cache.insert(key.clone(), chips);
+            match rx.await {
+                Ok(result) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
+                            this.ai_suggestions_loading_key = None;
+                        }
+                        match result {
+                            Ok(chips) if !chips.is_empty() => {
+                                if this.ai_suggestions_cache.len() >= 24 {
+                                    this.ai_suggestions_cache.clear();
                                 }
-                                Err(err) if force => {
-                                    this.show_ephemeral_toast(
-                                        format!("大模型建议刷新失败：{}", err),
-                                        cx,
-                                    );
-                                }
-                                _ => {}
+                                this.ai_suggestions_cache.insert(key.clone(), chips);
                             }
+                            Err(err) if force => {
+                                this.show_ephemeral_toast(
+                                    format!("大模型建议刷新失败：{}", err),
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
+                            this.ai_suggestions_loading_key = None;
                             cx.notify();
-                        });
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |this, cx| {
-                            if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
-                                this.ai_suggestions_loading_key = None;
-                                cx.notify();
-                            }
-                        });
-                        break;
-                    }
+                        }
+                    });
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// 将当前输入框中正在编辑的名称/端点/模型写回 `cfg` 对应槽位（内置预设或自定义接口）
@@ -2808,53 +3242,194 @@ impl AurryWorkspace {
         self.llm_test_status = None;
         cx.notify();
 
-        let rx = self
-            .agent_runtime
-            .spawn_connectivity_test(self.kernel.clone());
+        let kernel = self.kernel.clone();
+        let rx = self.agent_runtime.spawn_connectivity_test(kernel.clone());
         cx.spawn(async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(result) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.llm_testing = false;
-                            match result {
-                                Ok((msg, ms)) => {
-                                    this.llm_test_status =
-                                        Some((true, format!("{} · {} ms", msg, ms)));
-                                }
-                                Err(err) => {
-                                    this.llm_test_status = Some((false, err));
-                                }
+            match rx.await {
+                Ok(result) => {
+                    let next_snap = kernel.snapshot().await.ok();
+                    let _ = this.update(cx, |this, cx| {
+                        this.llm_testing = false;
+                        match result {
+                            Ok((msg, ms)) => {
+                                this.llm_test_status = Some((true, format!("{} · {} ms", msg, ms)));
                             }
-                            if let Ok(snap) = this.kernel.lock().snapshot() {
-                                this.snapshot = snap;
+                            Err(err) => {
+                                this.llm_test_status = Some((false, err));
                             }
-                            cx.notify();
-                        });
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(40))
-                            .await;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.llm_testing = false;
-                            cx.notify();
-                        });
-                        break;
-                    }
+                        }
+                        if let Some(snap) = next_snap {
+                            this.snapshot = snap;
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.llm_testing = false;
+                        cx.notify();
+                    });
                 }
             }
         })
         .detach();
     }
 
-    /// 开启全新星轨会话（若当前会话非空，自动归档至悬浮会话清单，零丢失）
+    fn workspace_key_and_label(kind: &WorkspaceKind) -> (String, String) {
+        match kind {
+            WorkspaceKind::InMemory => ("__memory__".to_string(), "临时工作台".to_string()),
+            WorkspaceKind::UserFile(p) => (p.to_string_lossy().into_owned(), kind.display_title()),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_persisted_agent_sessions_for_boot(
+        kernel: &KernelHandle,
+        ws_kind: &WorkspaceKind,
+    ) -> (
+        String,
+        String,
+        String,
+        Vec<AgentTurnRecord>,
+        Arc<Mutex<AgentSessionState>>,
+        Vec<AgentSessionRecord>,
+        usize,
+    ) {
+        let (def_key, def_label) = Self::workspace_key_and_label(ws_kind);
+        let saved = kernel
+            .list_agent_conversations_blocking(48)
+            .unwrap_or_default();
+
+        let mut parsed_list: Vec<AgentSessionRecord> = Vec::new();
+        let mut next_id = 1usize;
+        for rec in saved {
+            let Ok(mut turns) = serde_json::from_str::<Vec<AgentTurnRecord>>(&rec.turns_json) else {
+                continue;
+            };
+            if turns.is_empty() {
+                continue;
+            }
+            // 防呆自愈：重启后任何未确认的历史 `ask_user` 决策卡均已无活跃 oneshot 接收端，自动标为已过期，绝不误吞新对话输入！
+            for t in &mut turns {
+                t.is_streaming = false;
+                if let Some(ref mut dec) = t.pending_decision
+                    && dec.answered_choice.is_none()
+                {
+                    dec.answered_choice = Some("（会话重启前未确认）".to_string());
+                }
+            }
+            let state: AgentSessionState =
+                serde_json::from_str(&rec.brain_json).unwrap_or_default();
+            parsed_list.push(AgentSessionRecord {
+                id: next_id,
+                session_uid: rec.session_id,
+                workspace_key: rec.workspace_key,
+                workspace_label: rec.workspace_label,
+                title: rec.title,
+                updated_label: rec.updated_label,
+                turns,
+                session_state: Arc::new(Mutex::new(state)),
+            });
+            next_id += 1;
+        }
+
+        if let Some(latest) = parsed_list.first().cloned() {
+            // `list_agent_conversations` 按 updated_ts DESC 返回，UI 历史区 `.rev()` 展示，所以其余项反转后最旧在前、最新在后
+            let mut archived: Vec<AgentSessionRecord> = parsed_list.into_iter().skip(1).collect();
+            archived.reverse();
+            return (
+                latest.session_uid,
+                latest.workspace_key,
+                latest.workspace_label,
+                latest.turns,
+                latest.session_state,
+                archived,
+                next_id,
+            );
+        }
+
+        (
+            format!("sess_{}", uuid::Uuid::new_v4().simple()),
+            def_key,
+            def_label,
+            Vec::new(),
+            Arc::new(Mutex::new(AgentSessionState::new())),
+            Vec::new(),
+            1,
+        )
+    }
+
+    /// 将当前活跃沉浸式星轨对话非阻塞持久化写入 `meta.sqlite`（跨关闭/重启完整保留）
+    pub(crate) fn persist_active_agent_session(&self) {
+        if self.agent_turns.is_empty() {
+            return;
+        }
+        let title = self
+            .agent_turns
+            .first()
+            .map(|t| {
+                let s: String = t.prompt.chars().take(28).collect();
+                if t.prompt.chars().count() > 28 {
+                    format!("{}…", s)
+                } else {
+                    s
+                }
+            })
+            .unwrap_or_else(|| "星轨业务对话".to_string());
+        let updated_label = self
+            .agent_turns
+            .last()
+            .map(|t| t.timestamp_label.clone())
+            .unwrap_or_default();
+        let (cur_key, cur_label) = Self::workspace_key_and_label(&self.snapshot.workspace_kind);
+        let (ws_key, ws_label) = if cur_key != "__memory__" {
+            (cur_key, cur_label)
+        } else {
+            (
+                self.active_agent_session_ws_key.clone(),
+                self.active_agent_session_ws_label.clone(),
+            )
+        };
+        let Ok(turns_json) = serde_json::to_string(&self.agent_turns) else {
+            return;
+        };
+        let brain_json = {
+            let guard = self.agent_session_state.lock();
+            serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".to_string())
+        };
+        let rec = aurry_proto::PersistedAgentSessionRecord {
+            session_id: self.active_agent_session_uid.clone(),
+            workspace_key: ws_key,
+            workspace_label: ws_label,
+            title,
+            updated_ts: chrono::Utc::now().timestamp(),
+            updated_label,
+            turn_count: self.agent_turns.len(),
+            turns_json,
+            brain_json,
+        };
+        self.kernel.save_agent_conversation_async(rec);
+    }
+
+    /// 永久删除某条已归档的历史沉浸式星轨会话（内存清单与 `meta.sqlite` 同步清理）
+    pub(crate) fn delete_archived_agent_session(
+        &mut self,
+        target_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self.agent_sessions.iter().position(|s| s.id == target_id) {
+            let removed = self.agent_sessions.remove(pos);
+            self.kernel
+                .delete_agent_conversation_async(removed.session_uid);
+            cx.notify();
+        }
+    }
+
+    /// 开启全新星轨会话（若当前会话非空，自动归档并持久化至悬浮会话清单，零丢失）
     pub(crate) fn start_new_agent_session(&mut self, cx: &mut Context<Self>) {
         self.stop_active_agent_stream(cx);
         if !self.agent_turns.is_empty() {
+            self.persist_active_agent_session();
             let title = self
                 .agent_turns
                 .first()
@@ -2879,17 +3454,35 @@ impl AurryWorkspace {
                 &mut self.agent_session_state,
                 Arc::new(Mutex::new(AgentSessionState::new())),
             );
+            let (cur_key, cur_label) =
+                Self::workspace_key_and_label(&self.snapshot.workspace_kind);
+            let prev_uid = std::mem::replace(
+                &mut self.active_agent_session_uid,
+                format!("sess_{}", uuid::Uuid::new_v4().simple()),
+            );
+            let prev_ws_key =
+                std::mem::replace(&mut self.active_agent_session_ws_key, cur_key);
+            let prev_ws_label =
+                std::mem::replace(&mut self.active_agent_session_ws_label, cur_label);
             self.agent_sessions.push(AgentSessionRecord {
                 id: sid,
+                session_uid: prev_uid,
+                workspace_key: prev_ws_key,
+                workspace_label: prev_ws_label,
                 title,
                 updated_label,
                 turns,
                 session_state: prev_state,
             });
-            if self.agent_sessions.len() > 24 {
+            if self.agent_sessions.len() > 48 {
                 self.agent_sessions.remove(0);
             }
         } else {
+            let (cur_key, cur_label) =
+                Self::workspace_key_and_label(&self.snapshot.workspace_kind);
+            self.active_agent_session_uid = format!("sess_{}", uuid::Uuid::new_v4().simple());
+            self.active_agent_session_ws_key = cur_key;
+            self.active_agent_session_ws_label = cur_label;
             self.agent_session_state = Arc::new(Mutex::new(AgentSessionState::new()));
         }
         self.selected_agent_turn = None;
@@ -2898,7 +3491,7 @@ impl AurryWorkspace {
         self.agent_session_menu_open = false;
         self.agent_auto_follow = true;
         self.agent_scroll_show_bottom_pill = false;
-        self.show_ephemeral_toast("已开启全新星轨会话（原对话已自动保留）", cx);
+        self.show_ephemeral_toast("已开启全新星轨会话（原对话已永久保存）", cx);
         cx.notify();
     }
 
@@ -3142,169 +3735,191 @@ impl AurryWorkspace {
         }
         cx.notify();
 
-        let kernel = Arc::clone(&self.kernel);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.python_running = true;
+        self.python_started_at = Some(Instant::now());
+        self.python_cancel_flag = Some(cancel_flag.clone());
+        let op_id = self.begin_heavy_op(format!("正在运行配方 {}…", trigger), HeavyOpKind::Python, cx);
+
+        let kernel = self.kernel.clone();
         let script_bg = script.clone();
         let cfg = PythonWorkbenchConfig {
             posture: aurry_proto::SecurityPosture::TrustedIntranet,
             approval_mode: self.snapshot.settings.llm_config.tool_approval_mode,
             local_trusted_context: true,
-            timeout_secs: 45,
-            max_bridge_calls: 256,
+            timeout_secs: 0,
+            max_bridge_calls: 0,
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let k_for_py = kernel.clone();
         let _ = std::thread::Builder::new()
             .name("aurry-py-recipe-runner".into())
             .spawn(move || {
-                let res = run_workbench_script(&script_bg, kernel, cfg);
+                let res = run_workbench_script_cancellable(
+                    &script_bg,
+                    k_for_py,
+                    cfg,
+                    Some(cancel_flag),
+                );
                 let _ = tx.send(res);
             });
 
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        let _ = this.update_in(cx, |this, _window, cx| {
-                            match res {
-                                Ok(out) => {
-                                    let action_summaries: Vec<String> = out
-                                        .actions
-                                        .iter()
-                                        .map(|a| format!("[{}] {}", a.op, a.summary))
-                                        .collect();
-                                    let mut reply_lines = vec![format!(
-                                        "已完成 0 Token 本地配方 **{}**（耗时 **{}ms**，共 {} 项桥接动作）。",
-                                        trigger,
-                                        out.elapsed_ms,
-                                        out.actions.len()
-                                    )];
-                                    if !out.created_tables.is_empty() {
-                                        let tbls = out
-                                            .created_tables
-                                            .iter()
-                                            .map(|(n, r)| format!("`{}`（{}）", n, format_cn_rows(*r)))
-                                            .collect::<Vec<_>>()
-                                            .join("、");
-                                        reply_lines.push(format!("- **物化新表**：{}", tbls));
-                                    }
-                                    if !out.exported_files.is_empty() {
-                                        reply_lines.push(format!(
-                                            "- **导出交付**：{}",
-                                            out.exported_files.join("、")
-                                        ));
-                                    }
-                                    if !out.charts.is_empty() {
-                                        reply_lines.push(format!(
-                                            "- **生成图表**：{} 张（已在右侧过程面板渲染）",
-                                            out.charts.len()
-                                        ));
-                                    }
-                                    if let Some(ref sm) = out.summary_markdown {
-                                        reply_lines.push(String::new());
-                                        reply_lines.push(sm.clone());
-                                    }
-                                    if !out.stdout_log.trim().is_empty() {
-                                        reply_lines.push(format!(
-                                            "\n```text\n{}\n```",
-                                            out.stdout_log.trim()
-                                        ));
-                                    }
+        self.python_task = Some(cx.spawn_in(window, async move |this, cx| {
+            match rx.await {
+                Ok(res) => {
+                    let next_snap = if res.as_ref().is_ok_and(|o| o.snapshot_mutated) {
+                        kernel.snapshot().await.ok()
+                    } else {
+                        None
+                    };
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.python_running = false;
+                        this.python_started_at = None;
+                        this.python_cancel_flag = None;
+                        this.end_heavy_op(op_id, cx);
+                        match res {
+                        Ok(out) => {
+                            let action_summaries: Vec<String> = out
+                                .actions
+                                .iter()
+                                .map(|a| format!("[{}] {}", a.op, a.summary))
+                                .collect();
+                            let mut reply_lines = vec![format!(
+                                "已完成 0 Token 本地配方 **{}**（耗时 **{}ms**，共 {} 项桥接动作）。",
+                                trigger,
+                                out.elapsed_ms,
+                                out.actions.len()
+                            )];
+                            if !out.created_tables.is_empty() {
+                                let tbls = out
+                                    .created_tables
+                                    .iter()
+                                    .map(|(n, r)| format!("`{}`（{}）", n, format_cn_rows(*r)))
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                reply_lines.push(format!("- **物化新表**：{}", tbls));
+                            }
+                            if !out.exported_files.is_empty() {
+                                reply_lines.push(format!(
+                                    "- **导出交付**：{}",
+                                    out.exported_files.join("、")
+                                ));
+                            }
+                            if !out.charts.is_empty() {
+                                reply_lines.push(format!(
+                                    "- **生成图表**：{} 张（已在右侧过程面板渲染）",
+                                    out.charts.len()
+                                ));
+                            }
+                            if let Some(ref sm) = out.summary_markdown {
+                                reply_lines.push(String::new());
+                                reply_lines.push(sm.clone());
+                            }
+                            if !out.stdout_log.trim().is_empty() {
+                                reply_lines.push(format!(
+                                    "\n```text\n{}\n```",
+                                    out.stdout_log.trim()
+                                ));
+                            }
 
-                                    let art = AgentArtifact::PythonWorkbenchResult {
-                                        title: trigger.clone(),
-                                        script: script.clone(),
-                                        action_summaries,
-                                        created_tables: out.created_tables,
-                                        exported_files: out.exported_files,
-                                        headers: out.preview_headers,
-                                        sample_rows: out.preview_rows,
-                                        total_rows: out.preview_total_rows,
-                                        stdout_log: out.stdout_log,
-                                        tainted_secret_columns: out.tainted_secret_columns,
-                                        elapsed_ms: out.elapsed_ms,
-                                    };
-                                    let last_chart = out.charts.last().cloned();
-                                    if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                                        t.is_streaming = false;
-                                        t.response = reply_lines.join("\n");
-                                        t.traces = vec![AgentStepTrace::done_tool(
-                                            format!("0 Token 配方 · {}", trigger),
-                                            format!("{} 项动作 · {}ms", out.actions.len(), out.elapsed_ms),
-                                            aurry_proto::ToolRiskLevel::L1Reversible,
-                                            out.elapsed_ms,
-                                        )];
-                                        if let Some(st) = t.execution_steps.first_mut() {
-                                            st.is_running = false;
-                                            st.ok = true;
-                                            st.elapsed_ms = Some(out.elapsed_ms);
-                                            st.detail = format!(
-                                                "0 Token 复跑成功 · {} 项动作",
-                                                out.actions.len()
-                                            );
-                                            st.artifact = Some(art.clone());
-                                            st.charts = out.charts;
-                                        }
-                                        t.artifact = Some(art);
-                                        t.chart = last_chart;
-                                        t.pending_l2 = out.pending_l2_approval;
-                                    }
-                                    this.agent_right_tab = AgentRightTab::Artifacts;
-                                    if out.snapshot_mutated {
-                                        let snap_res = { this.kernel.lock().snapshot() };
-                                        if let Ok(snap) = snap_res {
-                                            *this.completion_items_shared.lock() =
-                                                snap.completions.clone();
-                                            this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
-                                            this.snapshot = snap;
-                                        }
-                                    }
-                                    this.show_ephemeral_toast(
-                                        format!("0 Token 配方 {} 复跑完成（{}ms）", trigger, out.elapsed_ms),
-                                        cx,
+                            let art = AgentArtifact::PythonWorkbenchResult {
+                                title: trigger.clone(),
+                                script: script.clone(),
+                                action_summaries,
+                                created_tables: out.created_tables,
+                                exported_files: out.exported_files,
+                                headers: out.preview_headers,
+                                sample_rows: out.preview_rows,
+                                total_rows: out.preview_total_rows,
+                                stdout_log: out.stdout_log,
+                                tainted_secret_columns: out.tainted_secret_columns,
+                                elapsed_ms: out.elapsed_ms,
+                            };
+                            let last_chart = out.charts.last().cloned();
+                            if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                t.is_streaming = false;
+                                t.response = reply_lines.join("\n");
+                                t.traces = vec![AgentStepTrace::done_tool(
+                                    format!("0 Token 配方 · {}", trigger),
+                                    format!("{} 项动作 · {}ms", out.actions.len(), out.elapsed_ms),
+                                    aurry_proto::ToolRiskLevel::L1Reversible,
+                                    out.elapsed_ms,
+                                )];
+                                if let Some(st) = t.execution_steps.first_mut() {
+                                    st.is_running = false;
+                                    st.ok = true;
+                                    st.elapsed_ms = Some(out.elapsed_ms);
+                                    st.detail = format!(
+                                        "0 Token 复跑成功 · {} 项动作",
+                                        out.actions.len()
                                     );
+                                    st.artifact = Some(art.clone());
+                                    st.charts = out.charts;
                                 }
-                                Err(e) => {
-                                    let msg = format!("{}", e);
-                                    if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                                        t.is_streaming = false;
-                                        t.error = Some(msg.clone());
-                                        t.response = format!("配方 **{}** 本地复跑出错：{}", trigger, msg);
-                                        t.traces = vec![AgentStepTrace::error(
-                                            format!("0 Token 配方 · {}", trigger),
-                                            msg.clone(),
-                                        )];
-                                        if let Some(st) = t.execution_steps.first_mut() {
-                                            st.is_running = false;
-                                            st.ok = false;
-                                            st.detail = msg;
-                                        }
-                                    }
+                                t.artifact = Some(art);
+                                t.chart = last_chart;
+                                t.pending_l2 = out.pending_l2_approval;
+                            }
+                            this.agent_right_tab = AgentRightTab::Artifacts;
+                            if let Some(snap) = next_snap {
+                                *this.completion_items_shared.lock() = snap.completions.clone();
+                                this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
+                                this.snapshot = snap;
+                            }
+                            this.show_ephemeral_toast(
+                                format!("0 Token 配方 {} 复跑完成（{}ms）", trigger, out.elapsed_ms),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = format!("{}", e);
+                            if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                                t.is_streaming = false;
+                                t.error = Some(msg.clone());
+                                t.response = format!("配方 **{}** 本地复跑出错：{}", trigger, msg);
+                                t.traces = vec![AgentStepTrace::error(
+                                    format!("0 Token 配方 · {}", trigger),
+                                    msg.clone(),
+                                )];
+                                if let Some(st) = t.execution_steps.first_mut() {
+                                    st.is_running = false;
+                                    st.ok = false;
+                                    st.detail = msg;
                                 }
                             }
-                            cx.notify();
-                        });
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(24))
-                            .await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                        this.persist_active_agent_session();
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.python_running = false;
+                        this.python_started_at = None;
+                        this.python_cancel_flag = None;
+                        this.end_heavy_op(op_id, cx);
+                        if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                            t.is_streaming = false;
+                            t.error = Some("Python 沙箱通道意外中断".into());
+                        }
+                        cx.notify();
+                    });
                 }
             }
-        })
-        .detach();
+        }));
     }
 
-    /// 无损切换至悬浮会话清单中的指定历史星轨
+    /// 无损切换至悬浮会话清单中的指定历史星轨（同步持久化切换前会话）
     pub(crate) fn switch_to_agent_session(&mut self, target_id: usize, cx: &mut Context<Self>) {
         self.stop_active_agent_stream(cx);
         let Some(pos) = self.agent_sessions.iter().position(|s| s.id == target_id) else {
             return;
         };
         let target = self.agent_sessions.remove(pos);
-        // 把当前正在进行的非空会话归档回历史列表，实现双向无缝来回切
+        // 把当前正在进行的非空会话归档回历史列表并落盘，实现双向无缝来回切
         if !self.agent_turns.is_empty() {
+            self.persist_active_agent_session();
             let title = self
                 .agent_turns
                 .first()
@@ -3329,14 +3944,28 @@ impl AurryWorkspace {
                 &mut self.agent_session_state,
                 target.session_state.clone(),
             );
+            let prev_uid =
+                std::mem::replace(&mut self.active_agent_session_uid, target.session_uid);
+            let prev_ws_key =
+                std::mem::replace(&mut self.active_agent_session_ws_key, target.workspace_key);
+            let prev_ws_label = std::mem::replace(
+                &mut self.active_agent_session_ws_label,
+                target.workspace_label,
+            );
             self.agent_sessions.push(AgentSessionRecord {
                 id: sid,
+                session_uid: prev_uid,
+                workspace_key: prev_ws_key,
+                workspace_label: prev_ws_label,
                 title,
                 updated_label,
                 turns: prev_turns,
                 session_state: prev_state,
             });
         } else {
+            self.active_agent_session_uid = target.session_uid;
+            self.active_agent_session_ws_key = target.workspace_key;
+            self.active_agent_session_ws_label = target.workspace_label;
             self.agent_session_state = target.session_state;
         }
         self.agent_turns = target.turns;
@@ -3347,6 +3976,7 @@ impl AurryWorkspace {
         self.agent_auto_follow = true;
         self.agent_scroll_show_bottom_pill = false;
         self.agent_scroll_handle.scroll_to_bottom();
+        self.persist_active_agent_session();
         cx.notify();
     }
 
@@ -3365,23 +3995,35 @@ impl AurryWorkspace {
             if let Some(tx) = dec.reply_tx.lock().take() {
                 let _ = tx.send(choice);
             }
+            self.persist_active_agent_session();
             cx.notify();
         }
     }
 
-    /// 随时毫秒级中止正在流式输出的 Agent 推理（同步打断 DuckDB Agent 读通道查询）
+    /// 随时毫秒级中止正在流式输出的 Agent 推理（同步打断 `agent_conn` 以及 Agent 占用的 `write_conn`，持久化已生成内容）
     pub(crate) fn stop_active_agent_stream(&mut self, cx: &mut Context<Self>) {
+        self.agent_task = None;
+        self.agent_stream_ticker_task = None;
+        self.agent_turn_started_at = None;
         if let Some(flag) = self.agent_streaming_cancel.take() {
             flag.store(true, Ordering::Relaxed);
-            self.read_pool.load().interrupt_agent();
+            self.kernel.interrupt_agent();
+            if self.kernel.is_agent_write_active() {
+                self.kernel.interrupt_write();
+            }
         }
+        let mut stopped_any = false;
         if let Some(last) = self.agent_turns.last_mut()
             && last.is_streaming
         {
             last.is_streaming = false;
+            stopped_any = true;
             if last.response.trim().is_empty() {
                 last.response = "已按要求中止本轮生成。".into();
             }
+        }
+        if stopped_any {
+            self.persist_active_agent_session();
         }
         cx.notify();
     }
@@ -3439,30 +4081,45 @@ impl AurryWorkspace {
             self.agent_floating_bubble_open = true;
         }
 
-        let (rx, cancel) = self.agent_runtime.spawn_agent_turn(
+        let (mut rx, cancel) = self.agent_runtime.spawn_agent_turn(
             prompt,
             focus,
             self.agent_session_state.clone(),
             self.kernel.clone(),
         );
         self.agent_streaming_cancel = Some(cancel);
+        self.agent_turn_started_at = Some(Instant::now());
+        // 轻量 1s 计时器：仅在流式推理/深度思考期间活跃，让慢思考模型（如 gpt-5 / o3）实时显示秒表，绝不让用户误判卡死
+        self.agent_stream_ticker_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let running = this.agent_streaming_cancel.is_some();
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        }));
         cx.notify();
 
         let kernel_for_snap = self.kernel.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let mut batch = Vec::new();
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(ev) => batch.push(ev),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
+        self.agent_task = Some(cx.spawn_in(window, async move |this, cx| {
+            // 统一并发宪章：使用 tokio::sync::mpsc 事件驱动 `.await`（0 空转轮询），并在收到首条事件后合批排空
+            while let Some(first_ev) = rx.recv().await {
+                let mut batch = vec![first_ev];
+                while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
                 }
+                let disconnected = false;
 
                 if !batch.is_empty() {
                     let mut finished_turn = false;
@@ -3813,46 +4470,48 @@ impl AurryWorkspace {
                         cx.notify();
                     });
 
-                    // v4.5 零阻塞：将快照拉取移至后台线程，绝不在沉浸对话流式帧内阻塞 UI 主线程
+                    // 统一并发宪章：快照刷新放入独立结构化槽位 `agent_snap_refresh_task`，
+                    // 绝不在 `rx.recv().await` 流式吐字主循环内串行 `.await`，确保工具刚执行完下一批正文零阻塞吐字！
                     if refresh_snap_async {
-                        let k_bg = kernel_for_snap.clone();
-                        let snap_res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let k = k_bg.lock();
-                                let snap = k.snapshot()?;
-                                let pool = k.read_pool();
-                                Ok::<_, anyhow::Error>((snap, pool))
-                            })
-                            .await;
-                        if let Ok((mut snap, next_pool)) = snap_res {
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                this.read_pool = next_pool;
-                                let stay_in_agent = this.snapshot.stage == SpatialStage::AgentSpace;
-                                if stay_in_agent && snap.pending_mutation.is_none() {
-                                    snap.stage = SpatialStage::AgentSpace;
-                                }
-                                if matches!(
-                                    snap.stage,
-                                    SpatialStage::Folio
-                                        | SpatialStage::Sheet
-                                        | SpatialStage::ImportStaging
-                                ) {
-                                    this.base_stage = snap.stage.clone();
-                                }
-                                Self::sync_gpui_theme(&snap.settings, cx);
-                                *this.completion_items_shared.lock() = snap.completions.clone();
-                                this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
-                                if let Some(ref page) = snap.sheet_page {
-                                    let sql_copy = page.sql.clone();
-                                    this.sql_editor.update(cx, |ed, cx| {
-                                        ed.set_value(sql_copy, window, cx);
-                                    });
-                                }
-                                this.snapshot = snap;
-                                cx.notify();
-                            });
-                        }
+                        let k_snap = kernel_for_snap.clone();
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.agent_snap_refresh_task = Some(cx.spawn_in(
+                                window,
+                                async move |this, cx| {
+                                    if let Ok(mut snap) = k_snap.snapshot().await {
+                                        let _ = this.update_in(cx, |this, window, cx| {
+                                            let cur_stage = this.snapshot.stage.clone();
+                                            if snap.pending_mutation.is_none() {
+                                                snap.stage = cur_stage;
+                                            }
+                                            if matches!(
+                                                snap.stage,
+                                                SpatialStage::Folio
+                                                    | SpatialStage::Sheet
+                                                    | SpatialStage::ImportStaging
+                                            ) {
+                                                this.base_stage = snap.stage.clone();
+                                            }
+                                            Self::sync_gpui_theme(&snap.settings, cx);
+                                            *this.completion_items_shared.lock() =
+                                                snap.completions.clone();
+                                            this.reset_sheet_viewport(
+                                                snap.sheet_page.as_ref(),
+                                                cx,
+                                            );
+                                            if let Some(ref page) = snap.sheet_page {
+                                                let sql_copy = page.sql.clone();
+                                                this.sql_editor.update(cx, |ed, cx| {
+                                                    ed.set_value(sql_copy, window, cx);
+                                                });
+                                            }
+                                            this.snapshot = snap;
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            ));
+                        });
                     }
 
                     if finished_turn {
@@ -3861,13 +4520,6 @@ impl AurryWorkspace {
                 }
 
                 if disconnected {
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        this.agent_streaming_cancel = None;
-                        if let Some(t) = this.agent_turns.get_mut(turn_idx) {
-                            t.is_streaming = false;
-                        }
-                        cx.notify();
-                    });
                     break;
                 }
 
@@ -3876,8 +4528,232 @@ impl AurryWorkspace {
                     .timer(Duration::from_millis(75))
                     .await;
             }
-        })
-        .detach();
+
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.agent_streaming_cancel = None;
+                this.agent_stream_ticker_task = None;
+                this.agent_turn_started_at = None;
+                if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                    t.is_streaming = false;
+                }
+                this.persist_active_agent_session();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 在智能输入框直接输入 SQL / 统计摘要时的单任务异步快路（零双次 apply_action 互杀、正确核销顶栏计时器、等待真实结果后再写入对话卡）
+    fn execute_omni_sql_async(
+        &mut self,
+        sql: String,
+        summary_tag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stay_in_agent = self.snapshot.stage == SpatialStage::AgentSpace;
+        let heavy_label = if sql.trim_start().to_ascii_uppercase().starts_with("CREATE ") {
+            "正在物化建表…"
+        } else {
+            "正在执行 SQL…"
+        };
+        let op_id = self.begin_heavy_op(heavy_label, HeavyOpKind::Write, cx);
+
+        let turn_id = self.agent_turns.len() + 1;
+        let turn_idx = self.agent_turns.len();
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (clock_lbl, _) = format_audit_timestamp(now_sec);
+        let focused_tbl_lbl = self
+            .snapshot
+            .focused_table
+            .as_ref()
+            .map(|t| t.name.clone());
+
+        self.agent_turns.push(AgentTurnRecord {
+            id: turn_id,
+            prompt: sql.clone(),
+            timestamp_label: clock_lbl,
+            focused_table_label: focused_tbl_lbl,
+            thinking: String::new(),
+            response: String::new(),
+            is_streaming: true,
+            error: None,
+            traces: vec![AgentStepTrace::running("本地 SQL 执行", "DuckDB 执行中…")],
+            execution_steps: Vec::new(),
+            artifact: None,
+            chart: None,
+            context_lens: None,
+            airlock_diff: None,
+            tweaks: Vec::new(),
+            pending_l2: None,
+            pending_decision: None,
+            airlock_badge: None,
+        });
+        self.selected_agent_turn = Some(turn_idx);
+        self.agent_auto_follow = true;
+        self.agent_scroll_show_bottom_pill = false;
+        self.agent_scroll_handle.scroll_to_bottom();
+        cx.notify();
+
+        let kernel = self.kernel.clone();
+        let sql_run = sql.clone();
+        self.action_seq = self.action_seq.wrapping_add(1);
+        let seq = self.action_seq;
+        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = kernel
+                .call(move |k| {
+                    k.dispatch(
+                        WorkbenchAction::ExecuteSheetSql {
+                            sql: sql_run,
+                            summary_tag,
+                        },
+                        "智能助手",
+                    )?;
+                    let mut snap = k.snapshot()?;
+                    if stay_in_agent && snap.pending_mutation.is_none() {
+                        let _ = k.dispatch(
+                            WorkbenchAction::SwitchStage(SpatialStage::AgentSpace),
+                            "智能助手",
+                        );
+                        snap.stage = SpatialStage::AgentSpace;
+                    }
+                    Ok::<_, anyhow::Error>(snap)
+                })
+                .await
+                .and_then(|r| r);
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_heavy_op(op_id, cx);
+                match res {
+                    Ok(snap) => {
+                        let mut traces = Vec::new();
+                        let mut artifact = None;
+                        let mut pending_l2 = None;
+                        let reply: String;
+                        if let Some(ref mp) = snap.pending_mutation {
+                            traces.push(AgentStepTrace::done(
+                                "L2 护栏预演",
+                                format!("{} 行变更待审阅", mp.affected_rows),
+                            ));
+                            pending_l2 = Some((
+                                mp.target_table.name.clone(),
+                                "原地数据变更预演".into(),
+                                mp.affected_rows,
+                            ));
+                            artifact = Some(AgentArtifact::SqlResult {
+                                sql: sql.clone(),
+                                headers: mp.columns.iter().map(|c| c.name.clone()).collect(),
+                                sample_rows: Vec::new(),
+                                total_rows: mp.affected_rows,
+                                elapsed_ms: mp.elapsed_ms,
+                            });
+                            reply = format!(
+                                "已拦截修改并生成 {} 行差异预演，请核对后决定是否生效。",
+                                mp.affected_rows
+                            );
+                        } else if let Some(ref p) = snap.sheet_page {
+                            traces.push(AgentStepTrace::done(
+                                "执行完成",
+                                format!("{} · {} 毫秒", format_cn_rows(p.total_rows), p.elapsed_ms),
+                            ));
+                            let sample_rows: Vec<Vec<String>> = p
+                                .rows
+                                .iter()
+                                .take(8)
+                                .map(|r| {
+                                    r.iter()
+                                        .take(6)
+                                        .map(|c| c.clone().unwrap_or_else(|| "空".into()))
+                                        .collect()
+                                })
+                                .collect();
+                            artifact = Some(AgentArtifact::SqlResult {
+                                sql: sql.clone(),
+                                headers: p.columns.iter().take(6).map(|c| c.name.clone()).collect(),
+                                sample_rows,
+                                total_rows: p.total_rows,
+                                elapsed_ms: p.elapsed_ms,
+                            });
+                            reply = format!(
+                                "查询完成，共 {}（耗时 {} 毫秒）。",
+                                format_cn_rows(p.total_rows),
+                                p.elapsed_ms
+                            );
+                        } else {
+                            traces.push(AgentStepTrace::done("执行完成", "语句已生效"));
+                            reply = "SQL 语句已执行完成。".into();
+                        }
+
+                        let chart = artifact.as_ref().and_then(|a| match a {
+                            AgentArtifact::SqlResult {
+                                headers,
+                                sample_rows,
+                                ..
+                            } => infer_chart_spec_from_table("查询结果可视化", headers, sample_rows),
+                            _ => None,
+                        });
+                        if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                            t.is_streaming = false;
+                            t.response = reply.clone();
+                            t.traces = traces;
+                            t.pending_l2 = pending_l2;
+                            if let Some(ref art) = artifact {
+                                let elapsed_ms = match art {
+                                    AgentArtifact::SqlResult { elapsed_ms, .. } => Some(*elapsed_ms),
+                                    _ => None,
+                                };
+                                t.execution_steps = vec![AgentExecutionStep {
+                                    step_no: 1,
+                                    tool_name: "execute_sql".into(),
+                                    label: "本地 SQL 极速执行".into(),
+                                    risk: aurry_proto::ToolRiskLevel::L0ReadOnly,
+                                    ok: true,
+                                    is_running: false,
+                                    detail: reply.clone(),
+                                    elapsed_ms,
+                                    input_code: Some(sql.clone()),
+                                    artifact: Some(art.clone()),
+                                    charts: chart.clone().into_iter().collect(),
+                                }];
+                            }
+                            t.artifact = artifact;
+                            t.chart = chart;
+                        }
+                        if this.action_seq == seq {
+                            this.finish_apply_action(
+                                Ok(snap),
+                                true,
+                                true,
+                                false,
+                                false,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
+                        if !stay_in_agent {
+                            this.show_ephemeral_toast(reply, cx);
+                        }
+                        this.persist_active_agent_session();
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        let msg = format!("{}", e);
+                        if let Some(t) = this.agent_turns.get_mut(turn_idx) {
+                            t.is_streaming = false;
+                            t.error = Some(msg.clone());
+                            t.response = format!("SQL 执行失败：{}", msg);
+                            t.traces = vec![AgentStepTrace::error("执行失败", msg.clone())];
+                        }
+                        this.show_ephemeral_toast(format!("SQL 执行失败：{}", msg), cx);
+                        this.persist_active_agent_session();
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     pub(crate) fn handle_omni_submit(
@@ -3891,16 +4767,16 @@ impl AurryWorkspace {
             return;
         }
 
-        // 若当前存在待用户确认的 `ask_user` 问询卡，用户在智能对话框直接键入内容并回车即视为自定义答复，原地唤醒 Agent！
+        // 若当前存在真实活跃的 `ask_user` 问询卡（reply_tx 仍存活），用户在智能对话框直接键入内容并回车即视为自定义答复，原地唤醒 Agent！
         if let Some((pending_idx, _)) = self
             .agent_turns
             .iter()
             .enumerate()
             .rev()
             .find(|(_, t)| {
-                t.pending_decision
-                    .as_ref()
-                    .is_some_and(|d| d.answered_choice.is_none())
+                t.pending_decision.as_ref().is_some_and(|d| {
+                    d.answered_choice.is_none() && d.reply_tx.lock().is_some()
+                })
             })
         {
             self.answer_pending_user_decision(pending_idx, trimmed_in.to_string(), cx);
@@ -3945,9 +4821,9 @@ impl AurryWorkspace {
 
         let lower = input.to_ascii_lowercase();
         let mut traces: Vec<AgentStepTrace> = Vec::new();
-        let mut artifact: Option<AgentArtifact> = None;
+        let artifact: Option<AgentArtifact> = None;
         let mut tweaks: Vec<InlineTweakSpan> = Vec::new();
-        let mut pending_l2: Option<(String, String, u64)> = None;
+        let pending_l2: Option<(String, String, u64)> = None;
         let reply: String;
 
         // 1. 10ms 零延迟本地快路（确定性高频指令，不浪费云端往返）
@@ -4031,120 +4907,20 @@ impl AurryWorkspace {
         .iter()
         .any(|kw| lower.starts_with(kw))
         {
-            let stay_in_agent = self.snapshot.stage == SpatialStage::AgentSpace;
-            self.apply_action(
-                WorkbenchAction::ExecuteSheetSql {
-                    sql: input.to_string(),
-                    summary_tag: Some("智能查询".into()),
-                },
-                "智能助手",
-                window,
-                cx,
-            );
-            if stay_in_agent && self.snapshot.pending_mutation.is_none() {
-                self.apply_action(
-                    WorkbenchAction::SwitchStage(SpatialStage::AgentSpace),
-                    "智能助手",
-                    window,
-                    cx,
-                );
-            }
-            if let Some(ref mp) = self.snapshot.pending_mutation {
-                traces.push(AgentStepTrace::done(
-                    "L2 护栏预演",
-                    format!("{} 行变更待审阅", mp.affected_rows),
-                ));
-                pending_l2 = Some((
-                    mp.target_table.name.clone(),
-                    "原地数据变更预演".into(),
-                    mp.affected_rows,
-                ));
-                artifact = Some(AgentArtifact::SqlResult {
-                    sql: input.to_string(),
-                    headers: mp.columns.iter().map(|c| c.name.clone()).collect(),
-                    sample_rows: Vec::new(),
-                    total_rows: mp.affected_rows,
-                    elapsed_ms: mp.elapsed_ms,
-                });
-                reply = format!("已拦截修改并生成 {} 行差异预演，请核对后决定是否生效。", mp.affected_rows);
-            } else if let Some(ref p) = self.snapshot.sheet_page {
-                traces.push(AgentStepTrace::done(
-                    "执行完成",
-                    format!("{} · {} 毫秒", format_cn_rows(p.total_rows), p.elapsed_ms),
-                ));
-                let sample_rows: Vec<Vec<String>> = p
-                    .rows
-                    .iter()
-                    .take(8)
-                    .map(|r| {
-                        r.iter()
-                            .take(6)
-                            .map(|c| c.clone().unwrap_or_else(|| "空".into()))
-                            .collect()
-                    })
-                    .collect();
-                artifact = Some(AgentArtifact::SqlResult {
-                    sql: input.to_string(),
-                    headers: p.columns.iter().take(6).map(|c| c.name.clone()).collect(),
-                    sample_rows,
-                    total_rows: p.total_rows,
-                    elapsed_ms: p.elapsed_ms,
-                });
-                reply = format!(
-                    "查询完成，共 {}（耗时 {} 毫秒）。",
-                    format_cn_rows(p.total_rows),
-                    p.elapsed_ms
-                );
-            } else {
-                traces.push(AgentStepTrace::error("执行失败", "异常信息已写入内部遥测"));
-                reply = "SQL 执行遇到错误，已记录完整上下文，可直接吩咐搭档诊断修复。".into();
-            }
+            // 单次原子异步执行 SQL（不再连调两次 apply_action 互杀槽位，同时等待真实执行结果再落入对话卡）
+            self.execute_omni_sql_async(input.to_string(), Some("智能查询".into()), window, cx);
+            return;
         } else if let Some(tbl) = self.snapshot.focused_table.clone()
             && input == "生成统计摘要"
         {
-            let stay_in_agent = self.snapshot.stage == SpatialStage::AgentSpace;
             let sql = format!("SUMMARIZE SELECT * FROM {}", tbl.qualified_sql());
-            self.apply_action(
-                WorkbenchAction::ExecuteSheetSql {
-                    sql: sql.clone(),
-                    summary_tag: Some(format!("{} 统计摘要", tbl.name)),
-                },
-                "智能助手",
+            self.execute_omni_sql_async(
+                sql,
+                Some(format!("{} 统计摘要", tbl.name)),
                 window,
                 cx,
             );
-            if stay_in_agent {
-                self.apply_action(
-                    WorkbenchAction::SwitchStage(SpatialStage::AgentSpace),
-                    "智能助手",
-                    window,
-                    cx,
-                );
-            }
-            if let Some(ref p) = self.snapshot.sheet_page {
-                traces.push(AgentStepTrace::done(
-                    "统计摘要",
-                    format!("{} 列 · {} 毫秒", p.columns.len(), p.elapsed_ms),
-                ));
-                artifact = Some(AgentArtifact::SqlResult {
-                    sql,
-                    headers: p.columns.iter().take(6).map(|c| c.name.clone()).collect(),
-                    sample_rows: p
-                        .rows
-                        .iter()
-                        .take(8)
-                        .map(|r| {
-                            r.iter()
-                                .take(6)
-                                .map(|c| c.clone().unwrap_or_else(|| "空".into()))
-                                .collect()
-                        })
-                        .collect(),
-                    total_rows: p.total_rows,
-                    elapsed_ms: p.elapsed_ms,
-                });
-            }
-            reply = format!("已生成「{}」全字段统计摘要。", tbl.name);
+            return;
         } else if input.chars().count() <= 18
             && let Some(tbl) = self.snapshot.focused_table.clone()
             && let Some(col) = self.snapshot.sheet_page.as_ref().and_then(|p| {
@@ -4325,6 +5101,7 @@ impl AurryWorkspace {
         };
         self.agent_turns.push(turn);
         self.selected_agent_turn = Some(self.agent_turns.len() - 1);
+        self.persist_active_agent_session();
         if has_art {
             self.agent_right_tab = AgentRightTab::Artifacts;
         }
@@ -4438,25 +5215,81 @@ impl AurryWorkspace {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("挂载只读参考数据库".into()),
+            multiple: true,
+            prompt: Some("选择一个或多个协同数据库（.duckdb / .sqlite）".into()),
         });
-        cx.spawn_in(window, async move |this, cx| {
+        let kernel = self.kernel.clone();
+        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
+                && !paths.is_empty()
             {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.apply_action(
-                        WorkbenchAction::AttachExternalDatabase { path, alias: None },
-                        "用户",
-                        window,
-                        cx,
-                    );
-                    this.show_ephemeral_toast("已以只读模式挂载外部参考库", cx);
+                let res = kernel
+                    .call(move |k| {
+                        let mut mounted = 0usize;
+                        let mut first_err: Option<String> = None;
+                        for path in paths {
+                            match k.dispatch(
+                                WorkbenchAction::AttachExternalDatabase {
+                                    path,
+                                    alias: None,
+                                    read_only: true,
+                                },
+                                "用户",
+                            ) {
+                                Ok(()) => mounted += 1,
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if mounted == 0
+                            && let Some(err) = first_err
+                        {
+                            anyhow::bail!("{}", err);
+                        }
+                        let snap = k.snapshot()?;
+                        Ok::<_, anyhow::Error>((snap, mounted, first_err))
+                    })
+                    .await
+                    .and_then(|inner| inner);
+
+                let _ = this.update_in(cx, |this, window, cx| match res {
+                    Ok((snap, mounted, partial_err)) => {
+                        this.finish_apply_action(
+                            Ok(snap),
+                            false,
+                            false,
+                            true,
+                            false,
+                            true,
+                            window,
+                            cx,
+                        );
+                        if let Some(err) = partial_err {
+                            this.show_ephemeral_toast(
+                                format!("已挂载 {} 个协同库（部分跳过：{}）", mounted, err),
+                                cx,
+                            );
+                        } else if mounted == 1 {
+                            this.show_ephemeral_toast(
+                                "已挂载协同数据库（默认只读，可在左上角菜单一键切换读写）",
+                                cx,
+                            );
+                        } else {
+                            this.show_ephemeral_toast(
+                                format!("已批量挂载 {} 个协同数据库", mounted),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        this.show_ephemeral_toast(format!("挂载失败：{}", e), cx);
+                    }
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     /// M3：唤起系统原生异步文件/目录选择器导入表格文件（零 rfd 崩溃风险）
@@ -4508,65 +5341,64 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.show_ephemeral_toast("正在解析表格文件并做智能体检…", cx);
+        let op_id = self.begin_heavy_op("正在解析导入文件…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = kernel.lock();
-                    guard.dispatch(WorkbenchAction::StageImportFiles { paths }, "用户")?;
-                    guard.snapshot()
-                })
+        self.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = kernel
+                .dispatch_and_snapshot(WorkbenchAction::StageImportFiles { paths }, "用户")
                 .await;
 
-            let _ = this.update_in(cx, |this, window, cx| match res {
-                Ok(snap) => {
-                    let table_cnt = snap
-                        .import_session
-                        .as_ref()
-                        .map(|s| s.tables.len())
-                        .unwrap_or(0);
-                    let locked_cnt = snap
-                        .import_session
-                        .as_ref()
-                        .map(|s| s.locked_files.len())
-                        .unwrap_or(0);
-                    if matches!(
-                        snap.stage,
-                        SpatialStage::Folio | SpatialStage::Sheet | SpatialStage::ImportStaging
-                    ) {
-                        this.base_stage = snap.stage.clone();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.end_heavy_op(op_id, cx);
+                match res {
+                    Ok((snap, _pool)) => {
+                        let table_cnt = snap
+                            .import_session
+                            .as_ref()
+                            .map(|s| s.tables.len())
+                            .unwrap_or(0);
+                        let locked_cnt = snap
+                            .import_session
+                            .as_ref()
+                            .map(|s| s.locked_files.len())
+                            .unwrap_or(0);
+                        if matches!(
+                            snap.stage,
+                            SpatialStage::Folio | SpatialStage::Sheet | SpatialStage::ImportStaging
+                        ) {
+                            this.base_stage = snap.stage.clone();
+                        }
+                        this.snapshot = snap;
+                        this.db_menu_open = false;
+                        this.export_popover_open = false;
+                        this.folio_export_popover_open = false;
+                        this.import_schema_popover_open = false;
+                        this.sync_import_inputs_from_snapshot(window, cx);
+                        if locked_cnt > 0 && table_cnt == 0 {
+                            this.show_ephemeral_toast(
+                                format!("检测到 {} 个加密表格，请输入打开口令", locked_cnt),
+                                cx,
+                            );
+                        } else if table_cnt == 1 && locked_cnt == 0 {
+                            this.show_ephemeral_toast("解析完成，可直接核对表名并点击「确认入库」", cx);
+                        } else {
+                            this.show_ephemeral_toast(
+                                format!("已识别 {} 张待入库数据表", table_cnt),
+                                cx,
+                            );
+                        }
+                        cx.notify();
                     }
-                    this.snapshot = snap;
-                    this.db_menu_open = false;
-                    this.export_popover_open = false;
-                    this.folio_export_popover_open = false;
-                    this.import_schema_popover_open = false;
-                    this.sync_import_inputs_from_snapshot(window, cx);
-                    if locked_cnt > 0 && table_cnt == 0 {
-                        this.show_ephemeral_toast(
-                            format!("检测到 {} 个加密表格，请输入打开口令", locked_cnt),
-                            cx,
-                        );
-                    } else if table_cnt == 1 && locked_cnt == 0 {
-                        this.show_ephemeral_toast("解析完成，可直接核对表名并点击「确认入库」", cx);
-                    } else {
-                        this.show_ephemeral_toast(
-                            format!("已识别 {} 张待入库数据表", table_cnt),
-                            cx,
-                        );
+                    Err(err) => {
+                        this.show_ephemeral_toast(format!("导入解析受阻：{}", err), cx);
                     }
-                    cx.notify();
-                }
-                Err(err) => {
-                    this.show_ephemeral_toast(format!("导入解析受阻：{}", err), cx);
                 }
             });
-        })
-        .detach();
+        }));
     }
 
-    /// M3：唤起系统原生保存框，后台无损导出当前查询/单表结果（支持 XLSX / CSV / Parquet / JSON）
+    /// M3：唤起系统原生保存框，通过独立零写锁 `export_conn` 单遍流式导出当前查询/单表结果
+    /// （支持 CSV/Parquet/JSON 原生 COPY 及 constant_memory XLSX，随时可点顶栏「停止」秒级中断）
     pub(crate) fn pick_and_export_query(
         &mut self,
         sql: String,
@@ -4585,15 +5417,19 @@ impl AurryWorkspace {
         let suggested = format!("{}.{}", default_stem, format.extension());
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         let kernel = self.kernel.clone();
+        let focused_table = self.snapshot.focused_table.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.export_task = Some(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut target_path))) = rx.await {
                 if target_path.extension().is_none() {
                     target_path.set_extension(format.extension());
                 }
+                let mut op_id_opt = None;
                 let _ = this.update_in(cx, |this, _, cx| {
+                    let label = format!("正在导出 {}…", format.short_name());
+                    op_id_opt = Some(this.begin_heavy_op(label, HeavyOpKind::Export, cx));
                     this.show_ephemeral_toast(
-                        format!("正在导出 {}…", format.label_cn()),
+                        format!("正在流式导出 {}…（可随时点击右上角「停止」）", format.label_cn()),
                         cx,
                     );
                 });
@@ -4608,52 +5444,62 @@ impl AurryWorkspace {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut guard = kernel.lock();
-                        guard.dispatch(
-                            WorkbenchAction::ExportQueryResult {
-                                sql,
-                                target_path: path_clone,
-                                options,
-                            },
-                            "用户",
-                        )?;
-                        guard.snapshot()
+                        kernel.export_query_independent(
+                            &sql,
+                            &path_clone,
+                            &options,
+                            focused_table.as_ref(),
+                        )
                     })
                     .await;
 
-                let _ = this.update_in(cx, |this, _, cx| match res {
-                    Ok(snap) => {
-                        let receipt = snap.last_export_receipt.clone();
-                        this.snapshot = snap;
-                        let fname = target_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文件");
-                        if let Some(r) = receipt {
-                            this.show_ephemeral_toast(
-                                format!(
-                                    "已导出 {} 至「{}」（{} 毫秒）",
-                                    format_cn_rows(r.row_count),
-                                    fname,
-                                    r.elapsed_ms
-                                ),
-                                cx,
-                            );
-                        } else {
-                            this.show_ephemeral_toast(format!("已导出至「{}」", fname), cx);
-                        }
-                        cx.notify();
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Some(op_id) = op_id_opt {
+                        this.end_heavy_op(op_id, cx);
                     }
-                    Err(e) => {
-                        this.show_ephemeral_toast(format!("导出失败：{}", e), cx);
+                    match res {
+                        Ok(receipt) => {
+                            this.snapshot.last_export_receipt = Some(receipt.clone());
+                            let fname = target_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("文件");
+                            if format == ExportFormat::Xlsx && receipt.row_count >= 1_048_575 {
+                                this.show_ephemeral_toast(
+                                    format!(
+                                        "已导出至「{}」（达 Excel 单表上限 104.8 万行，全量建议改用 Parquet/CSV）",
+                                        fname
+                                    ),
+                                    cx,
+                                );
+                            } else {
+                                this.show_ephemeral_toast(
+                                    format!(
+                                        "已导出 {} 至「{}」（{} 毫秒）",
+                                        format_cn_rows(receipt.row_count),
+                                        fname,
+                                        receipt.elapsed_ms
+                                    ),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
+                                this.show_ephemeral_toast("已安全停止导出任务", cx);
+                            } else {
+                                this.show_ephemeral_toast(format!("导出失败：{}", msg), cx);
+                            }
+                        }
                     }
                 });
             }
-        })
-        .detach();
+        }));
     }
 
-    /// M3：将多张选定表批量导出至同一份多 Sheet Excel 工作簿
+    /// M3：通过独立零写锁 `export_conn` 将多张选定表流式导出至同一份多 Sheet Excel 工作簿
     pub(crate) fn pick_and_export_tables_workbook(
         &mut self,
         tables: Vec<TableRef>,
@@ -4675,14 +5521,17 @@ impl AurryWorkspace {
         let kernel = self.kernel.clone();
         let tbl_count = tables.len();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.export_task = Some(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut target_path))) = rx.await {
                 if target_path.extension().is_none() {
                     target_path.set_extension("xlsx");
                 }
+                let mut op_id_opt = None;
                 let _ = this.update_in(cx, |this, _, cx| {
+                    let label = format!("正在导出 {} 张表…", tbl_count);
+                    op_id_opt = Some(this.begin_heavy_op(label, HeavyOpKind::Export, cx));
                     this.show_ephemeral_toast(
-                        format!("正在将 {} 张表打包导出为 Excel 工作簿…", tbl_count),
+                        format!("正在将 {} 张表流式写入 Excel 工作簿…", tbl_count),
                         cx,
                     );
                 });
@@ -4690,51 +5539,52 @@ impl AurryWorkspace {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut guard = kernel.lock();
-                        guard.dispatch(
-                            WorkbenchAction::ExportTablesToWorkbook {
-                                tables,
-                                target_path: path_clone,
-                                mask_secret_columns,
-                            },
-                            "用户",
-                        )?;
-                        guard.snapshot()
+                        kernel.export_tables_workbook_independent(
+                            &tables,
+                            &path_clone,
+                            mask_secret_columns,
+                        )
                     })
                     .await;
 
-                let _ = this.update_in(cx, |this, _, cx| match res {
-                    Ok(snap) => {
-                        let receipt = snap.last_export_receipt.clone();
-                        this.snapshot = snap;
-                        let fname = target_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("工作簿.xlsx");
-                        if let Some(r) = receipt {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Some(op_id) = op_id_opt {
+                        this.end_heavy_op(op_id, cx);
+                    }
+                    match res {
+                        Ok(receipt) => {
+                            this.snapshot.last_export_receipt = Some(receipt.clone());
+                            let fname = target_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("工作簿.xlsx");
                             this.show_ephemeral_toast(
                                 format!(
                                     "已导出 {} 张表（共 {}）至「{}」（{} 毫秒）",
                                     tbl_count,
-                                    format_cn_rows(r.row_count),
+                                    format_cn_rows(receipt.row_count),
                                     fname,
-                                    r.elapsed_ms
+                                    receipt.elapsed_ms
                                 ),
                                 cx,
                             );
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        this.show_ephemeral_toast(format!("批量导出失败：{}", e), cx);
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
+                                this.show_ephemeral_toast("已安全停止批量导出", cx);
+                            } else {
+                                this.show_ephemeral_toast(format!("批量导出失败：{}", msg), cx);
+                            }
+                        }
                     }
                 });
             }
-        })
-        .detach();
+        }));
     }
 
-    /// M3：将多张选定表分别导出至目标文件夹（支持 CSV / Parquet / JSON / 独立 Excel）
+    /// M3：通过独立零写锁 `export_conn` 将多张选定表分别流式导出至目标文件夹
     pub(crate) fn pick_and_export_tables_to_directory(
         &mut self,
         tables: Vec<TableRef>,
@@ -4759,77 +5609,71 @@ impl AurryWorkspace {
         });
         let kernel = self.kernel.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.export_task = Some(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(target_dir) = paths.into_iter().next()
             {
+                let mut op_id_opt = None;
                 let _ = this.update_in(cx, |this, _, cx| {
+                    let label = format!("正在批量导出 {}…", format.short_name());
+                    op_id_opt = Some(this.begin_heavy_op(label, HeavyOpKind::Export, cx));
                     this.show_ephemeral_toast(
                         format!(
-                            "正在将 {} 张表分别导出为 {}…",
+                            "正在将 {} 张表分别流式导出为 {}…",
                             tbl_count,
                             format.short_name()
                         ),
                         cx,
                     );
                 });
-                let options = ExportOptions {
-                    format,
-                    csv_utf8_bom: true,
-                    mask_secret_columns,
-                    sheet_name: None,
-                };
                 let dir_clone = target_dir.clone();
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut guard = kernel.lock();
-                        guard.dispatch(
-                            WorkbenchAction::ExportTablesToDirectory {
-                                tables,
-                                target_dir: dir_clone,
-                                options,
-                            },
-                            "用户",
-                        )?;
-                        guard.snapshot()
+                        kernel.export_tables_to_directory_independent(
+                            &tables,
+                            &dir_clone,
+                            format,
+                            mask_secret_columns,
+                        )
                     })
                     .await;
 
-                let _ = this.update_in(cx, |this, _, cx| match res {
-                    Ok(snap) => {
-                        let receipt = snap.last_export_receipt.clone();
-                        this.snapshot = snap;
-                        let dname = target_dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("目标文件夹");
-                        if let Some(r) = receipt {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Some(op_id) = op_id_opt {
+                        this.end_heavy_op(op_id, cx);
+                    }
+                    match res {
+                        Ok(receipt) => {
+                            this.snapshot.last_export_receipt = Some(receipt.clone());
+                            let dname = target_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("目标文件夹");
                             this.show_ephemeral_toast(
                                 format!(
                                     "已导出 {} 张表（共 {}）至「{}」（{} 毫秒）",
                                     tbl_count,
-                                    format_cn_rows(r.row_count),
+                                    format_cn_rows(receipt.row_count),
                                     dname,
-                                    r.elapsed_ms
+                                    receipt.elapsed_ms
                                 ),
                                 cx,
                             );
-                        } else {
-                            this.show_ephemeral_toast(
-                                format!("已导出 {} 张表至「{}」", tbl_count, dname),
-                                cx,
-                            );
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        this.show_ephemeral_toast(format!("批量导出失败：{}", e), cx);
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
+                                this.show_ephemeral_toast("已安全停止批量导出", cx);
+                            } else {
+                                this.show_ephemeral_toast(format!("批量导出失败：{}", msg), cx);
+                            }
+                        }
                     }
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn handle_external_file_drop(
@@ -5108,10 +5952,20 @@ impl Render for AurryWorkspace {
                     this.copy_selection_to_clipboard(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenSheetSearch, window, cx| {
+                if this.snapshot.stage == SpatialStage::Sheet
+                    && this.snapshot.sheet_page.is_some()
+                    && this.snapshot.pending_mutation.is_none()
+                {
+                    this.open_sheet_search(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &EscapeBack, window, cx| {
                 if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
+                } else if this.sheet_search_open {
+                    this.close_sheet_search(cx);
                 } else if this.agent_session_menu_open {
                     this.agent_session_menu_open = false;
                     cx.notify();
@@ -5129,6 +5983,9 @@ impl Render for AurryWorkspace {
                 } else if this.font_picker_open {
                     this.font_picker_open = false;
                     cx.notify();
+                } else if this.column_spotlight_open {
+                    this.column_spotlight_open = false;
+                    cx.notify();
                 } else if this.open_filter_column.is_some() {
                     this.open_filter_column = None;
                     this.filter_error_msg = None;
@@ -5138,6 +5995,13 @@ impl Render for AurryWorkspace {
                     cx.notify();
                 } else if this.column_profile.is_some() {
                     this.column_profile = None;
+                    cx.notify();
+                } else if this.snapshot.stage == SpatialStage::Sheet
+                    && (this.highlighted_sheet_row.is_some()
+                        || this.highlighted_sheet_col.is_some())
+                {
+                    this.highlighted_sheet_row = None;
+                    this.highlighted_sheet_col = None;
                     cx.notify();
                 } else if this.snapshot.pending_mutation.is_some() {
                     this.apply_action(

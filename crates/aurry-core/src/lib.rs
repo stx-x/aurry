@@ -1,21 +1,26 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
+
+pub mod actor;
+pub use actor::KernelHandle;
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings,
-    AssetClassificationItem, ColumnProfile, ExportReceipt, FolioTableCard, ImportConflictPolicy,
-    ImportSession, MutationKind, MutationPreview, ProceduralSkill, RecentUserDb,
-    SchemaCompletionItem, SchemaSection, SecurityPosture, SensitivityLevel, SheetPage,
-    SpatialStage, TableRef, TemporalGranularity, VaultPasswordItem, WorkbenchAction,
-    WorkspaceKind, WorkspaceMemoryItem,
+    AssetClassificationItem, AttachedDatabaseInfo, ColumnProfile, ExportReceipt, FolioTableCard,
+    ImportConflictPolicy, ImportSession, ImportStorageMode, MutationKind, MutationPreview,
+    PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb, SchemaCompletionItem,
+    SchemaSection, SecurityPosture, SensitivityLevel, SheetPage, SpatialStage, TableRef,
+    TemporalGranularity, VaultPasswordItem, WorkbenchAction, WorkspaceKind, WorkspaceMemoryItem,
 };
 use aurry_storage::{
     DiscoveredImportSource, DuckReadConnections, DuckStore, EphemeralSecret, MetaStore,
-    ParsedRawSheet, RawCell, detect_header_row, discover_file_sources, expand_import_paths,
-    is_supported_tabular_path, parse_clipboard_grid, quote_ident, sanitize_table_name,
+    ParsedRawSheet, RawCell, StreamedExcelDescriptor, detect_header_row,
+    discover_file_sources_with_temp_dir, expand_import_paths, is_supported_tabular_path,
+    parse_clipboard_grid, quote_ident, sanitize_table_name,
 };
 
 pub const DEFAULT_SHEET_WINDOW: u64 = 256;
@@ -32,6 +37,8 @@ pub struct WorkbenchSnapshot {
     /// 最近打开的表（按打开时间倒序，仅包含当前库中仍存在的表）
     pub recent_tables: Vec<TableRef>,
     pub recent_user_dbs: Vec<RecentUserDb>,
+    /// Phase 3：当前工作区已挂载的协同外部数据库（`.duckdb` / `.sqlite`，含只读/读写状态与表数）
+    pub attached_databases: Vec<AttachedDatabaseInfo>,
     pub focused_table: Option<TableRef>,
     pub sheet_page: Option<SheetPage>,
     pub pending_mutation: Option<MutationPreview>,
@@ -80,12 +87,16 @@ pub struct WorkbenchKernel {
     active_base_sql: Option<String>,
     /// 活跃列头漏斗筛选条件列表 `(column_name, raw_expr)`
     active_filters: Vec<(String, String)>,
+    /// 全局放大镜跨全表任意列筛选关键词（与列头漏斗筛选、多重排序正交叠加）
+    global_search_filter: Option<String>,
     /// 活跃排序列表 `(column_name, descending)`，支持单列排序与 Shift+点击多重排序
     active_sorts: Vec<(String, bool)>,
     sheet_page: Option<SheetPage>,
     pending_mutation: Option<MutationPreview>,
     import_session: Option<ImportSession>,
     import_raw_sheets: HashMap<String, ParsedRawSheet>,
+    import_streamed_excel: HashMap<String, StreamedExcelDescriptor>,
+    import_temp_files: Vec<PathBuf>,
     import_inspect_page: Option<SheetPage>,
     pre_import_stage: SpatialStage,
     last_export_receipt: Option<ExportReceipt>,
@@ -95,6 +106,8 @@ pub struct WorkbenchKernel {
     secret_entities_cache: Mutex<Option<Vec<(String, String)>>>,
     /// v4.5 人类近期操作环形缓冲区（最近 8 条，注入 `<workspace_state>` 让 AI 与用户共享视野）
     recent_human_actions: Mutex<VecDeque<String>>,
+    /// 模型配置 / API 密钥变更版本号（供 KernelHandle 零开销按需刷新活跃密钥镜像，避免频繁触碰系统钥匙串）
+    llm_secret_gen: std::sync::atomic::AtomicU64,
 }
 
 impl WorkbenchKernel {
@@ -112,7 +125,7 @@ impl WorkbenchKernel {
         launch_file: Option<PathBuf>,
     ) -> Result<Self> {
         let meta = MetaStore::open(meta_path)?;
-        let settings = meta.load_settings()?;
+        let _settings = meta.load_settings()?;
 
         // 1. 优先响应系统双击文件打开（支持 .duckdb 用户库，以及 .xlsx/.xls/.csv/.parquet/.json/.zip 直接进空白内存预演）
         if let Some(ref p) = launch_file {
@@ -125,6 +138,7 @@ impl WorkbenchKernel {
             {
                 meta.record_session_target(Some(p), None)?;
                 let mut kernel = Self::new_with_stores(duck, meta, None);
+                kernel.restore_persisted_attached_databases();
                 kernel.auto_focus_initial_table(None);
                 return Ok(kernel);
             }
@@ -141,32 +155,7 @@ impl WorkbenchKernel {
             }
         }
 
-        // 2. 若上次在用户库退出，尝试热续接；外置盘离线时安全回退至空白内存库
-        if let Some(ref last_path) = settings.last_user_db {
-            match DuckStore::open_user_file(last_path, false) {
-                Ok(duck) => {
-                    let mut kernel = Self::new_with_stores(duck, meta, None);
-                    kernel.auto_focus_initial_table(settings.last_focused_table);
-                    return Ok(kernel);
-                }
-                Err(_) => {
-                    let name = last_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("未命名库")
-                        .to_string();
-                    let notice = format!("未定位到 {}，已挂载内存工作空间", name);
-                    let duck = DuckStore::open_in_memory()?;
-                    return Ok(Self::new_with_stores(
-                        duck,
-                        meta,
-                        Some((last_path.clone(), notice)),
-                    ));
-                }
-            }
-        }
-
-        // 3. 默认无负担启动：挂载全新空白内存工作台
+        // 2. 默认总是从干净的「开始屏幕」启动（不自动重开上次关闭的大库/表；最近库列表留在开始屏一键点开）
         let duck = DuckStore::open_in_memory()?;
         Ok(Self::new_with_stores(duck, meta, None))
     }
@@ -183,11 +172,14 @@ impl WorkbenchKernel {
             focused_table: None,
             active_base_sql: None,
             active_filters: Vec::new(),
+            global_search_filter: None,
             active_sorts: Vec::new(),
             sheet_page: None,
             pending_mutation: None,
             import_session: None,
             import_raw_sheets: HashMap::new(),
+            import_streamed_excel: HashMap::new(),
+            import_temp_files: Vec::new(),
             import_inspect_page: None,
             pre_import_stage: SpatialStage::Folio,
             last_export_receipt: None,
@@ -200,19 +192,16 @@ impl WorkbenchKernel {
             }),
             secret_entities_cache: Mutex::new(None),
             recent_human_actions: Mutex::new(VecDeque::with_capacity(8)),
+            llm_secret_gen: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     fn invalidate_catalog_cache(&self) {
-        if let Ok(mut guard) = self.catalog_cache.lock() {
-            guard.dirty = true;
-        }
-        if let Ok(mut guard) = self.secret_entities_cache.lock() {
-            *guard = None;
-        }
+        self.catalog_cache.lock().dirty = true;
+        *self.secret_entities_cache.lock() = None;
     }
 
-    /// 获取无锁 DuckDB 只读双连接池（UI 滚动通道 + Agent 后台通道）
+    /// 获取无锁 DuckDB 只读三通道并发池（UI / Agent / Export）与全连接中断总线
     pub fn read_pool(&self) -> Arc<ArcSwap<DuckReadConnections>> {
         self.duck.read_pool()
     }
@@ -225,6 +214,47 @@ impl WorkbenchKernel {
     /// 抢占式打断 Agent 读通道正在执行的查询
     pub fn interrupt_agent_reads(&self) {
         self.duck.read_pool().load().interrupt_agent();
+    }
+
+    /// 抢占式打断独立导出通道
+    pub fn interrupt_export(&self) {
+        self.duck.read_pool().load().interrupt_export();
+    }
+
+    /// 抢占式打断主写通道（长耗时 `CREATE TABLE AS` / 重 SQL）
+    pub fn interrupt_write(&self) {
+        self.duck.read_pool().load().interrupt_write();
+    }
+
+    /// 一键物理中断全部 4 条 DuckDB 连接
+    pub fn interrupt_all(&self) {
+        self.duck.read_pool().load().interrupt_all();
+    }
+
+    /// 读取当前库全部手工密级覆盖表（供 `KernelHandle` 原子缓存与无锁导出使用）
+    pub fn all_column_sensitivity_overrides(
+        &self,
+    ) -> HashMap<(String, String, String), SensitivityLevel> {
+        let db_key = self.duck.db_key();
+        self.meta.list_all_column_sensitivities(&db_key)
+    }
+
+    /// 记入独立通道导出的结果回执与遥测（零阻塞）
+    pub fn record_export_receipt(&mut self, receipt: ExportReceipt, actor: &str) {
+        let rows = receipt.row_count;
+        let ms = receipt.elapsed_ms;
+        let path_str = receipt.path.to_string_lossy().to_string();
+        let label = format!("导出 {} 文件", receipt.format.label_cn());
+        self.last_export_receipt = Some(receipt);
+        self.log_telemetry(
+            AgentTelemetryKind::WorkspaceLifecycle,
+            actor,
+            &label,
+            Some(&path_str),
+            None,
+            Some(rows),
+            Some(ms),
+        );
     }
 
     /// 后台异步精确 `COUNT(*)` 及视图内存加速完成后静默回填（仅在 SQL 仍匹配当前页时生效）
@@ -251,20 +281,16 @@ impl WorkbenchKernel {
 
     /// 记录人类近期操作轨迹（环形缓冲最多保留 8 条，供 AI 共享视野）
     pub fn record_human_action(&self, desc: impl Into<String>) {
-        if let Ok(mut q) = self.recent_human_actions.lock() {
-            if q.len() >= 8 {
-                q.pop_front();
-            }
-            q.push_back(desc.into());
+        let mut q = self.recent_human_actions.lock();
+        if q.len() >= 8 {
+            q.pop_front();
         }
+        q.push_back(desc.into());
     }
 
     /// 读取人类近期操作轨迹（按时间先后）
     pub fn recent_human_actions(&self) -> Vec<String> {
-        self.recent_human_actions
-            .lock()
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
+        self.recent_human_actions.lock().iter().cloned().collect()
     }
 
     /// 采集当前库全部列的最高敏感度映射（供 Agent 无锁查询复用）
@@ -295,14 +321,15 @@ impl WorkbenchKernel {
         Vec<FolioTableCard>,
         Vec<SchemaCompletionItem>,
     )> {
-        if let Ok(guard) = self.catalog_cache.lock()
-            && !guard.dirty
         {
-            return Ok((
-                guard.schemas.clone(),
-                guard.folio_cards.clone(),
-                guard.completions.clone(),
-            ));
+            let guard = self.catalog_cache.lock();
+            if !guard.dirty {
+                return Ok((
+                    guard.schemas.clone(),
+                    guard.folio_cards.clone(),
+                    guard.completions.clone(),
+                ));
+            }
         }
 
         let db_key = self.duck.db_key();
@@ -317,7 +344,8 @@ impl WorkbenchKernel {
             },
         )?;
 
-        if let Ok(mut guard) = self.catalog_cache.lock() {
+        {
+            let mut guard = self.catalog_cache.lock();
             guard.schemas = schemas.clone();
             guard.folio_cards = folio_cards.clone();
             guard.completions = completions.clone();
@@ -410,6 +438,7 @@ impl WorkbenchKernel {
                 self.focused_table = None;
                 self.active_base_sql = None;
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 self.sheet_page = None;
                 self.pending_mutation = None;
@@ -430,10 +459,12 @@ impl WorkbenchKernel {
                 self.clear_import_session_state();
                 self.duck.graceful_shutdown();
                 self.duck = DuckStore::open_user_file(&path, create)?;
+                self.restore_persisted_attached_databases();
                 self.invalidate_catalog_cache();
                 self.focused_table = None;
                 self.active_base_sql = None;
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 self.sheet_page = None;
                 self.pending_mutation = None;
@@ -453,12 +484,31 @@ impl WorkbenchKernel {
                 self.auto_focus_initial_table(None);
             }
             WorkbenchAction::SaveMemoryToUserDatabase { path } => {
+                let prev_attached = self.duck.list_attached_databases();
                 self.duck.export_memory_to_file(&path)?;
                 self.duck.graceful_shutdown();
                 self.duck = DuckStore::open_user_file(&path, false)?;
                 let new_key = self.duck.db_key();
                 let new_cat = self.duck.primary_catalog().to_string();
+                let new_label = self.duck.kind().display_title();
                 let _ = self.meta.migrate_memory_marks_to_db(&new_key, &new_cat);
+                let _ = self.meta.migrate_attached_databases("__memory__", &new_key);
+                let _ = self
+                    .meta
+                    .migrate_agent_conversations("__memory__", &new_key, &new_label);
+                for att in prev_attached {
+                    if let Ok(info) =
+                        self.duck
+                            .attach_external(&att.path, Some(&att.alias), att.read_only)
+                    {
+                        let _ = self.meta.upsert_attached_database(
+                            &new_key,
+                            &info.alias,
+                            &info.path,
+                            info.read_only,
+                        );
+                    }
+                }
                 self.invalidate_catalog_cache();
                 if let Some(ref mut ft) = self.focused_table
                     && !ft.is_external
@@ -478,14 +528,55 @@ impl WorkbenchKernel {
                     None,
                 );
             }
-            WorkbenchAction::AttachExternalDatabase { path, alias } => {
-                let mounted = self.duck.attach_external_readonly(&path, alias.as_deref())?;
+            WorkbenchAction::AttachExternalDatabase {
+                path,
+                alias,
+                read_only,
+            } => {
+                let info = self
+                    .duck
+                    .attach_external(&path, alias.as_deref(), read_only)?;
+                let db_key = self.duck.db_key();
+                let _ = self.meta.upsert_attached_database(
+                    &db_key,
+                    &info.alias,
+                    &info.path,
+                    info.read_only,
+                );
                 self.invalidate_catalog_cache();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
-                    &format!("挂载外部只读参考库 {}", mounted),
+                    &format!(
+                        "挂载{}协同库 {}",
+                        if info.read_only { "只读" } else { "读写" },
+                        info.alias
+                    ),
                     Some(&path.to_string_lossy()),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            WorkbenchAction::ToggleAttachedDatabaseMode { alias } => {
+                let info = self.duck.toggle_attached_database_mode(&alias)?;
+                let db_key = self.duck.db_key();
+                let _ = self.meta.upsert_attached_database(
+                    &db_key,
+                    &info.alias,
+                    &info.path,
+                    info.read_only,
+                );
+                self.invalidate_catalog_cache();
+                self.log_telemetry(
+                    AgentTelemetryKind::WorkspaceLifecycle,
+                    actor,
+                    &format!(
+                        "切换协同库 {} 为{}模式",
+                        info.alias,
+                        if info.read_only { "只读" } else { "读写" }
+                    ),
+                    Some(&info.path.to_string_lossy()),
                     None,
                     None,
                     None,
@@ -493,11 +584,13 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::DetachExternalDatabase { alias } => {
                 self.duck.detach_external(&alias)?;
+                let db_key = self.duck.db_key();
+                let _ = self.meta.remove_attached_database(&db_key, &alias);
                 self.invalidate_catalog_cache();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
-                    &format!("卸载外部参考库 {}", alias),
+                    &format!("卸载外部协同库 {}", alias),
                     None,
                     None,
                     None,
@@ -551,6 +644,7 @@ impl WorkbenchKernel {
                 self.focused_table = Some(table.clone());
                 self.active_base_sql = Some(sql.clone());
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 self.sheet_page = Some(page);
                 self.pending_mutation = None;
@@ -617,6 +711,7 @@ impl WorkbenchKernel {
                     self.focused_table = None;
                     self.active_base_sql = None;
                     self.active_filters.clear();
+                    self.global_search_filter = None;
                     self.active_sorts.clear();
                     self.sheet_page = None;
                     self.pending_mutation = None;
@@ -689,6 +784,7 @@ impl WorkbenchKernel {
                     self.focused_table = None;
                     self.active_base_sql = None;
                     self.active_filters.clear();
+                    self.global_search_filter = None;
                     self.active_sorts.clear();
                     self.sheet_page = None;
                     self.stage = SpatialStage::Folio;
@@ -739,6 +835,7 @@ impl WorkbenchKernel {
                                 self.focused_table = Some(target.clone());
                                 self.active_base_sql = Some(base_sql);
                                 self.active_filters.clear();
+                                self.global_search_filter = None;
                                 self.active_sorts.clear();
                                 self.sheet_page = Some(base_page);
                             }
@@ -790,6 +887,7 @@ impl WorkbenchKernel {
                 let ms = page.elapsed_ms;
                 self.active_base_sql = Some(sql.clone());
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 self.sheet_page = Some(page);
                 self.pending_mutation = None;
@@ -884,10 +982,31 @@ impl WorkbenchKernel {
                     return Err(err);
                 }
             }
+            WorkbenchAction::SetGlobalTableFilter { query } => {
+                let prev = self.global_search_filter.clone();
+                let cleaned = query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if prev == cleaned {
+                    return Ok(());
+                }
+                self.global_search_filter = cleaned.clone();
+                let desc = match cleaned {
+                    Some(ref q) => format!("全表过滤 [{}]", q),
+                    None => "清除全表过滤".to_string(),
+                };
+                if let Err(err) = self.rerun_filtered_sorted_view(actor, &desc) {
+                    self.global_search_filter = prev;
+                    return Err(err);
+                }
+            }
             WorkbenchAction::ClearColumnFilters => {
-                if !self.active_filters.is_empty() {
+                if !self.active_filters.is_empty() || self.global_search_filter.is_some() {
                     self.active_filters.clear();
-                    self.rerun_filtered_sorted_view(actor, "清空全部列筛选")?;
+                    self.global_search_filter = None;
+                    self.rerun_filtered_sorted_view(actor, "清空全部筛选")?;
                 }
             }
             WorkbenchAction::SetColumnSensitivity {
@@ -984,6 +1103,7 @@ impl WorkbenchKernel {
             WorkbenchAction::ResetSheetToBaseTable => {
                 self.pending_mutation = None;
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 if let Some(tbl) = self.focused_table.clone() {
                     self.dispatch(WorkbenchAction::FocusTable { table: tbl }, actor)?;
@@ -1009,8 +1129,14 @@ impl WorkbenchKernel {
                 let mut staged_now = 0usize;
                 let mut first_err: Option<String> = None;
 
+                let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
                 for file_path in expanded {
-                    match discover_file_sources(&file_path, &vault_secrets, None) {
+                    match discover_file_sources_with_temp_dir(
+                        &file_path,
+                        &vault_secrets,
+                        None,
+                        spill_dir.as_deref(),
+                    ) {
                         Ok(sources) => {
                             for src in sources {
                                 match src {
@@ -1032,7 +1158,34 @@ impl WorkbenchKernel {
                                             }
                                         }
                                     }
+                                    DiscoveredImportSource::StreamedExcelFile(pending) => {
+                                        match self.duck.stage_streamed_excel_file(
+                                            &pending,
+                                            &vault_secrets,
+                                            None,
+                                        ) {
+                                            Ok((pairs, maybe_locked)) => {
+                                                for (staged, desc) in pairs {
+                                                    self.import_streamed_excel
+                                                        .insert(staged.id.clone(), desc);
+                                                    session.tables.push(staged);
+                                                    staged_now += 1;
+                                                }
+                                                if let Some(locked) = maybe_locked {
+                                                    session.locked_files.push(locked);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if first_err.is_none() {
+                                                    first_err = Some(format!("{}", e));
+                                                }
+                                            }
+                                        }
+                                    }
                                     DiscoveredImportSource::DirectFile(direct) => {
+                                        if let Some(ref tmp) = direct.temp_transcoded_file {
+                                            self.import_temp_files.push(tmp.clone());
+                                        }
                                         match self.duck.stage_direct_file(&direct) {
                                             Ok(staged) => {
                                                 session.tables.push(staged);
@@ -1140,20 +1293,41 @@ impl WorkbenchKernel {
                     .meta
                     .list_vault_password_secrets()
                     .unwrap_or_default();
-                let discovered =
-                    discover_file_sources(&target_locked.path, &vault_secrets, Some(&password))?;
+                let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
+                let discovered = discover_file_sources_with_temp_dir(
+                    &target_locked.path,
+                    &vault_secrets,
+                    Some(&password),
+                    spill_dir.as_deref(),
+                )?;
 
                 let mut unlocked_any = false;
                 for src in discovered {
-                    if let DiscoveredImportSource::ParsedGrid(raw_sheet) = src {
-                        let hdr = detect_header_row(&raw_sheet.rows);
-                        let staged = self
-                            .duck
-                            .stage_parsed_sheet(&raw_sheet, hdr, None, None, None, None, true)?;
-                        self.import_raw_sheets
-                            .insert(staged.id.clone(), raw_sheet);
-                        session.tables.push(staged);
-                        unlocked_any = true;
+                    match src {
+                        DiscoveredImportSource::ParsedGrid(raw_sheet) => {
+                            let hdr = detect_header_row(&raw_sheet.rows);
+                            let staged = self.duck.stage_parsed_sheet(
+                                &raw_sheet, hdr, None, None, None, None, true,
+                            )?;
+                            self.import_raw_sheets
+                                .insert(staged.id.clone(), raw_sheet);
+                            session.tables.push(staged);
+                            unlocked_any = true;
+                        }
+                        DiscoveredImportSource::StreamedExcelFile(pending) => {
+                            let (pairs, _still_locked) = self.duck.stage_streamed_excel_file(
+                                &pending,
+                                &vault_secrets,
+                                Some(&password),
+                            )?;
+                            for (staged, desc) in pairs {
+                                self.import_streamed_excel
+                                    .insert(staged.id.clone(), desc);
+                                session.tables.push(staged);
+                                unlocked_any = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -1205,19 +1379,31 @@ impl WorkbenchKernel {
                     }
                     if let Some(new_hdr) = header_row_idx
                         && entry.supports_header_adjust
-                        && let Some(raw_sheet) = self.import_raw_sheets.get(&id)
                     {
-                        let clamped = new_hdr.min(raw_sheet.rows.len().saturating_sub(1));
-                        let restaged = self.duck.stage_parsed_sheet(
-                            raw_sheet,
-                            clamped,
-                            Some(&entry.temp_table_name),
-                            Some(&entry.id),
-                            Some(&entry.target_table_name),
-                            Some(&entry.target_schema),
-                            entry.selected,
-                        )?;
-                        *entry = restaged;
+                        if let Some(raw_sheet) = self.import_raw_sheets.get(&id) {
+                            let clamped = new_hdr.min(raw_sheet.rows.len().saturating_sub(1));
+                            let restaged = self.duck.stage_parsed_sheet(
+                                raw_sheet,
+                                clamped,
+                                Some(&entry.temp_table_name),
+                                Some(&entry.id),
+                                Some(&entry.target_table_name),
+                                Some(&entry.target_schema),
+                                entry.selected,
+                            )?;
+                            *entry = restaged;
+                        } else if let Some(desc) = self.import_streamed_excel.get(&id) {
+                            let restaged = self.duck.restage_streamed_excel_sheet(
+                                desc,
+                                new_hdr,
+                                Some(&entry.temp_table_name),
+                                Some(&entry.id),
+                                Some(&entry.target_table_name),
+                                Some(&entry.target_schema),
+                                entry.selected,
+                            )?;
+                            *entry = restaged;
+                        }
                     }
                 }
                 self.import_session = Some(session);
@@ -1231,6 +1417,7 @@ impl WorkbenchKernel {
                     let removed = session.tables.remove(pos);
                     self.duck.drop_temp_table(&removed.temp_table_name);
                     self.import_raw_sheets.remove(&removed.id);
+                    self.import_streamed_excel.remove(&removed.id);
                     if session.inspected_table_id.as_deref() == Some(removed.id.as_str()) {
                         session.inspected_table_id = session.tables.first().map(|t| t.id.clone());
                     }
@@ -1261,6 +1448,14 @@ impl WorkbenchKernel {
                     for tbl in &mut session.tables {
                         tbl.target_schema = next_sc.clone();
                     }
+                }
+            }
+            WorkbenchAction::ToggleImportTableStorageMode { id } => {
+                if let Some(ref mut session) = self.import_session
+                    && let Some(entry) = session.tables.iter_mut().find(|t| t.id == id)
+                    && entry.supports_zero_copy_link
+                {
+                    entry.storage_mode = entry.storage_mode.toggle();
                 }
             }
             WorkbenchAction::InspectStagedTable { id } => {
@@ -1337,17 +1532,32 @@ impl WorkbenchKernel {
                     created_tables.push(created);
                 } else {
                     for tbl in &chosen {
-                        let created = self.duck.materialize_staged_table(
-                            &tbl.temp_table_name,
-                            &tbl.target_schema,
-                            &tbl.target_table_name,
-                            session.conflict_policy,
-                        )?;
-                        total_rows_imported += tbl.row_count;
-                        let note = match &tbl.sheet_name {
-                            Some(sn) => format!("导入自 {} · {}", tbl.source_file_name, sn),
-                            None => format!("导入自 {}", tbl.source_file_name),
+                        let (created, note) = if tbl.storage_mode
+                            == ImportStorageMode::ZeroCopyExternalView
+                            && tbl.supports_zero_copy_link
+                            && let Some(ref reader_sql) = tbl.direct_reader_sql
+                        {
+                            let c = self.duck.materialize_zero_copy_external_view(
+                                reader_sql,
+                                &tbl.target_schema,
+                                &tbl.target_table_name,
+                                session.conflict_policy,
+                            )?;
+                            (c, format!("零拷贝外链自 {}", tbl.source_file_name))
+                        } else {
+                            let c = self.duck.materialize_staged_table(
+                                &tbl.temp_table_name,
+                                &tbl.target_schema,
+                                &tbl.target_table_name,
+                                session.conflict_policy,
+                            )?;
+                            let n = match &tbl.sheet_name {
+                                Some(sn) => format!("导入自 {} · {}", tbl.source_file_name, sn),
+                                None => format!("导入自 {}", tbl.source_file_name),
+                            };
+                            (c, n)
                         };
+                        total_rows_imported += tbl.row_count;
                         let _ = self.meta.set_provenance(
                             &db_key,
                             &created.schema,
@@ -1358,11 +1568,15 @@ impl WorkbenchKernel {
                     }
                 }
 
-                // 清理全部 temp 暂存表与原始解析缓存
+                // 清理全部 temp 暂存表、流式描述与临时转码文件
                 for t in &session.tables {
                     self.duck.drop_temp_table(&t.temp_table_name);
                 }
                 self.import_raw_sheets.clear();
+                self.import_streamed_excel.clear();
+                for tmp in self.import_temp_files.drain(..) {
+                    let _ = std::fs::remove_file(tmp);
+                }
                 self.import_inspect_page = None;
                 self.invalidate_catalog_cache();
 
@@ -1564,6 +1778,8 @@ impl WorkbenchKernel {
                         self.meta.set_llm_api_key(&pkey, trimmed)?;
                     }
                 }
+                self.llm_secret_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
@@ -1576,6 +1792,8 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::ClearLlmApiKey { provider_key } => {
                 self.meta.clear_llm_api_key(&provider_key)?;
+                self.llm_secret_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             WorkbenchAction::AddCustomSecretTerm { term } => {
                 self.meta.add_custom_secret_term(&term)?;
@@ -1645,6 +1863,7 @@ impl WorkbenchKernel {
                 self.focused_table = None;
                 self.active_base_sql = None;
                 self.active_filters.clear();
+                self.global_search_filter = None;
                 self.active_sorts.clear();
                 self.sheet_page = None;
                 self.pending_mutation = None;
@@ -1727,6 +1946,7 @@ impl WorkbenchKernel {
             &base,
             physical_tbl_sql.as_deref(),
             &self.active_filters,
+            self.global_search_filter.as_deref(),
             &self.active_sorts,
             DEFAULT_SHEET_WINDOW,
             |col| {
@@ -1798,6 +2018,7 @@ impl WorkbenchKernel {
             .filter(|rt| folio_cards.iter().any(|c| &c.table_ref == rt))
             .collect();
         let recent_user_dbs = self.meta.list_recent_user_dbs(5)?;
+        let attached_databases = self.duck.list_attached_databases();
         let vault_passwords = self.meta.list_vault_passwords_masked().unwrap_or_default();
         let active_llm_key = settings.llm_config.active_keychain_key();
         let llm_api_key_masked = self.meta.get_llm_api_key_masked(&active_llm_key);
@@ -1820,6 +2041,7 @@ impl WorkbenchKernel {
             folio_cards,
             recent_tables,
             recent_user_dbs,
+            attached_databases,
             focused_table: self.focused_table.clone(),
             sheet_page: self.sheet_page.clone(),
             pending_mutation: self.pending_mutation.clone(),
@@ -1848,6 +2070,21 @@ impl WorkbenchKernel {
 
     pub fn get_llm_api_key_secret(&self, provider_key: &str) -> Option<EphemeralSecret> {
         self.meta.get_llm_api_key_secret(provider_key)
+    }
+
+    pub fn llm_secret_generation(&self) -> u64 {
+        self.llm_secret_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn active_llm_api_key_secret(&self) -> Option<EphemeralSecret> {
+        let settings = self.meta.load_settings().ok()?;
+        let pkey = settings.llm_config.active_keychain_key();
+        self.meta.get_llm_api_key_secret(&pkey)
+    }
+
+    /// 零查询读取当前内存缓存的涉密实体词表（未预热时返回 `None`，绝不触发 DuckDB 扫描）
+    pub fn cached_secret_entities_opt(&self) -> Option<Vec<(String, String)>> {
+        self.secret_entities_cache.lock().clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1879,10 +2116,11 @@ impl WorkbenchKernel {
     /// 采集当前库内所有 `Secret` 涉密文本列的去重词集（供第三道铁闸 Aho-Corasick 双向代号化编译）
     /// v4.5：内置结果缓存 + 跳过同步 COUNT(*)，毫秒级完成且不阻塞 UI
     pub fn collect_secret_entity_values(&self, max_terms: usize) -> Vec<(String, String)> {
-        if let Ok(guard) = self.secret_entities_cache.lock()
-            && let Some(ref cached) = *guard
         {
-            return cached.iter().take(max_terms).cloned().collect();
+            let guard = self.secret_entities_cache.lock();
+            if let Some(ref cached) = *guard {
+                return cached.iter().take(max_terms).cloned().collect();
+            }
         }
         let mut out: Vec<(String, String)> = Vec::new();
         let db_key = self.duck.db_key();
@@ -1957,9 +2195,7 @@ impl WorkbenchKernel {
                 }
             }
         }
-        if let Ok(mut guard) = self.secret_entities_cache.lock() {
-            *guard = Some(out.clone());
-        }
+        *self.secret_entities_cache.lock() = Some(out.clone());
         out.truncate(max_terms);
         out
     }
@@ -2123,6 +2359,62 @@ impl WorkbenchKernel {
             )?;
         }
         Ok(created)
+    }
+
+    /// Python Workbench 高速流式写表第 1 步：在 DuckDB 中建表并返回标准列类型
+    pub fn begin_python_streaming_table(
+        &mut self,
+        target_schema: &str,
+        target_name: &str,
+        columns: &[(String, String)],
+    ) -> Result<(TableRef, Vec<String>)> {
+        self.duck
+            .begin_streaming_table(target_schema, target_name, columns)
+    }
+
+    /// Python Workbench 高速流式写表第 2 步：通过 DuckDB Appender 原生列式批量灌入
+    pub fn append_python_streaming_rows(
+        &mut self,
+        table: &TableRef,
+        col_types: &[String],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<u64> {
+        self.duck.append_streaming_rows(table, col_types, rows)
+    }
+
+    /// Python Workbench 高速流式写表第 3 步：落盘、记录血缘、刷新目录并按需打开预览
+    pub fn finish_python_streaming_table(
+        &mut self,
+        table: &TableRef,
+        total_rows: u64,
+        provenance_note: &str,
+        actor: &str,
+        focus_after: bool,
+    ) -> Result<()> {
+        self.duck.finish_streaming_table_checkpoint();
+        let db_key = self.duck.db_key();
+        let _ = self
+            .meta
+            .set_provenance(&db_key, &table.schema, &table.name, provenance_note);
+        self.invalidate_catalog_cache();
+        self.log_telemetry(
+            AgentTelemetryKind::WorkspaceLifecycle,
+            actor,
+            &format!("Python 流式写表生成「{}」({} 行)", table.name, total_rows),
+            Some(provenance_note),
+            None,
+            Some(total_rows),
+            None,
+        );
+        if focus_after {
+            self.dispatch(
+                WorkbenchAction::FocusTable {
+                    table: table.clone(),
+                },
+                actor,
+            )?;
+        }
+        Ok(())
     }
 
     /// 涉密治理中心「库表密级雷达」：全库扫描字段密级、识别原因与柔化样本
@@ -2297,7 +2589,45 @@ impl WorkbenchKernel {
             }
         }
         self.import_raw_sheets.clear();
+        self.import_streamed_excel.clear();
+        for tmp in self.import_temp_files.drain(..) {
+            let _ = std::fs::remove_file(tmp);
+        }
         self.import_inspect_page = None;
+    }
+
+    fn restore_persisted_attached_databases(&mut self) {
+        let db_key = self.duck.db_key();
+        if let Ok(saved) = self.meta.list_attached_databases(&db_key) {
+            for (alias, path, read_only) in saved {
+                if path.exists() {
+                    let _ = self.duck.attach_external(&path, Some(&alias), read_only);
+                }
+            }
+        }
+    }
+
+    /// 持久化保存单条沉浸式 Agent 对话会话（跨关闭/重启完整保留）
+    pub fn save_agent_conversation(&self, record: &PersistedAgentSessionRecord) -> Result<()> {
+        self.meta.save_agent_conversation(record)
+    }
+
+    /// 加载持久化沉浸式 Agent 对话列表（当前库优先，其余库历史同样完整保留可随时切回）
+    pub fn list_agent_conversations(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PersistedAgentSessionRecord>> {
+        let key = self.duck.db_key();
+        let prefer = if key == "__memory__" {
+            None
+        } else {
+            Some(key.as_str())
+        };
+        self.meta.list_agent_conversations(prefer, limit)
+    }
+
+    pub fn delete_agent_conversation(&self, session_id: &str) -> Result<()> {
+        self.meta.delete_agent_conversation(session_id)
     }
 
     fn refresh_import_inspect_page(&mut self) -> Result<()> {
@@ -2416,7 +2746,11 @@ fn describe_human_action(action: &WorkbenchAction) -> Option<String> {
             }
             _ => Some(format!("清除列「{}」筛选", column)),
         },
-        WorkbenchAction::ClearColumnFilters => Some("清空全部列筛选".to_string()),
+        WorkbenchAction::SetGlobalTableFilter { query } => match query {
+            Some(q) if !q.trim().is_empty() => Some(format!("全表放大镜过滤 [{}]", q.trim())),
+            _ => Some("清除全表放大镜过滤".to_string()),
+        },
+        WorkbenchAction::ClearColumnFilters => Some("清空全部筛选".to_string()),
         WorkbenchAction::PromoteShadowTable {
             table,
             target_schema,
@@ -2445,17 +2779,28 @@ fn describe_human_action(action: &WorkbenchAction) -> Option<String> {
                 .unwrap_or("目录");
             Some(format!("批量导出 {} 张表至 {}", tables.len(), dname))
         }
-        WorkbenchAction::AttachExternalDatabase { path, alias } => {
+        WorkbenchAction::AttachExternalDatabase {
+            path,
+            alias,
+            read_only,
+        } => {
             let label = alias.clone().unwrap_or_else(|| {
                 path.file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("外部库")
                     .to_string()
             });
-            Some(format!("挂载只读外部参考库「{}」", label))
+            Some(format!(
+                "挂载{}协同库「{}」",
+                if *read_only { "只读" } else { "读写" },
+                label
+            ))
+        }
+        WorkbenchAction::ToggleAttachedDatabaseMode { alias } => {
+            Some(format!("切换协同库「{}」读写模式", alias))
         }
         WorkbenchAction::DetachExternalDatabase { alias } => {
-            Some(format!("卸载外部参考库「{}」", alias))
+            Some(format!("卸载外部协同库「{}」", alias))
         }
         WorkbenchAction::SetColumnSensitivity {
             table,
@@ -2620,10 +2965,35 @@ mod tests {
         assert_eq!(kernel.snapshot()?.recent_tables.len(), 1);
         kernel.shutdown()?;
 
-        // 验证 Agent 内部遥测黑匣子日志已正常记录
+        // 验证 P0 启动行为：普通重启默认直达干净的开始屏幕（内存态 Folio，不自动打开上次关闭的库），同时保留最近库记录
         let resumed = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+        let resumed_snap = resumed.snapshot()?;
+        assert!(
+            resumed_snap.workspace_kind.is_in_memory(),
+            "普通启动应始终从干净开始屏幕开始，不得自动打开上次关闭的数据库"
+        );
+        assert_eq!(resumed_snap.stage, SpatialStage::Folio);
+        assert!(resumed_snap.focused_table.is_none());
+        assert!(resumed_snap.folio_cards.is_empty());
+        assert!(
+            resumed_snap
+                .recent_user_dbs
+                .iter()
+                .any(|p| p.path == user_db_path),
+            "最近打开过的用户库必须保留在开始屏幕快捷入口中"
+        );
+
+        // 验证 Agent 内部遥测黑匣子日志已正常记录
         let telemetry = resumed.query_agent_telemetry(false, None, 20)?;
         assert!(!telemetry.is_empty());
+
+        // 验证系统文件关联双击（传入 launch_file）仍可直接打开对应用户库
+        let launched =
+            WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), Some(user_db_path.clone()))?;
+        let launched_snap = launched.snapshot()?;
+        assert!(!launched_snap.workspace_kind.is_in_memory());
+        assert_eq!(launched_snap.folio_cards.len(), 1);
+        assert_eq!(launched_snap.folio_cards[0].table_ref.name, "补贴明细");
 
         Ok(())
     }
@@ -2710,8 +3080,30 @@ mod tests {
         assert_eq!(single_again.sort_states.len(), 1);
         assert_eq!(single_again.sort_states[0].column, "发放日期");
 
-        // 4. 清空筛选后测试三种列类型分布画像（含日期按年/按月/自动粒度切换与周内节律）
+        // 4. 清空筛选后测试全表放大镜跨列原地过滤（无需指定列，仅保留命中行，且可与列筛选叠加、可一键还原）
         kernel.dispatch(WorkbenchAction::ClearColumnFilters, "用户")?;
+        let full_rows = kernel.snapshot()?.sheet_page.unwrap().total_rows;
+        kernel.dispatch(
+            WorkbenchAction::SetGlobalTableFilter {
+                query: Some("西湖".into()),
+            },
+            "用户",
+        )?;
+        let global_filtered = kernel.snapshot()?.sheet_page.unwrap();
+        assert_eq!(global_filtered.global_search_query.as_deref(), Some("西湖"));
+        assert!(
+            global_filtered.total_rows > 0 && global_filtered.total_rows < full_rows,
+            "全表过滤应仅保留命中行"
+        );
+        kernel.dispatch(
+            WorkbenchAction::SetGlobalTableFilter { query: None },
+            "用户",
+        )?;
+        let restored = kernel.snapshot()?.sheet_page.unwrap();
+        assert_eq!(restored.global_search_query, None);
+        assert_eq!(restored.total_rows, full_rows);
+
+        // 5. 测试三种列类型分布画像（含日期按年/按月/自动粒度切换与周内节律）
         let num_prof = kernel.profile_column("实发金额", TemporalGranularity::Auto)?;
         assert_eq!(num_prof.kind, ColumnProfileKind::Numeric);
         assert_eq!(num_prof.total_rows, 12800);

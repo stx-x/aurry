@@ -39,7 +39,7 @@ icu_collator = "2.4"
 icu_locale_core = "2.4"
 calamine = { version = "0.38", features = ["dates"] }
 office-crypto = "0.4"
-rust_xlsxwriter = "0.102"
+rust_xlsxwriter = { version = "0.102", features = ["constant_memory"] }
 chardetng = "0.1"
 encoding_rs = "0.8"
 csv = "1.4"

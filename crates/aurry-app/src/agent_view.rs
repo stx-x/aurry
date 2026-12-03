@@ -18,6 +18,7 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use crate::ascii_pond::render_ambient_pond_entity;
@@ -47,7 +48,7 @@ pub(crate) enum ArtifactChartMode {
     TableOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TraceStatus {
     Running,
     Done,
@@ -55,7 +56,7 @@ pub(crate) enum TraceStatus {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentStepTrace {
     pub(crate) code: String,
     pub(crate) detail: String,
@@ -121,7 +122,7 @@ impl AgentStepTrace {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum AgentArtifact {
     SqlResult {
         sql: String,
@@ -155,13 +156,14 @@ pub(crate) enum AgentArtifact {
 }
 
 /// 单步可复刻执行轨迹节点（完整保留多步工具调用的每一步输入脚本、结果集预览与多张图表，永不丢失中间过程）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentExecutionStep {
     pub(crate) step_no: usize,
     pub(crate) tool_name: String,
     pub(crate) label: String,
     pub(crate) risk: ToolRiskLevel,
     pub(crate) ok: bool,
+    #[serde(skip)]
     pub(crate) is_running: bool,
     pub(crate) detail: String,
     pub(crate) elapsed_ms: Option<u64>,
@@ -171,15 +173,16 @@ pub(crate) struct AgentExecutionStep {
 }
 
 /// v4.5 交互式意图澄清挂起卡片状态（点选后经 oneshot 频道原地唤醒 Agent）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingUserDecision {
     pub(crate) request: aurry_agent::UserDecisionRequest,
+    #[serde(skip)]
     pub(crate) reply_tx:
         std::sync::Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
     pub(crate) answered_choice: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentTurnRecord {
     pub(crate) id: usize,
     pub(crate) prompt: String,
@@ -187,6 +190,7 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) focused_table_label: Option<String>,
     pub(crate) thinking: String,
     pub(crate) response: String,
+    #[serde(skip)]
     pub(crate) is_streaming: bool,
     pub(crate) error: Option<String>,
     pub(crate) traces: Vec<AgentStepTrace>,
@@ -196,6 +200,7 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) context_lens: Option<AgentContextLensSnapshot>,
     pub(crate) airlock_diff: Option<AirlockDiffReport>,
     pub(crate) tweaks: Vec<InlineTweakSpan>,
+    #[serde(skip)]
     pub(crate) pending_l2: Option<(String, String, u64)>,
     pub(crate) pending_decision: Option<PendingUserDecision>,
     pub(crate) airlock_badge: Option<(usize, usize, SecurityPosture)>,
@@ -620,10 +625,13 @@ fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
     out
 }
 
-/// 轻量悬浮多会话星轨线程记录（按需呼出切换，完整保留该会话的多轮大脑状态与会话级空气锁）
+/// 轻量悬浮多会话星轨线程记录（按需呼出切换，跨关闭/重启完整保留多轮大脑状态、图表产物与所属工作区标签）
 #[derive(Clone)]
 pub(crate) struct AgentSessionRecord {
     pub(crate) id: usize,
+    pub(crate) session_uid: String,
+    pub(crate) workspace_key: String,
+    pub(crate) workspace_label: String,
     pub(crate) title: String,
     pub(crate) updated_label: String,
     pub(crate) turns: Vec<AgentTurnRecord>,
@@ -1776,7 +1784,12 @@ impl AurryWorkspace {
                                                         .text_size(px(10.0))
                                                         .text_color(pal.ink_faint)
                                                         .child(format!(
-                                                            "{} 轮{}{} ",
+                                                            "{}{} 轮{}{}",
+                                                            if sess.workspace_label.is_empty() {
+                                                                String::new()
+                                                            } else {
+                                                                format!("{} · ", sess.workspace_label)
+                                                            },
                                                             sess.turns.len(),
                                                             if art_n > 0 {
                                                                 format!(" · {} 产物", art_n)
@@ -1802,9 +1815,7 @@ impl AurryWorkspace {
                                                     cx.stop_propagation()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.agent_sessions
-                                                        .retain(|s| s.id != del_id);
-                                                    cx.notify();
+                                                    this.delete_archived_agent_session(del_id, cx);
                                                 }))
                                                 .child(vec_icon(
                                                     IconName::X,
@@ -2253,13 +2264,31 @@ impl AurryWorkspace {
                             // 2. 神经思考链与工具轨迹微折叠丝带
                             .when(has_thinking || has_traces || turn.is_streaming, |el| {
                                 let trace_n = turn.traces.len();
+                                let elapsed_suffix = if turn.is_streaming
+                                    && let Some(started) = self.agent_turn_started_at
+                                {
+                                    let secs = started.elapsed().as_secs();
+                                    if secs > 0 {
+                                        format!(" · {}s", secs)
+                                    } else {
+                                        String::new()
+                                    }
+                                } else {
+                                    String::new()
+                                };
                                 let summary_label = if turn.is_streaming {
                                     if has_thinking {
-                                        format!("神经深度推演中 · {} 字", think_chars)
+                                        format!(
+                                            "神经深度推演中 · {} 字{}",
+                                            think_chars, elapsed_suffix
+                                        )
                                     } else if trace_n > 0 {
-                                        format!("正在调度本地引擎 · 第 {} 步", trace_n)
+                                        format!(
+                                            "正在调度本地引擎 · 第 {} 步{}",
+                                            trace_n, elapsed_suffix
+                                        )
                                     } else {
-                                        "正在建立星轨语义映射…".to_string()
+                                        format!("正在等待模型响应…{}", elapsed_suffix)
                                     }
                                 } else {
                                     let mut parts = Vec::new();
@@ -3350,10 +3379,14 @@ impl AurryWorkspace {
                                 )
                             })
                             .child(format!(
-                                "{} · {} · 上限 {} 步",
+                                "{} · {} · {}",
                                 llm_cfg.tool_approval_mode.label_cn(),
                                 llm_cfg.assistant_style.label_cn(),
-                                llm_cfg.max_steps
+                                if llm_cfg.max_steps == 0 {
+                                    "不限步数".to_string()
+                                } else {
+                                    format!("上限 {} 步", llm_cfg.max_steps)
+                                }
                             )),
                     ),
             )

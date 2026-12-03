@@ -2375,29 +2375,38 @@ impl AurryWorkspace {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.accent)
                                                 .on_click(cx.listener(|this, _, win, cx| {
-                                                    let sentence = this
-                                                        .kernel
-                                                        .lock()
-                                                        .sample_secret_row_sentence();
+                                                    let kernel = this.kernel.clone();
                                                     this.refresh_asset_radar(cx);
-                                                    match sentence {
-                                                        Some(s) => {
-                                                            this.airlock_sim_input.update(
-                                                                cx,
-                                                                |st, cx| st.set_value(s, win, cx),
-                                                            );
-                                                            this.show_ephemeral_toast(
-                                                                "已抽取当前库真实涉密行作为测试样本",
-                                                                cx,
-                                                            );
-                                                        }
-                                                        None => {
-                                                            this.show_ephemeral_toast(
-                                                                "当前库暂无涉密列样本，已保留默认测试句",
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }
+                                                    cx.spawn_in(win, async move |this, cx| {
+                                                        let sentence = kernel
+                                                            .call(|k| k.sample_secret_row_sentence())
+                                                            .await
+                                                            .ok()
+                                                            .flatten();
+                                                        let _ = this.update_in(cx, |this, win, cx| {
+                                                            match sentence {
+                                                                Some(s) => {
+                                                                    this.airlock_sim_input.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_value(s, win, cx)
+                                                                        },
+                                                                    );
+                                                                    this.show_ephemeral_toast(
+                                                                        "已抽取当前库真实涉密行作为测试样本",
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                None => {
+                                                                    this.show_ephemeral_toast(
+                                                                        "当前库暂无涉密列样本，已保留默认测试句",
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    })
+                                                    .detach();
                                                 }))
                                                 .child("抽取当前库真实样本"),
                                         )
@@ -3209,7 +3218,7 @@ impl AurryWorkspace {
                                     .flex()
                                     .gap(px(2.0))
                                     .children(
-                                        [(8usize, "8步"), (12, "12步"), (18, "18步"), (24, "24步")]
+                                        [(0usize, "不限"), (16, "16步"), (32, "32步"), (64, "64步")]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(i, (st, lbl))| {

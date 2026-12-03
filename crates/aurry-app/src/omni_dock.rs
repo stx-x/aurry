@@ -28,9 +28,97 @@ impl AurryWorkspace {
             security_posture_visual(self.snapshot.settings.security_posture, pal);
         let in_control = self.snapshot.stage == SpatialStage::Control;
 
+        let active_op = self
+            .active_heavy_op
+            .as_ref()
+            .map(|op| {
+                let secs = op.started_at.elapsed().as_secs_f32();
+                let dur = if secs < 10.0 {
+                    format!("{:.1}s", secs)
+                } else {
+                    format!("{:.0}s", secs)
+                };
+                (op.label.clone(), dur)
+            })
+            .or_else(|| {
+                if self.kernel.has_pending_write_jobs() {
+                    Some(("DuckDB 引擎计算中…".to_string(), String::new()))
+                } else {
+                    None
+                }
+            });
+
         div()
             .flex()
             .items_center()
+            .gap(px(8.0))
+            .when_some(active_op, |el, (label, dur)| {
+                el.child(
+                    div()
+                        .id("active-heavy-op-pill")
+                        .h(px(26.0))
+                        .pl(px(10.0))
+                        .pr(px(5.0))
+                        .rounded_full()
+                        .bg(if pal.is_dark {
+                            rgba(0x182538FF)
+                        } else {
+                            rgba(0xEAF2FCFF)
+                        })
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().size(px(6.5)).rounded_full().bg(pal.accent))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_primary)
+                                .child(label),
+                        )
+                        .when(!dur.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.5))
+                                    .text_color(pal.ink_muted)
+                                    .child(dur),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("cancel-heavy-op-btn")
+                                .cursor_pointer()
+                                .h(px(18.0))
+                                .px(px(7.0))
+                                .rounded_full()
+                                .bg(pal.cinnabar_soft)
+                                .border_1()
+                                .border_color(pal.cinnabar_danger)
+                                .hover(|s| {
+                                    s.bg(pal.cinnabar_danger)
+                                        .text_color(pal.cinnabar_fg)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.cinnabar_danger)
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("立即物理中断正在执行的 DuckDB 计算/导出任务")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_heavy_op(cx);
+                                }))
+                                .child("停止"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("top-prefs-icon-btn")
@@ -1752,7 +1840,7 @@ impl AurryWorkspace {
                         "menu-attach-ref-db",
                         IconName::Link2,
                         pal.ink_secondary,
-                        "挂载只读参考库…",
+                        "挂载协同数据库…",
                         false,
                         pal,
                         ts,
@@ -1781,6 +1869,184 @@ impl AurryWorkspace {
                             );
                         },
                     ))
+                    // Phase 3：多 `.duckdb` 协同工作区管理器（展示全部已挂载库，支持一键切换 只读/读写 与 卸载）
+                    .when(!self.snapshot.attached_databases.is_empty(), |el| {
+                        let attached = self.snapshot.attached_databases.clone();
+                        el.child(div().my(px(4.0)).h(px(1.0)).bg(pal.hairline))
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(3.5))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_faint)
+                                            .child(format!("已挂载协同库 ({})", attached.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(pal.ink_faint)
+                                            .child("跨库 SQL 直接联合查询"),
+                                    ),
+                            )
+                            .children(attached.into_iter().enumerate().map(|(idx, db)| {
+                                let alias_toggle = db.alias.clone();
+                                let alias_detach = db.alias.clone();
+                                let ro = db.read_only;
+                                let path_hint = db
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("外部库")
+                                    .to_string();
+                                div()
+                                    .id(("menu-attached-db", idx))
+                                    .px(px(9.0))
+                                    .py(px(6.5))
+                                    .rounded(px(7.5))
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.5))
+                                                    .child(vec_icon(
+                                                        IconName::Link2,
+                                                        11.5,
+                                                        if ro { pal.accent } else { pal.amber_warn },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .text_size(ts.caption)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.ink_primary)
+                                                            .child(db.alias),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pl(px(17.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .font_features(tabular_nums())
+                                                    .text_size(px(10.0))
+                                                    .text_color(pal.ink_faint)
+                                                    .child(format!(
+                                                        "{} · {} 张表",
+                                                        path_hint, db.table_count
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(("menu-attached-mode", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(6.5))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(if ro {
+                                                        pal.accent_soft
+                                                    } else {
+                                                        pal.amber_soft
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if ro {
+                                                        pal.accent_border
+                                                    } else {
+                                                        pal.amber_warn.opacity(0.45)
+                                                    })
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if ro {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.amber_warn
+                                                    })
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(if ro {
+                                                            "当前只读挂载（点击切换为可读写模式）"
+                                                        } else {
+                                                            "当前读写挂载（点击切回安全只读模式）"
+                                                        })
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            this.apply_action(
+                                                                WorkbenchAction::ToggleAttachedDatabaseMode {
+                                                                    alias: alias_toggle.clone(),
+                                                                },
+                                                                "用户",
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(if ro { "只读" } else { "读写" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("menu-attached-detach", idx))
+                                                    .cursor_pointer()
+                                                    .p(px(3.5))
+                                                    .rounded_full()
+                                                    .hover(|s| s.bg(pal.cinnabar_soft))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("卸载此协同数据库")
+                                                            .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            this.apply_action(
+                                                                WorkbenchAction::DetachExternalDatabase {
+                                                                    alias: alias_detach.clone(),
+                                                                },
+                                                                "用户",
+                                                                win,
+                                                                cx,
+                                                            );
+                                                            this.show_ephemeral_toast(
+                                                                "已安全卸载协同数据库",
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(vec_icon(
+                                                        IconName::X,
+                                                        11.0,
+                                                        pal.ink_muted,
+                                                    )),
+                                            ),
+                                    )
+                            }))
+                    })
                     .when(!recents.is_empty(), |el| {
                         el.child(div().my(px(4.0)).h(px(1.0)).bg(pal.hairline))
                             .children(recents.into_iter().enumerate().map(|(i, r)| {
@@ -2030,7 +2296,7 @@ impl AurryWorkspace {
                                     .text_color(pal.cinnabar_danger)
                                     .on_click(cx.listener(|this, _, win, _cx| {
                                         *this.allow_immediate_close.lock() = true;
-                                        let _ = this.kernel.lock().shutdown();
+                                        this.kernel.shutdown_graceful();
                                         win.remove_window();
                                     }))
                                     .child("销毁并退出"),

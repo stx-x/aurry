@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, FolioViewMode,
-    FontScale, LlmConfig, ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel,
-    SkillKind, TableRef, ThemePreference, VaultPasswordItem, WorkspaceMemoryItem,
+    FontScale, LlmConfig, PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb,
+    SecurityPosture, SensitivityLevel, SkillKind, TableRef, ThemePreference, VaultPasswordItem,
+    WorkspaceMemoryItem,
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -143,7 +144,30 @@ impl MetaStore {
                  masked_payload_preview TEXT NOT NULL,
                  prev_hash TEXT NOT NULL,
                  entry_hash TEXT NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS attached_databases (
+                 workspace_key TEXT NOT NULL,
+                 alias TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 read_only INTEGER NOT NULL DEFAULT 1,
+                 updated_ts INTEGER NOT NULL,
+                 PRIMARY KEY (workspace_key, alias)
+             );
+
+             CREATE TABLE IF NOT EXISTS agent_conversations (
+                 session_id TEXT PRIMARY KEY,
+                 workspace_key TEXT NOT NULL,
+                 workspace_label TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 updated_ts INTEGER NOT NULL,
+                 updated_label TEXT NOT NULL,
+                 turn_count INTEGER NOT NULL DEFAULT 0,
+                 turns_json TEXT NOT NULL,
+                 brain_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_conv_ws_ts
+                 ON agent_conversations(workspace_key, updated_ts DESC);",
         )?;
         // 兼容旧版 meta.sqlite 无损热升级：为 procedural_skills 自动补充 kind 列
         let _ = conn.execute(
@@ -1144,6 +1168,189 @@ impl MetaStore {
 
     pub fn clear_airlock_audit_logs(&self) -> Result<()> {
         self.conn.execute("DELETE FROM airlock_outbound_logs", [])?;
+        Ok(())
+    }
+
+    // ===== Phase 3：多 `.duckdb` 协同工作区挂载关系持久化 =====
+
+    pub fn upsert_attached_database(
+        &self,
+        workspace_key: &str,
+        alias: &str,
+        path: &Path,
+        read_only: bool,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO attached_databases (workspace_key, alias, path, read_only, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(workspace_key, alias) DO UPDATE SET
+                 path = excluded.path,
+                 read_only = excluded.read_only,
+                 updated_ts = excluded.updated_ts",
+            params![
+                workspace_key,
+                alias,
+                path.to_string_lossy().as_ref(),
+                if read_only { 1i64 } else { 0i64 },
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_attached_database(&self, workspace_key: &str, alias: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM attached_databases WHERE workspace_key = ?1 AND alias = ?2",
+            params![workspace_key, alias],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_attached_databases(&self, workspace_key: &str) -> Result<Vec<(String, PathBuf, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT alias, path, read_only
+             FROM attached_databases
+             WHERE workspace_key = ?1
+             ORDER BY updated_ts ASC, alias ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_key], |r| {
+            let alias: String = r.get(0)?;
+            let p: String = r.get(1)?;
+            let ro: i64 = r.get(2)?;
+            Ok((alias, PathBuf::from(p), ro != 0))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn migrate_attached_databases(&self, from_key: &str, to_key: &str) -> Result<()> {
+        let existing = self.list_attached_databases(from_key)?;
+        for (alias, path, ro) in existing {
+            let _ = self.upsert_attached_database(to_key, &alias, &path, ro);
+        }
+        self.conn.execute(
+            "DELETE FROM attached_databases WHERE workspace_key = ?1",
+            params![from_key],
+        )?;
+        Ok(())
+    }
+
+    // ===== 沉浸式 Agent 对话历史持久化（跨关闭/重启完整保留业务上下文与图表产物）=====
+
+    pub fn save_agent_conversation(&self, record: &PersistedAgentSessionRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_conversations (
+                 session_id, workspace_key, workspace_label, title,
+                 updated_ts, updated_label, turn_count, turns_json, brain_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 workspace_key = excluded.workspace_key,
+                 workspace_label = excluded.workspace_label,
+                 title = excluded.title,
+                 updated_ts = excluded.updated_ts,
+                 updated_label = excluded.updated_label,
+                 turn_count = excluded.turn_count,
+                 turns_json = excluded.turns_json,
+                 brain_json = excluded.brain_json",
+            params![
+                record.session_id,
+                record.workspace_key,
+                record.workspace_label,
+                record.title,
+                record.updated_ts,
+                record.updated_label,
+                record.turn_count as i64,
+                record.turns_json,
+                record.brain_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 列出已保存的沉浸式对话（若传入 `prefer_workspace_key`，当前库对话优先排在最前，其他库历史仍完整保留可切换）
+    pub fn list_agent_conversations(
+        &self,
+        prefer_workspace_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PersistedAgentSessionRecord>> {
+        let mut out = Vec::new();
+        let cap = limit.clamp(1, 200) as i64;
+        if let Some(ws) = prefer_workspace_key {
+            let mut stmt = self.conn.prepare(
+                "SELECT session_id, workspace_key, workspace_label, title,
+                        updated_ts, updated_label, turn_count, turns_json, brain_json
+                 FROM agent_conversations
+                 ORDER BY (workspace_key = ?1) DESC, updated_ts DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![ws, cap], |r| {
+                Ok(PersistedAgentSessionRecord {
+                    session_id: r.get(0)?,
+                    workspace_key: r.get(1)?,
+                    workspace_label: r.get(2)?,
+                    title: r.get(3)?,
+                    updated_ts: r.get(4)?,
+                    updated_label: r.get(5)?,
+                    turn_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    turns_json: r.get(7)?,
+                    brain_json: r.get(8)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT session_id, workspace_key, workspace_label, title,
+                        updated_ts, updated_label, turn_count, turns_json, brain_json
+                 FROM agent_conversations
+                 ORDER BY updated_ts DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |r| {
+                Ok(PersistedAgentSessionRecord {
+                    session_id: r.get(0)?,
+                    workspace_key: r.get(1)?,
+                    workspace_label: r.get(2)?,
+                    title: r.get(3)?,
+                    updated_ts: r.get(4)?,
+                    updated_label: r.get(5)?,
+                    turn_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    turns_json: r.get(7)?,
+                    brain_json: r.get(8)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_agent_conversation(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM agent_conversations WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn migrate_agent_conversations(
+        &self,
+        from_key: &str,
+        to_key: &str,
+        new_label: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_conversations
+             SET workspace_key = ?2, workspace_label = ?3
+             WHERE workspace_key = ?1",
+            params![from_key, to_key, new_label],
+        )?;
         Ok(())
     }
 }

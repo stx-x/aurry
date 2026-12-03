@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use aurry_core::WorkbenchKernel;
+use aurry_core::KernelHandle;
 use aurry_proto::{
     AirlockDiffReport, LlmConfig, LlmProviderPreset, LlmWireFormat, ReasoningEffort,
     SecurityPosture,
 };
 use futures_util::StreamExt;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,7 +30,7 @@ pub struct ToolCallItem {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
@@ -111,7 +109,7 @@ pub async fn stream_llm_with_airlock<F>(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     airlock: &mut AirlockSession,
-    kernel: &Arc<Mutex<WorkbenchKernel>>,
+    kernel: &KernelHandle,
     cancel: &AtomicBool,
     mut on_delta: F,
 ) -> Result<LlmStreamOutput>
@@ -131,16 +129,25 @@ where
     if let Err(err) = check_endpoint_network_gate(&endpoint, posture, &config.intranet_cidr_whitelist)
     {
         let reason = format!("{}", err);
-        let _ = kernel.lock().record_airlock_audit(
-            config.provider.label_cn(),
-            &config.model,
-            posture,
-            &endpoint,
-            true,
-            Some(&reason),
-            0,
-            0,
-            "已在建立网络连接前物理阻断，0 字节出境",
+        let provider_lbl = config.provider.label_cn().to_string();
+        let model_owned = config.model.clone();
+        let endpoint_owned = endpoint.clone();
+        let reason_owned = reason.clone();
+        kernel.fire_and_forget(
+            move |k| {
+                let _ = k.record_airlock_audit(
+                    &provider_lbl,
+                    &model_owned,
+                    posture,
+                    &endpoint_owned,
+                    true,
+                    Some(&reason_owned),
+                    0,
+                    0,
+                    "已在建立网络连接前物理阻断，0 字节出境",
+                );
+            },
+            false,
         );
         return Err(err);
     }
@@ -213,89 +220,162 @@ where
         posture,
     };
 
-    // ── 第四道铁闸：写入 SHA-256 防篡改出境审计链（供偏好页实时透视真假值） ──
-    let _ = kernel.lock().record_airlock_audit(
-        config.provider.label_cn(),
-        &config.model,
-        posture,
-        &endpoint,
-        false,
-        None,
-        stats.fpe_count,
-        stats.entity_count,
-        &preview_str,
-    );
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| anyhow!("初始化 HTTP 客户端失败：{}", e))?;
-
-    let mut req = match config.effective_wire_format() {
-        LlmWireFormat::OpenAiCompat => {
-            let mut r = client
-                .post(&endpoint)
-                .header("Content-Type", "application/json");
-            if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                r = r.bearer_auth(k.trim());
-            }
-            r
-        }
-        LlmWireFormat::Anthropic => {
-            let mut r = client
-                .post(&endpoint)
-                .header("Content-Type", "application/json")
-                .header("anthropic-version", "2023-06-01");
-            if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                r = r.header("x-api-key", k.trim());
-            }
-            r
-        }
-        LlmWireFormat::Gemini => {
-            let full_url = if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                format!("{}&key={}", endpoint, k.trim())
-            } else {
-                endpoint.clone()
-            };
-            client
-                .post(full_url)
-                .header("Content-Type", "application/json")
-        }
-    };
-
-    req = req.json(&body);
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow!("连接模型接口失败（{}）：{}", config.provider.label_cn(), e))?;
-
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        let brief: String = err_body.chars().take(360).collect();
-        bail!("模型接口返回错误 HTTP {}：{}", code.as_u16(), brief);
+    // ── 第四道铁闸：异步写入 SHA-256 防篡改出境审计链（不阻塞 LLM 请求热路径） ──
+    {
+        let provider_lbl = config.provider.label_cn().to_string();
+        let model_owned = config.model.clone();
+        let endpoint_owned = endpoint.clone();
+        let preview_owned = preview_str.clone();
+        let fpe_n = stats.fpe_count;
+        let ent_n = stats.entity_count;
+        kernel.fire_and_forget(
+            move |k| {
+                let _ = k.record_airlock_audit(
+                    &provider_lbl,
+                    &model_owned,
+                    posture,
+                    &endpoint_owned,
+                    false,
+                    None,
+                    fpe_n,
+                    ent_n,
+                    &preview_owned,
+                );
+            },
+            false,
+        );
     }
 
-    let mut out = match config.effective_wire_format() {
-        LlmWireFormat::OpenAiCompat => {
-            parse_openai_sse(resp, airlock, stats, cancel, &mut on_delta).await?
+    let mut last_err: Option<anyhow::Error> = None;
+    let max_attempts = 3usize;
+    for attempt in 0..max_attempts {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已按用户要求停止生成");
         }
-        LlmWireFormat::Anthropic => {
-            parse_anthropic_sse(resp, airlock, stats, cancel, &mut on_delta).await?
+        // 第 1 次走默认协议协商；若遇代理/网关 HTTP/2 RST_STREAM 或分块流中断，重试自动降级为 HTTP/1.1 直连并开启 TCP 保活
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Some(Duration::from_secs(20)))
+            .pool_idle_timeout(Duration::from_secs(30));
+        if attempt >= 1 {
+            builder = builder.http1_only();
         }
-        LlmWireFormat::Gemini => {
-            parse_gemini_sse(resp, airlock, stats, cancel, &mut on_delta).await?
+        let client = builder
+            .build()
+            .map_err(|e| anyhow!("初始化 HTTP 客户端失败：{}", e))?;
+
+        let mut req = match config.effective_wire_format() {
+            LlmWireFormat::OpenAiCompat => {
+                let mut r = client
+                    .post(&endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache");
+                if let Some(k) = api_key
+                    && !k.trim().is_empty()
+                {
+                    r = r.bearer_auth(k.trim());
+                }
+                r
+            }
+            LlmWireFormat::Anthropic => {
+                let mut r = client
+                    .post(&endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .header("anthropic-version", "2023-06-01");
+                if let Some(k) = api_key
+                    && !k.trim().is_empty()
+                {
+                    r = r.header("x-api-key", k.trim());
+                }
+                r
+            }
+            LlmWireFormat::Gemini => {
+                let full_url = if let Some(k) = api_key
+                    && !k.trim().is_empty()
+                {
+                    format!("{}&key={}", endpoint, k.trim())
+                } else {
+                    endpoint.clone()
+                };
+                client
+                    .post(full_url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+            }
+        };
+
+        req = req.json(&body);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let err = anyhow!("连接模型接口失败（{}）：{}", config.provider.label_cn(), e);
+                if attempt + 1 < max_attempts && !cancel.load(Ordering::Relaxed) {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            let brief: String = err_body.chars().take(360).collect();
+            let err = anyhow!("模型接口返回错误 HTTP {}：{}", code.as_u16(), brief);
+            // 仅对 429 / 502 / 503 / 504 临时网关抖动自动退避重试
+            let retryable_status = matches!(code.as_u16(), 429 | 502 | 503 | 504);
+            if retryable_status && attempt + 1 < max_attempts && !cancel.load(Ordering::Relaxed) {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(700 * (attempt as u64 + 1))).await;
+                continue;
+            }
+            return Err(err);
         }
-    };
-    out.airlock_diff = Some(diff_report);
-    Ok(out)
+
+        let mut emitted_any = false;
+        let mut tracked_delta = |is_think: bool, chunk: String| {
+            if !chunk.is_empty() {
+                emitted_any = true;
+            }
+            on_delta(is_think, chunk);
+        };
+
+        let parse_res = match config.effective_wire_format() {
+            LlmWireFormat::OpenAiCompat => {
+                parse_openai_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+            }
+            LlmWireFormat::Anthropic => {
+                parse_anthropic_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+            }
+            LlmWireFormat::Gemini => {
+                parse_gemini_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+            }
+        };
+
+        match parse_res {
+            Ok(mut out) => {
+                out.airlock_diff = Some(diff_report);
+                return Ok(out);
+            }
+            Err(e) => {
+                // 若尚未吐出任何首字且非用户主动取消，自动切换 HTTP/1.1 透明重连，彻底消除偶发流中断
+                if !emitted_any && !cancel.load(Ordering::Relaxed) && attempt + 1 < max_attempts {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("连接模型接口失败")))
 }
 
 /// 偏好设置页「一键连通测试」（完整经过第一道网络铁闸与第四道出境记录，返回毫秒耗时）
@@ -303,7 +383,7 @@ pub async fn test_llm_connectivity(
     config: &LlmConfig,
     api_key: Option<&str>,
     posture: SecurityPosture,
-    kernel: &Arc<Mutex<WorkbenchKernel>>,
+    kernel: &KernelHandle,
 ) -> Result<(String, u64)> {
     let started = Instant::now();
     let cancel = AtomicBool::new(false);
@@ -741,25 +821,45 @@ where
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut saw_done = false;
+    let mut saw_finish_reason = false;
+    let mut stream_err_msg: Option<String> = None;
 
-    let mut process_line = |line: String| {
+    let mut process_line = |line: String| -> (bool, bool) {
         let line = line.trim();
         let Some(data) = line.strip_prefix("data:") else {
-            return;
+            return (false, false);
         };
         let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return;
+        if data.is_empty() {
+            return (false, false);
+        }
+        if data == "[DONE]" {
+            return (true, true);
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return;
+            return (false, false);
         };
-        let Some(delta) = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c0| c0.get("delta"))
-        else {
-            return;
+        if let Some(err_obj) = v.get("error")
+            && !err_obj.is_null()
+        {
+            let msg = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| err_obj.to_string());
+            stream_err_msg = Some(msg);
+            return (false, false);
+        }
+        let Some(choice0) = v.get("choices").and_then(|c| c.get(0)) else {
+            return (false, false);
+        };
+        let finished = choice0
+            .get("finish_reason")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty());
+        let Some(delta) = choice0.get("delta") else {
+            return (false, finished);
         };
 
         if let Some(rc) = delta.get("reasoning_content").and_then(|x| x.as_str())
@@ -801,20 +901,42 @@ where
                 }
             }
         }
+        (false, finished)
     };
 
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
-        let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                // 很多代理/网关在发出 `[DONE]` 或 `finish_reason` 后直接断开 TCP 而不发末尾 0-chunk；
+                // 此时数据已 100% 完整，直接平滑收尾，不再误报「读取流式响应中断」！
+                if saw_done || saw_finish_reason {
+                    break;
+                }
+                return Err(anyhow!("读取流式响应中断：{}", e));
+            }
+        };
         reader.push_bytes(&bytes);
         while let Some(line) = reader.next_line() {
-            process_line(line);
+            let (d, f) = process_line(line);
+            saw_done |= d;
+            saw_finish_reason |= f;
+        }
+        if saw_done {
+            break;
         }
     }
     if let Some(tail_line) = reader.flush_remaining() {
-        process_line(tail_line);
+        let _ = process_line(tail_line);
+    }
+    if let Some(err_msg) = stream_err_msg
+        && raw_content.is_empty()
+        && tc_acc.is_empty()
+    {
+        bail!("模型流式返回错误：{}", err_msg);
     }
 
     let tail_r = think_dec.flush(airlock);
@@ -862,17 +984,30 @@ where
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut saw_message_stop = false;
+    let mut saw_stop_reason = false;
 
-    let mut process_line = |line: String| {
+    let mut process_line = |line: String| -> (bool, bool) {
         let line = line.trim();
         let Some(data) = line.strip_prefix("data:") else {
-            return;
+            return (false, false);
         };
         let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-            return;
+            return (false, false);
         };
         let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
+            "message_stop" => {
+                return (true, true);
+            }
+            "message_delta" => {
+                let stopped = v
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                return (false, stopped);
+            }
             "content_block_start" => {
                 let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                 if let Some(cb) = v.get("content_block")
@@ -926,20 +1061,34 @@ where
             }
             _ => {}
         }
+        (false, false)
     };
 
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
-        let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                if saw_message_stop || saw_stop_reason {
+                    break;
+                }
+                return Err(anyhow!("读取流式响应中断：{}", e));
+            }
+        };
         reader.push_bytes(&bytes);
         while let Some(line) = reader.next_line() {
-            process_line(line);
+            let (ms, sr) = process_line(line);
+            saw_message_stop |= ms;
+            saw_stop_reason |= sr;
+        }
+        if saw_message_stop {
+            break;
         }
     }
     if let Some(tail_line) = reader.flush_remaining() {
-        process_line(tail_line);
+        let _ = process_line(tail_line);
     }
 
     let tail_r = think_dec.flush(airlock);
@@ -986,23 +1135,29 @@ where
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tool_calls = Vec::new();
     let mut tc_seq = 0usize;
+    let mut saw_finish_reason = false;
 
-    let mut process_line = |line: String| {
+    let mut process_line = |line: String| -> bool {
         let line = line.trim();
         let Some(data) = line.strip_prefix("data:") else {
-            return;
+            return false;
         };
         let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-            return;
+            return false;
         };
-        let Some(parts) = v
-            .get("candidates")
-            .and_then(|c| c.get(0))
-            .and_then(|c0| c0.get("content"))
+        let Some(cand0) = v.get("candidates").and_then(|c| c.get(0)) else {
+            return false;
+        };
+        let finished = cand0
+            .get("finishReason")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty());
+        let Some(parts) = cand0
+            .get("content")
             .and_then(|ct| ct.get("parts"))
             .and_then(|p| p.as_array())
         else {
-            return;
+            return finished;
         };
         for part in parts {
             if let Some(txt) = part.get("text").and_then(|x| x.as_str())
@@ -1029,20 +1184,29 @@ where
                 });
             }
         }
+        finished
     };
 
     while let Some(chunk_res) = byte_stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             bail!("已按用户要求停止生成");
         }
-        let bytes = chunk_res.map_err(|e| anyhow!("读取流式响应中断：{}", e))?;
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                if saw_finish_reason {
+                    break;
+                }
+                return Err(anyhow!("读取流式响应中断：{}", e));
+            }
+        };
         reader.push_bytes(&bytes);
         while let Some(line) = reader.next_line() {
-            process_line(line);
+            saw_finish_reason |= process_line(line);
         }
     }
     if let Some(tail_line) = reader.flush_remaining() {
-        process_line(tail_line);
+        let _ = process_line(tail_line);
     }
 
     let tail_c = content_dec.flush(airlock);

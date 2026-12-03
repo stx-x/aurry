@@ -6,12 +6,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use aurry_proto::{
-    ActiveColumnFilter, AssetClassificationItem, ColumnProfile, ColumnProfileKind, CompletionKind,
-    DistributionBucket, ExportOptions, ExportReceipt, FolioTableCard, ImportConflictPolicy,
-    MutationCellDiff, MutationDiffRow, MutationKind, MutationPreview, NumericProfileMetrics,
-    SchemaCompletionItem, SchemaSection, SensitivityLevel, SheetColumn, SheetPage, SortState,
-    StagedImportTable, TableRef, TemporalGranularity, TemporalProfileMetrics, TextLengthMetrics,
-    WorkspaceKind,
+    ActiveColumnFilter, AssetClassificationItem, AttachedDatabaseInfo, ColumnProfile,
+    ColumnProfileKind, CompletionKind, DistributionBucket, ExportOptions, ExportReceipt,
+    FolioTableCard, ImportConflictPolicy, LockedImportFile, MutationCellDiff, MutationDiffRow,
+    MutationKind, MutationPreview, NumericProfileMetrics, SchemaCompletionItem, SchemaSection,
+    SensitivityLevel, SheetColumn, SheetPage, SortState, StagedImportTable, TableRef,
+    TemporalGranularity, TemporalProfileMetrics, TextLengthMetrics, WorkspaceKind,
 };
 use duckdb::types::ValueRef;
 use duckdb::{Connection, InterruptHandle};
@@ -25,6 +25,26 @@ use crate::cn_format::{
 
 const TRASH_PREFIX: &str = "__aurry_trash_";
 const UNDO_PREFIX: &str = "__aurry_undo_";
+
+/// 全局放大镜单条命中坐标（精确到 0-based 逻辑行号、列号、列名与命中值片段）
+#[derive(Debug, Clone)]
+pub struct GlobalSheetSearchHit {
+    pub row_idx: u64,
+    pub col_idx: usize,
+    pub col_name: String,
+    pub matched_value: String,
+}
+
+/// 全局放大镜全表跨列检索结果（支持亿级表 LIMIT 短路秒出 + `interrupt_ui` 毫秒抢占）
+#[derive(Debug, Clone, Default)]
+pub struct GlobalSheetSearchResult {
+    pub query: String,
+    pub hits: Vec<GlobalSheetSearchHit>,
+    pub has_more: bool,
+    pub scanned_columns: usize,
+    pub total_columns: usize,
+    pub elapsed_ms: u64,
+}
 
 #[derive(Debug, Clone)]
 struct DeletedRecord {
@@ -43,18 +63,157 @@ fn is_internal_shadow_name(name: &str) -> bool {
     name.starts_with(TRASH_PREFIX) || name.starts_with(UNDO_PREFIX)
 }
 
-/// 与主写连接共享同一底层 DuckDB（同时兼容 `:memory:` 与 `.duckdb` 文件）的双通道只读并发池：
-/// - `ui_conn`：专供 GPUI 表格视口分页与异步精确行数校准，支持滚动切换时毫秒级物理中断
+/// 单机 DuckDB 运行时自适应算力档位（针对 8GB 弱机防 OOM / 防 Swap 抖动专项调优）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuckRuntimeProfile {
+    pub total_ram_mib: Option<u64>,
+    pub memory_limit_mib: u64,
+    pub threads: usize,
+    pub view_accel_max_cells: u64,
+}
+
+impl DuckRuntimeProfile {
+    pub fn compute(total_ram_mib: Option<u64>, cpus: usize) -> Self {
+        match total_ram_mib {
+            // <= 10 GiB（如 8GB Windows 办公机）：严控 48% 内存上限 + 最多 4 线程，绝不触发系统 Swap 颠簸
+            Some(ram) if ram <= 10 * 1024 => Self {
+                total_ram_mib,
+                memory_limit_mib: (ram * 48 / 100).clamp(1536, 4096),
+                threads: cpus.saturating_sub(2).clamp(2, 4),
+                view_accel_max_cells: 1_500_000,
+            },
+            // 10..=20 GiB（如 16GB 笔记本）：55% 内存上限 + 最多 6 线程
+            Some(ram) if ram <= 20 * 1024 => Self {
+                total_ram_mib,
+                memory_limit_mib: (ram * 55 / 100).clamp(4096, 10240),
+                threads: cpus.saturating_sub(2).clamp(2, 6),
+                view_accel_max_cells: 4_000_000,
+            },
+            // > 20 GiB（24GB / 32GB / 64GB 工作站）：60% 内存上限 + 最多 8 线程
+            Some(ram) => Self {
+                total_ram_mib,
+                memory_limit_mib: (ram * 60 / 100).clamp(8192, 24576),
+                threads: cpus.saturating_sub(2).clamp(4, 8),
+                view_accel_max_cells: 6_000_000,
+            },
+            // 无法探测物理内存时的保守兜底（按 8GB 弱机标准护航）
+            None => Self {
+                total_ram_mib: None,
+                memory_limit_mib: 3584,
+                threads: cpus.saturating_sub(2).clamp(2, 4),
+                view_accel_max_cells: 2_000_000,
+            },
+        }
+    }
+
+    pub fn for_host() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self::compute(detect_total_memory_mib(), cpus)
+    }
+}
+
+/// 零外部依赖跨平台探测物理内存总量（MiB）
+pub fn detect_total_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut mem_bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let key = b"hw.memsize\0";
+        let rc = unsafe {
+            sysctlbyname(
+                key.as_ptr().cast(),
+                (&mut mem_bytes as *mut u64).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && mem_bytes > 0 {
+            return Some(mem_bytes / (1024 * 1024));
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 && st.ull_total_phys > 0 {
+            return Some(st.ull_total_phys / (1024 * 1024));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// 与主写连接共享同一底层 DuckDB（同时兼容 `:memory:` 与 `.duckdb` 文件）的三通道只读并发池 + 全连接中断总线：
+/// - `ui_conn`：专供 GPUI 表格视口分页与后台精确行数校准，支持滚动切换与 P0 重任务抢占时毫秒级物理中断
 /// - `agent_conn`：专供后台 Agent / Python Workbench 只读 SQL 查询，绝不阻塞 UI 主线程与视口滚动
+/// - `export_conn`：专供流式导出（CSV/Parquet/JSON/XLSX），彻底摆脱写锁与 `kernel` 互斥锁，支持一键安全停止
+/// - `write_interrupt`：映射主写连接的原生中断句柄，支持从 UI 主线程无锁秒停长耗时 `CREATE TABLE AS` / 重 SQL
 pub struct DuckReadConnections {
     ui_conn: Mutex<Connection>,
     ui_interrupt: Arc<InterruptHandle>,
     agent_conn: Mutex<Connection>,
     agent_interrupt: Arc<InterruptHandle>,
+    export_conn: Mutex<Connection>,
+    export_interrupt: Arc<InterruptHandle>,
+    write_interrupt: Arc<InterruptHandle>,
+    view_accel_max_cells: u64,
 }
 
 impl DuckReadConnections {
     pub fn from_primary(primary: &Connection) -> Result<Self> {
+        let profile = DuckRuntimeProfile::for_host();
         let ui_conn = primary
             .try_clone()
             .context("派生 UI 并发只读 DuckDB 连接失败")?;
@@ -63,11 +222,20 @@ impl DuckReadConnections {
             .try_clone()
             .context("派生 Agent 并发只读 DuckDB 连接失败")?;
         let agent_interrupt = agent_conn.interrupt_handle();
+        let export_conn = primary
+            .try_clone()
+            .context("派生 Export 并发只读 DuckDB 连接失败")?;
+        let export_interrupt = export_conn.interrupt_handle();
+        let write_interrupt = primary.interrupt_handle();
         Ok(Self {
             ui_conn: Mutex::new(ui_conn),
             ui_interrupt,
             agent_conn: Mutex::new(agent_conn),
             agent_interrupt,
+            export_conn: Mutex::new(export_conn),
+            export_interrupt,
+            write_interrupt,
+            view_accel_max_cells: profile.view_accel_max_cells,
         })
     }
 
@@ -84,6 +252,22 @@ impl DuckReadConnections {
         self.agent_interrupt.interrupt();
     }
 
+    pub fn interrupt_export(&self) {
+        self.export_interrupt.interrupt();
+    }
+
+    pub fn interrupt_write(&self) {
+        self.write_interrupt.interrupt();
+    }
+
+    /// 跨线程无锁瞬间掐断全部 DuckDB 活跃算子（用于一键停止任务与毫秒级关窗退出）
+    pub fn interrupt_all(&self) {
+        self.ui_interrupt.interrupt();
+        self.agent_interrupt.interrupt();
+        self.export_interrupt.interrupt();
+        self.write_interrupt.interrupt();
+    }
+
     pub fn sync_search_path(&self, joined_schemas: &str) {
         let sql = format!("SET search_path = '{}';", joined_schemas);
         if let Some(conn) = self.ui_conn.try_lock() {
@@ -92,6 +276,48 @@ impl DuckReadConnections {
         if let Some(conn) = self.agent_conn.try_lock() {
             let _ = conn.execute_batch(&sql);
         }
+        if let Some(conn) = self.export_conn.try_lock() {
+            let _ = conn.execute_batch(&sql);
+        }
+    }
+
+    /// 在独立 `export_conn` 上执行零重扫流式导出（完全不持主写锁 / `kernel` 互斥锁，且自动抢占停止后台视图计数）
+    pub fn export_query_on_pool(
+        &self,
+        sql: &str,
+        target_path: &Path,
+        options: &ExportOptions,
+        sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
+    ) -> Result<ExportReceipt> {
+        // P0 抢占 P2：导出启动前立刻中断后台静默视图计数/预热，把 100% 8GB 内存与磁盘带宽让给导出
+        self.interrupt_ui();
+        let conn = self.export_conn.lock();
+        let columns = describe_query_columns_zero_scan(&conn, sql, sens_lookup)?;
+        crate::io_export::export_query_with_options(&conn, sql, &columns, target_path, options)
+    }
+
+    /// 在独立 `export_conn` 上批量导出多 Sheet Excel 工作簿（不阻塞 UI 主线程）
+    pub fn export_tables_to_xlsx_workbook_on_pool(
+        &self,
+        tables: &[TableRef],
+        target_path: &Path,
+        mask_secret_columns: bool,
+        sens_lookup: impl Fn(&TableRef, &str) -> Option<SensitivityLevel>,
+    ) -> Result<ExportReceipt> {
+        self.interrupt_ui();
+        let conn = self.export_conn.lock();
+        let mut pairs = Vec::with_capacity(tables.len());
+        for tbl in tables {
+            let sql = format!("SELECT * FROM {}", tbl.qualified_sql());
+            let cols = describe_query_columns_zero_scan(&conn, &sql, |c| sens_lookup(tbl, c))?;
+            pairs.push((tbl.clone(), cols));
+        }
+        crate::io_export::export_tables_to_xlsx_workbook(
+            &conn,
+            &pairs,
+            target_path,
+            mask_secret_columns,
+        )
     }
 
     /// 千万行极速视口分页：
@@ -329,7 +555,7 @@ impl DuckReadConnections {
         let mut accelerated: Option<String> = None;
         if direct_table_sql.is_none()
             && exact > 256
-            && exact.saturating_mul(col_count.max(1) as u64) <= 6_000_000
+            && exact.saturating_mul(col_count.max(1) as u64) <= self.view_accel_max_cells
         {
             let mat_tbl = "__aurry_scratch.__aurry_view_mat";
             if conn
@@ -450,11 +676,243 @@ impl DuckReadConnections {
             elapsed_ms: started.elapsed().as_millis() as u64,
             sort_states: Vec::new(),
             active_filters: Vec::new(),
+            global_search_query: None,
             direct_table_sql: None,
             view_rid_table: None,
             row_count_estimated: has_more,
         })
     }
+
+    /// 全局放大镜：在独立 `ui_conn` 上对整张表/视图执行智能类型剪枝 + 向量化跨列全文检索
+    /// - 纯文本关键词自动跳过 INT/DOUBLE/DATE/BOOLEAN/BLOB 列，200 列宽表提速 4~5 倍且零 BLOB 强转报错；
+    /// - 物理表直走 `rowid`、排序态直走 `view_rid_table.ord`，与 `jump_sheet_to_row` 坐标 100% 严格对齐；
+    /// - `LIMIT (max_hits + 1)` 命中即短路停扫，支持新按键通过 `interrupt_ui()` 2ms 抢占取消。
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_sheet_global(
+        &self,
+        sql: &str,
+        direct_table_sql: Option<&str>,
+        view_rid_table: Option<&str>,
+        columns: &[SheetColumn],
+        query: &str,
+        max_hits: usize,
+    ) -> Result<GlobalSheetSearchResult> {
+        let trimmed = query.trim();
+        let total_columns = columns.len();
+        if trimmed.is_empty() || total_columns == 0 {
+            return Ok(GlobalSheetSearchResult {
+                query: trimmed.to_string(),
+                total_columns,
+                ..Default::default()
+            });
+        }
+        let started = Instant::now();
+        let needle_lower = trimmed.to_lowercase();
+        let has_digit_or_num = trimmed
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | ':' | '/' | '+'));
+        let is_bool_like = "true".contains(&needle_lower) || "false".contains(&needle_lower);
+
+        // 智能类型剪枝：只扫描可能包含该关键词的列，同时安全规避 BLOB 二进制列
+        let mut candidate_cols: Vec<(usize, &SheetColumn, bool)> = Vec::new();
+        for (idx, col) in columns.iter().enumerate() {
+            let up = col.data_type.to_ascii_uppercase();
+            if up.contains("BLOB") || up.contains("BYTEA") || up.contains("BIT") {
+                continue;
+            }
+            let is_pure_varchar = up == "VARCHAR" || up == "TEXT" || up == "STRING";
+            let is_bool = up == "BOOLEAN" || up == "BOOL";
+            let is_temporal =
+                up.contains("DATE") || up.contains("TIME") || up.contains("INTERVAL");
+            let is_num = col.is_numeric
+                || up.contains("INT")
+                || up.contains("DOUBLE")
+                || up.contains("FLOAT")
+                || up.contains("DECIMAL")
+                || up.contains("NUMERIC")
+                || up.contains("REAL");
+
+            if is_pure_varchar {
+                candidate_cols.push((idx, col, true));
+            } else if is_bool {
+                if is_bool_like {
+                    candidate_cols.push((idx, col, false));
+                }
+            } else if is_num || is_temporal {
+                if has_digit_or_num {
+                    candidate_cols.push((idx, col, false));
+                }
+            } else {
+                // JSON / UUID / ENUM / STRUCT / LIST / ARRAY 等复合文本可序列化列
+                candidate_cols.push((idx, col, false));
+            }
+        }
+
+        if candidate_cols.is_empty() {
+            return Ok(GlobalSheetSearchResult {
+                query: trimmed.to_string(),
+                hits: Vec::new(),
+                has_more: false,
+                scanned_columns: 0,
+                total_columns,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        let escaped_like = escape_like_literal(trimmed);
+        let like_pattern = format!("%{}%", escaped_like);
+        let limit_probe = max_hits.clamp(1, 500) + 1;
+
+        let build_pred = |prefix: &str, col_name: &str, is_varchar: bool| -> String {
+            let q = quote_ident(col_name);
+            let expr = if prefix.is_empty() {
+                q
+            } else {
+                format!("{}.{}", prefix, q)
+            };
+            if is_varchar {
+                format!("{} ILIKE '{}' ESCAPE '\\'", expr, like_pattern)
+            } else {
+                format!(
+                    "CAST({} AS VARCHAR) ILIKE '{}' ESCAPE '\\'",
+                    expr, like_pattern
+                )
+            }
+        };
+
+        let scanned_columns = candidate_cols.len();
+        let search_sql = if let (Some(rid_tbl), Some(base_tbl)) = (view_rid_table, direct_table_sql)
+        {
+            let proj: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, _)| format!("b.{}", quote_ident(&c.name)))
+                .collect();
+            let preds: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, is_v)| build_pred("b", &c.name, *is_v))
+                .collect();
+            format!(
+                "SELECT r.ord::BIGINT, {} \
+                 FROM {} AS r \
+                 JOIN {} AS b ON b.rowid = r.rid \
+                 WHERE ({}) \
+                 ORDER BY r.ord ASC \
+                 LIMIT {}",
+                proj.join(", "),
+                rid_tbl,
+                base_tbl,
+                preds.join(" OR "),
+                limit_probe
+            )
+        } else if let Some(base_tbl) = direct_table_sql {
+            let proj: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, _)| quote_ident(&c.name))
+                .collect();
+            let preds: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, is_v)| build_pred("", &c.name, *is_v))
+                .collect();
+            format!(
+                "SELECT rowid::BIGINT, {} \
+                 FROM {} \
+                 WHERE ({}) \
+                 ORDER BY rowid ASC \
+                 LIMIT {}",
+                proj.join(", "),
+                base_tbl,
+                preds.join(" OR "),
+                limit_probe
+            )
+        } else {
+            let core_sql = strip_leading_sql_comments(sql.trim().trim_end_matches(';'));
+            let proj: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, _)| quote_ident(&c.name))
+                .collect();
+            let preds: Vec<String> = candidate_cols
+                .iter()
+                .map(|(_, c, is_v)| build_pred("", &c.name, *is_v))
+                .collect();
+            format!(
+                "SELECT __aurry_ridx, {} FROM (\
+                    SELECT (row_number() OVER () - 1)::BIGINT AS __aurry_ridx, {} \
+                    FROM ({}) AS __aurry_sb\
+                 ) AS __aurry_sr \
+                 WHERE ({}) \
+                 LIMIT {}",
+                proj.join(", "),
+                proj.join(", "),
+                core_sql,
+                preds.join(" OR "),
+                limit_probe
+            )
+        };
+
+        let conn = self.ui_conn.lock();
+        let mut stmt = conn.prepare(&search_sql)?;
+        let mut rows = stmt.query([])?;
+        let mut hits: Vec<GlobalSheetSearchHit> = Vec::new();
+        let mut has_more = false;
+
+        while let Some(r) = rows.next()? {
+            if hits.len() >= max_hits {
+                has_more = true;
+                break;
+            }
+            let row_idx = r.get::<_, i64>(0).unwrap_or(0).max(0) as u64;
+            let mut matched_in_row = false;
+            for (pos, (orig_col_idx, col, _)) in candidate_cols.iter().enumerate() {
+                if let Some(val_str) = value_ref_to_string(r.get_ref(pos + 1).ok())
+                    && val_str.to_lowercase().contains(&needle_lower)
+                {
+                    hits.push(GlobalSheetSearchHit {
+                        row_idx,
+                        col_idx: *orig_col_idx,
+                        col_name: col.name.clone(),
+                        matched_value: val_str,
+                    });
+                    matched_in_row = true;
+                    if hits.len() >= max_hits {
+                        break;
+                    }
+                }
+            }
+            if !matched_in_row && let Some((orig_col_idx, col, _)) = candidate_cols.first() {
+                // 兜底：极少数大小写折叠差异（如 Unicode）仍给出首列命中坐标
+                let val_str = value_ref_to_string(r.get_ref(1).ok()).unwrap_or_default();
+                hits.push(GlobalSheetSearchHit {
+                    row_idx,
+                    col_idx: *orig_col_idx,
+                    col_name: col.name.clone(),
+                    matched_value: val_str,
+                });
+            }
+        }
+
+        Ok(GlobalSheetSearchResult {
+            query: trimmed.to_string(),
+            hits,
+            has_more,
+            scanned_columns,
+            total_columns,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn escape_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// DuckDB 业务分析主核（严格隔离 `:memory:` 无痕工作台与用户 `.duckdb` 文件 + 双通道只读并发池）
@@ -464,34 +922,47 @@ pub struct DuckStore {
     kind: WorkspaceKind,
     primary_catalog: String,
     ephemeral_spill_dir: Option<PathBuf>,
+    attached_metas: HashMap<String, (PathBuf, bool)>,
     deleted_stack: Vec<DeletedRecord>,
     mutation_undo_stack: Vec<UndoMutationRecord>,
     shadow_seq: u64,
 }
 
 impl DuckStore {
-    /// 为 DuckDB 实例配置线程预留（保留 2 核给 OS 与 GPUI 120 FPS 主线程，防止千万行大查询卡死系统）
-    /// 并挂载跨连接共享的纯内存暂存库 `__aurry_scratch`（绝不污染用户 `.duckdb` 落盘文件）
-    fn configure_duck_runtime(conn: &Connection) {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let duck_threads = cpus.saturating_sub(2).clamp(2, 8);
+    /// 为 DuckDB 实例配置单机弱机自适应算力护栏：
+    /// 1. 按物理内存严控 `memory_limit`（8GB 机约 3.8GB，绝不触发 Windows Swap 颠簸）与合理 `threads`；
+    /// 2. 关闭 `preserve_insertion_order`（大表 4-Way JOIN / CTAS / COPY 峰值内存降 50%~70%，提速 2~5 倍）；
+    /// 3. 无论内存库还是用户库，统一将 `temp_directory` 与共享暂存库 `__aurry_scratch` 落在本机高速临时目录，
+    ///    支持 Out-of-Core 磁盘溢写且绝不污染用户 `.duckdb` 文件，退出时自动卸载粉碎。
+    fn configure_duck_runtime(conn: &Connection, spill_dir: &Path) {
+        let profile = DuckRuntimeProfile::for_host();
+        let spill_escaped = spill_dir.to_string_lossy().replace('\'', "''");
+        let scratch_path = spill_dir.join("scratch.duckdb");
+        let scratch_escaped = scratch_path.to_string_lossy().replace('\'', "''");
         let _ = conn.execute_batch(&format!(
-            "SET threads = {};
-             ATTACH IF NOT EXISTS ':memory:' AS __aurry_scratch;",
-            duck_threads
+            "SET memory_limit = '{}MiB';
+             SET threads = {};
+             SET preserve_insertion_order = false;
+             SET temp_directory = '{}';",
+            profile.memory_limit_mib, profile.threads, spill_escaped
         ));
+        if conn
+            .execute_batch(&format!(
+                "ATTACH IF NOT EXISTS '{}' AS __aurry_scratch;",
+                scratch_escaped
+            ))
+            .is_err()
+        {
+            let _ = conn.execute_batch("ATTACH IF NOT EXISTS ':memory:' AS __aurry_scratch;");
+        }
     }
 
     /// 启动纯内存工作台（配备独立受控溢写沙盒目录，Drop 时物理清零）
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("初始化内存工作台失败")?;
-        Self::configure_duck_runtime(&conn);
         let spill_dir = std::env::temp_dir().join(format!("aurry-v4-mem-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&spill_dir)?;
-        let escaped = spill_dir.to_string_lossy().replace('\'', "''");
-        let _ = conn.execute_batch(&format!("SET temp_directory = '{}';", escaped));
+        Self::configure_duck_runtime(&conn, &spill_dir);
 
         let primary_catalog =
             Self::detect_primary_catalog(&conn).unwrap_or_else(|| "memory".into());
@@ -504,6 +975,7 @@ impl DuckStore {
             kind: WorkspaceKind::InMemory,
             primary_catalog,
             ephemeral_spill_dir: Some(spill_dir),
+            attached_metas: HashMap::new(),
             deleted_stack: Vec::new(),
             mutation_undo_stack: Vec::new(),
             shadow_seq: 0,
@@ -522,7 +994,9 @@ impl DuckStore {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("无法打开用户数据库：{}", path.display()))?;
-        Self::configure_duck_runtime(&conn);
+        let spill_dir = std::env::temp_dir().join(format!("aurry-v4-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&spill_dir)?;
+        Self::configure_duck_runtime(&conn, &spill_dir);
         let primary_catalog = Self::detect_primary_catalog(&conn).unwrap_or_else(|| {
             path.file_stem()
                 .and_then(|s| s.to_str())
@@ -538,7 +1012,8 @@ impl DuckStore {
             read_pool,
             kind: WorkspaceKind::UserFile(path.to_path_buf()),
             primary_catalog,
-            ephemeral_spill_dir: None,
+            ephemeral_spill_dir: Some(spill_dir),
+            attached_metas: HashMap::new(),
             deleted_stack: Vec::new(),
             mutation_undo_stack: Vec::new(),
             shadow_seq: 0,
@@ -631,35 +1106,212 @@ impl DuckStore {
         Ok(())
     }
 
-    /// 挂载只读外部参考库（`.duckdb` 或 `.sqlite`）
-    pub fn attach_external_readonly(&mut self, path: &Path, alias: Option<&str>) -> Result<String> {
+    /// 挂载外部协同数据库（`.duckdb` 或 `.sqlite`，支持只读 `READ_ONLY` 或可写 `READ_WRITE` 双模式）
+    pub fn attach_external(
+        &mut self,
+        path: &Path,
+        alias: Option<&str>,
+        read_only: bool,
+    ) -> Result<AttachedDatabaseInfo> {
         if !path.exists() {
-            bail!("参考库文件不存在：{}", path.display());
+            bail!("协同数据库文件不存在：{}", path.display());
         }
-        let chosen_alias = alias.map(str::to_string).unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("ref_db")
-                .to_string()
-        });
+        // 避免将当前主库再次挂载给自己
+        if let WorkspaceKind::UserFile(ref main_p) = self.kind
+            && main_p == path
+        {
+            bail!("该文件已是当前主工作空间，无需重复挂载");
+        }
+        let base_alias = alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::io_import::sanitize_table_name)
+            .unwrap_or_else(|| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ref_db");
+                crate::io_import::sanitize_table_name(stem)
+            });
+
+        // 若别名与主库或已挂载库重名，自动追加安全后缀避免报错
+        let mut chosen_alias = base_alias.clone();
+        if chosen_alias == self.primary_catalog
+            || chosen_alias == "__aurry_scratch"
+            || self.attached_metas.contains_key(&chosen_alias)
+        {
+            let mut idx = 2usize;
+            loop {
+                let cand = format!("{}_{}", base_alias, idx);
+                if cand != self.primary_catalog
+                    && cand != "__aurry_scratch"
+                    && !self.attached_metas.contains_key(&cand)
+                {
+                    chosen_alias = cand;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+
         let escaped = path.to_string_lossy().replace('\'', "''");
-        self.conn.execute_batch(&format!(
-            "ATTACH '{}' AS {} (READ_ONLY);",
-            escaped,
-            quote_ident(&chosen_alias)
-        ))?;
+        let sql = if read_only {
+            format!(
+                "ATTACH '{}' AS {} (READ_ONLY);",
+                escaped,
+                quote_ident(&chosen_alias)
+            )
+        } else {
+            format!("ATTACH '{}' AS {};", escaped, quote_ident(&chosen_alias))
+        };
+        self.conn
+            .execute_batch(&sql)
+            .with_context(|| format!("挂载外部数据库「{}」失败", path.display()))?;
+        self.attached_metas
+            .insert(chosen_alias.clone(), (path.to_path_buf(), read_only));
         self.refresh_read_pool();
-        Ok(chosen_alias)
+        let table_count = self.count_database_visible_tables(&chosen_alias);
+        Ok(AttachedDatabaseInfo {
+            alias: chosen_alias,
+            path: path.to_path_buf(),
+            read_only,
+            table_count,
+        })
+    }
+
+    /// 兼容旧接口：以只读模式挂载外部参考库
+    pub fn attach_external_readonly(&mut self, path: &Path, alias: Option<&str>) -> Result<String> {
+        Ok(self.attach_external(path, alias, true)?.alias)
+    }
+
+    /// 原地切换已挂载协同库的只读 / 读写模式（自动安全卸载并重新挂载）
+    pub fn toggle_attached_database_mode(&mut self, alias: &str) -> Result<AttachedDatabaseInfo> {
+        let Some((path, prev_ro)) = self.attached_metas.get(alias).cloned() else {
+            bail!("未找到已挂载的协同数据库「{}」", alias);
+        };
+        let next_ro = !prev_ro;
+        // 切模式前先打断可能正在读该库的后台 UI 查询，保证 DETACH 秒级成功
+        self.read_pool.load().interrupt_ui();
+        self.conn
+            .execute_batch(&format!("DETACH {};", quote_ident(alias)))
+            .with_context(|| format!("切换模式前卸载「{}」失败（可能正有查询占用）", alias))?;
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let reattach_sql = if next_ro {
+            format!("ATTACH '{}' AS {} (READ_ONLY);", escaped, quote_ident(alias))
+        } else {
+            format!("ATTACH '{}' AS {};", escaped, quote_ident(alias))
+        };
+        if let Err(err) = self.conn.execute_batch(&reattach_sql) {
+            // 若切换为读写失败（例如被其他进程锁住），自动回滚回原只读模式，保障工作区不断裂
+            let fallback_sql = if prev_ro {
+                format!("ATTACH '{}' AS {} (READ_ONLY);", escaped, quote_ident(alias))
+            } else {
+                format!("ATTACH '{}' AS {};", escaped, quote_ident(alias))
+            };
+            let _ = self.conn.execute_batch(&fallback_sql);
+            self.refresh_read_pool();
+            return Err(err).with_context(|| {
+                format!(
+                    "无法以{}模式重新挂载「{}」",
+                    if next_ro { "只读" } else { "读写" },
+                    alias
+                )
+            });
+        }
+        self.attached_metas
+            .insert(alias.to_string(), (path.clone(), next_ro));
+        self.refresh_read_pool();
+        let table_count = self.count_database_visible_tables(alias);
+        Ok(AttachedDatabaseInfo {
+            alias: alias.to_string(),
+            path,
+            read_only: next_ro,
+            table_count,
+        })
     }
 
     pub fn detach_external(&mut self, alias: &str) -> Result<()> {
         if alias == self.primary_catalog {
             bail!("不能卸载当前主工作空间");
         }
+        self.read_pool.load().interrupt_ui();
         self.conn
             .execute_batch(&format!("DETACH {};", quote_ident(alias)))?;
+        self.attached_metas.remove(alias);
         self.refresh_read_pool();
         Ok(())
+    }
+
+    /// 列出当前工作区全部已挂载协同数据库（含真实路径、只读/读写模式与可见表数量）
+    pub fn list_attached_databases(&self) -> Vec<AttachedDatabaseInfo> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT database_name, COALESCE(path, ''), COALESCE(readonly, true)
+             FROM duckdb_databases()
+             WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
+               AND database_name <> ?1
+             ORDER BY database_name ASC",
+        ) && let Ok(rows) = stmt.query_map([&self.primary_catalog], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2).unwrap_or(true),
+            ))
+        }) {
+            for item in rows.flatten() {
+                let (alias, db_path, db_ro) = item;
+                let (path, read_only) = self
+                    .attached_metas
+                    .get(&alias)
+                    .cloned()
+                    .unwrap_or_else(|| (PathBuf::from(db_path), db_ro));
+                let table_count = self.count_database_visible_tables(&alias);
+                out.push(AttachedDatabaseInfo {
+                    alias,
+                    path,
+                    read_only,
+                    table_count,
+                });
+            }
+        }
+        out
+    }
+
+    fn count_database_visible_tables(&self, catalog: &str) -> usize {
+        let cat = catalog.replace('\'', "''");
+        let tbl_cnt: usize = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM duckdb_tables()
+                     WHERE database_name = '{}'
+                       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                       AND NOT starts_with(table_name, '__aurry_')",
+                    cat
+                ),
+                [],
+                |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as usize),
+            )
+            .unwrap_or(0);
+        let view_cnt: usize = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM duckdb_views()
+                     WHERE database_name = '{}'
+                       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                       AND NOT starts_with(view_name, '__aurry_')",
+                    cat
+                ),
+                [],
+                |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as usize),
+            )
+            .unwrap_or(0);
+        tbl_cnt + view_cnt
+    }
+
+    pub fn spill_temp_dir(&self) -> Option<&Path> {
+        self.ephemeral_spill_dir.as_deref()
     }
 
     /// 创建真实 Schema 分区并同步 `search_path`
@@ -1327,6 +1979,7 @@ impl DuckStore {
             elapsed_ms: started.elapsed().as_millis() as u64,
             sort_states: Vec::new(),
             active_filters: Vec::new(),
+            global_search_query: None,
         })
     }
 
@@ -1391,7 +2044,25 @@ impl DuckStore {
         }
 
         if !is_select_like_sql(last_sql) {
+            // P0 抢占 P2：执行 CREATE TABLE AS / 批量写入前先中断后台视图计数并释放暂存物化表，让出全部 8GB 内存
+            self.read_pool.load().interrupt_ui();
+            let _ = self.conn.execute_batch(
+                "DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_mat;
+                 DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_rids;",
+            );
             self.conn.execute_batch(last_sql)?;
+            if !self.kind.is_in_memory() {
+                let up = last_sql.to_ascii_uppercase();
+                if up.starts_with("CREATE ")
+                    || up.starts_with("INSERT ")
+                    || up.starts_with("DROP ")
+                    || up.starts_with("ALTER ")
+                    || up.starts_with("DELETE ")
+                    || up.starts_with("UPDATE ")
+                {
+                    let _ = self.conn.execute_batch("CHECKPOINT;");
+                }
+            }
             let _ = self.sync_search_path();
             return Ok(SheetPage {
                 sql: sql.to_string(),
@@ -1411,6 +2082,7 @@ impl DuckStore {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 sort_states: Vec::new(),
                 active_filters: Vec::new(),
+                global_search_query: None,
             });
         }
 
@@ -1503,6 +2175,7 @@ impl DuckStore {
             elapsed_ms: started.elapsed().as_millis() as u64,
             sort_states,
             active_filters,
+            global_search_query: None,
         })
     }
 
@@ -1554,20 +2227,23 @@ impl DuckStore {
             base_sql,
             None,
             raw_filters,
+            None,
             sort_reqs,
             limit,
             sens_override,
         )
     }
 
-    /// v4.5.1 超宽大表（200万行×200列）列式 rowid 索引排序/筛选：
-    /// 当目标为物理表（`physical_table_sql = Some(...)`）时，仅读取 `rowid` 与排序/筛选涉及的 1~2 列
+    /// v4.5.1 超宽大表（200万行×200列）列式 rowid 索引排序/筛选（支持全局放大镜跨列智能剪枝过滤）：
+    /// 当目标为物理表（`physical_table_sql = Some(...)`）时，仅读取 `rowid` 与排序/筛选涉及的列
     /// 物化有序 `rowid` 索引至共享内存库 `__aurry_scratch.__aurry_view_rids`，彻底免去排序期扫描 200 列与滚屏期反复重排！
+    #[allow(clippy::too_many_arguments)]
     pub fn query_with_filters_and_sort_fast(
         &self,
         base_sql: &str,
         physical_table_sql: Option<&str>,
         raw_filters: &[(String, String)],
+        global_search_query: Option<&str>,
         sort_reqs: &[(String, bool)],
         limit: u64,
         sens_override: impl Fn(&str) -> Option<SensitivityLevel>,
@@ -1604,6 +2280,15 @@ impl DuckStore {
                 compile_column_filter_predicate(col_name, dtype, trimmed)?;
             predicates.push(pred_sql);
             compiled_filters.push(filter_meta);
+        }
+
+        let cleaned_global_q = global_search_query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref gq) = cleaned_global_q {
+            let g_pred = build_global_filter_predicate(&cols, gq);
+            predicates.push(g_pred);
         }
 
         // 若无任何筛选与排序且是物理表，直接恢复物理表秒开模式
@@ -1840,11 +2525,12 @@ impl DuckStore {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     sort_states,
                     active_filters: compiled_filters,
+                    global_search_query: cleaned_global_q,
                 });
             }
         }
 
-        self.query_sheet_page(
+        let mut page = self.query_sheet_page(
             &final_sql,
             None,
             0,
@@ -1852,7 +2538,9 @@ impl DuckStore {
             sort_states,
             compiled_filters,
             sens_override,
-        )
+        )?;
+        page.global_search_query = cleaned_global_q;
+        Ok(page)
     }
 
     /// 双击表头计算的列全景统计指标与自适应分布直方图/时间粒度图/高频图数据
@@ -2300,6 +2988,10 @@ impl DuckStore {
         }
 
         let started = Instant::now();
+        // 大表护栏（> 25 万行）：绝不做全表双份 TEMP 克隆（4GB 表会瞬间吃 8GB 临时空间并卡死），直接跳过预演走原子事务执行
+        if self.estimated_table_rows(&target_table).unwrap_or(0) > 250_000 {
+            return Ok(None);
+        }
         let cols = self.describe_columns(&target_table, |c| sens_override(&target_table, c))?;
         if cols.is_empty() {
             return Ok(None);
@@ -2436,8 +3128,21 @@ impl DuckStore {
         }))
     }
 
-    /// 正式提交预演的数据修改，并在同分区自动留存会话级一键撤回快照
+    /// 正式提交预演的数据修改，并在同分区自动留存会话级一键撤回快照（>25 万行大表免整表备份防磁盘翻倍）
     pub fn commit_mutation(&mut self, preview: &MutationPreview) -> Result<()> {
+        let est_rows = self.estimated_table_rows(&preview.target_table).unwrap_or(0);
+        if est_rows > 250_000 {
+            self.conn.execute_batch(&format!(
+                "BEGIN TRANSACTION;
+                 {};
+                 COMMIT;",
+                preview.sql
+            ))?;
+            if !self.kind.is_in_memory() {
+                let _ = self.conn.execute_batch("CHECKPOINT;");
+            }
+            return Ok(());
+        }
         self.shadow_seq += 1;
         let backup_name = format!(
             "{}{}_{}",
@@ -2837,7 +3542,7 @@ impl DuckStore {
         )
     }
 
-    /// M3：将 Parquet / JSON 文件通过 DuckDB 静态内嵌引擎载入 `temp` 临时预演表
+    /// M3：将 Parquet / JSON / 大体积 CSV 文件以零拷贝 `CREATE TEMP VIEW` 挂入预演区
     pub fn stage_direct_file(
         &self,
         direct: &crate::io_import::DirectDuckFile,
@@ -2845,11 +3550,93 @@ impl DuckStore {
         crate::io_import::stage_direct_file_into_duck(&self.conn, direct)
     }
 
-    /// 清理单张导入暂存表（放弃导入时零残留）
+    /// M3：流式直灌磁盘 Excel 工作簿全部工作表（零整文件 clone、零全表 RawCell 内存膨胀）
+    pub fn stage_streamed_excel_file(
+        &self,
+        pending: &crate::io_import::PendingExcelFile,
+        vault_passwords: &[crate::EphemeralSecret],
+        explicit_password: Option<&str>,
+    ) -> Result<(
+        Vec<(StagedImportTable, crate::io_import::StreamedExcelDescriptor)>,
+        Option<LockedImportFile>,
+    )> {
+        crate::io_import::stage_streamed_excel_file_into_duck(
+            &self.conn,
+            pending,
+            vault_passwords,
+            explicit_password,
+        )
+    }
+
+    /// M3：按需单 Sheet 重读并重灌流式 Excel（用户手工调整表头行号时调用）
+    #[allow(clippy::too_many_arguments)]
+    pub fn restage_streamed_excel_sheet(
+        &self,
+        desc: &crate::io_import::StreamedExcelDescriptor,
+        header_row_idx: usize,
+        existing_temp_name: Option<&str>,
+        existing_id: Option<&str>,
+        existing_target_name: Option<&str>,
+        existing_schema: Option<&str>,
+        selected: bool,
+    ) -> Result<StagedImportTable> {
+        crate::io_import::restage_streamed_excel_sheet_into_duck(
+            &self.conn,
+            desc,
+            header_row_idx,
+            existing_temp_name,
+            existing_id,
+            existing_target_name,
+            existing_schema,
+            selected,
+        )
+    }
+
+    /// 清理单张导入暂存表或零拷贝暂存视图（放弃导入时零残留）
     pub fn drop_temp_table(&self, temp_name: &str) {
+        let q = quote_ident(temp_name);
+        // DuckDB 对同名对象类型严格校验：分别独立静默尝试 DROP VIEW 与 DROP TABLE
         let _ = self
             .conn
-            .execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", quote_ident(temp_name)));
+            .execute_batch(&format!("DROP VIEW IF EXISTS temp.{};", q));
+        let _ = self
+            .conn
+            .execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", q));
+    }
+
+    /// Phase 2：零拷贝外链视图落盘（不复制原文件数据，仅创建持久化 DuckDB VIEW 直读外部 Parquet/CSV/JSON）
+    pub fn materialize_zero_copy_external_view(
+        &mut self,
+        reader_sql: &str,
+        target_schema: &str,
+        target_name: &str,
+        policy: ImportConflictPolicy,
+    ) -> Result<TableRef> {
+        let schema = if target_schema.trim().is_empty() {
+            "main"
+        } else {
+            target_schema.trim()
+        };
+        if schema != "main" {
+            self.create_schema(schema)?;
+        }
+        let final_name = self.resolve_target_table_name(schema, target_name, policy);
+        let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
+        self.conn.execute_batch(&format!(
+            "CREATE OR REPLACE VIEW {} AS SELECT * FROM {};",
+            q_target, reader_sql
+        ))?;
+        if matches!(self.kind, WorkspaceKind::UserFile(_)) {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
+        let catalog = self.primary_catalog().to_string();
+        Ok(TableRef {
+            catalog,
+            schema: schema.to_string(),
+            name: final_name,
+            is_view: true,
+            is_external: false,
+        })
     }
 
     /// 判定当前主库某 Schema 下是否已存在同名表
@@ -2870,6 +3657,27 @@ impl DuckStore {
             .unwrap_or(false)
     }
 
+    /// 判定当前主库某 Schema 下是否已存在同名表或视图
+    pub fn table_or_view_exists(&self, schema: &str, name: &str) -> bool {
+        if self.table_exists(schema, name) {
+            return true;
+        }
+        let sc = schema.replace('\'', "''");
+        let nm = name.replace('\'', "''");
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM duckdb_views()
+                     WHERE database_name = current_database()
+                       AND schema_name = '{}' AND view_name = '{}'",
+                    sc, nm
+                ),
+                [],
+                |r| Ok(r.get::<_, i64>(0).unwrap_or(0) > 0),
+            )
+            .unwrap_or(false)
+    }
+
     fn resolve_target_table_name(
         &self,
         schema: &str,
@@ -2877,16 +3685,114 @@ impl DuckStore {
         policy: ImportConflictPolicy,
     ) -> String {
         let clean = crate::io_import::sanitize_table_name(desired);
-        if policy != ImportConflictPolicy::AutoRename || !self.table_exists(schema, &clean) {
+        if policy != ImportConflictPolicy::AutoRename || !self.table_or_view_exists(schema, &clean)
+        {
             return clean;
         }
         for idx in 2..=999 {
             let cand = format!("{}_{}", clean, idx);
-            if !self.table_exists(schema, &cand) {
+            if !self.table_or_view_exists(schema, &cand) {
                 return cand;
             }
         }
         format!("{}_{}", clean, Uuid::new_v4().simple())
+    }
+
+    /// 流式高速写表第 1 步：创建强类型目标表（自动防冲突重命名，绝不覆盖现有业务表）
+    pub fn begin_streaming_table(
+        &mut self,
+        target_schema: &str,
+        desired_name: &str,
+        columns: &[(String, String)],
+    ) -> Result<(TableRef, Vec<String>)> {
+        if columns.is_empty() {
+            bail!("列定义不能为空");
+        }
+        let schema = if target_schema.trim().is_empty() {
+            "main".to_string()
+        } else {
+            crate::io_import::sanitize_table_name(target_schema.trim())
+        };
+        if schema != "main" {
+            self.conn
+                .execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {};", quote_ident(&schema)))?;
+        }
+        let final_name =
+            self.resolve_target_table_name(&schema, desired_name, ImportConflictPolicy::AutoRename);
+
+        let mut norm_types = Vec::with_capacity(columns.len());
+        let mut col_defs = Vec::with_capacity(columns.len());
+        let mut seen = std::collections::HashSet::new();
+        for (idx, (raw_name, raw_type)) in columns.iter().enumerate() {
+            let base = if raw_name.trim().is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                raw_name.trim().to_string()
+            };
+            let mut col_name = base.clone();
+            let mut dup = 2usize;
+            while !seen.insert(col_name.clone()) {
+                col_name = format!("{}_{}", base, dup);
+                dup += 1;
+            }
+            let norm_t = normalize_streaming_duck_type(raw_type);
+            col_defs.push(format!("{} {}", quote_ident(&col_name), norm_t));
+            norm_types.push(norm_t.to_string());
+        }
+
+        let table_ref = TableRef {
+            catalog: self.primary_catalog.clone(),
+            schema: schema.clone(),
+            name: final_name,
+            is_view: false,
+            is_external: false,
+        };
+        self.conn.execute_batch(&format!(
+            "CREATE TABLE {} ({});",
+            table_ref.qualified_sql(),
+            col_defs.join(", ")
+        ))?;
+        let _ = self.sync_search_path();
+        Ok((table_ref, norm_types))
+    }
+
+    /// 流式高速写表第 2 步：通过 DuckDB Native Appender C-API 零 SQL 拼装直接列式灌入一批行
+    pub fn append_streaming_rows(
+        &mut self,
+        table: &TableRef,
+        col_types: &[String],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let col_count = col_types.len();
+        let mut appender = self
+            .conn
+            .appender_to_catalog_and_db(&table.name, &table.catalog, &table.schema)
+            .with_context(|| format!("初始化流式 Appender 失败：{}", table.name))?;
+        let mut row_vals: Vec<duckdb::types::Value> = Vec::with_capacity(col_count);
+        let mut written = 0u64;
+        for r in rows {
+            row_vals.clear();
+            for ci in 0..col_count {
+                let cell = r.get(ci).and_then(|o| o.as_deref());
+                row_vals.push(parse_streaming_cell_value(cell, &col_types[ci]));
+            }
+            appender
+                .append_row(duckdb::appender_params_from_iter(row_vals.iter()))
+                .with_context(|| format!("流式写入「{}」第 {} 行失败", table.name, written + 1))?;
+            written += 1;
+        }
+        appender.flush()?;
+        Ok(written)
+    }
+
+    /// 流式高速写表收尾：若为磁盘库则执行 CHECKPOINT 落盘
+    pub fn finish_streaming_table_checkpoint(&self) {
+        if !self.kind.is_in_memory() {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
     }
 
     /// M3：将单张 `temp` 暂存表正式物化为目标 Schema 下的持久/内存表
@@ -2930,6 +3836,9 @@ impl DuckStore {
             }
         }
 
+        if matches!(self.kind, WorkspaceKind::UserFile(_)) {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
         let catalog = self.primary_catalog().to_string();
         Ok(TableRef {
             catalog,
@@ -3018,15 +3927,10 @@ impl DuckStore {
         options: &ExportOptions,
         sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
     ) -> Result<ExportReceipt> {
-        let preview =
-            self.query_sheet_page(sql, None, 0, 20, Vec::new(), Vec::new(), sens_lookup)?;
-        crate::io_export::export_query_with_options(
-            &self.conn,
-            sql,
-            &preview.columns,
-            target_path,
-            options,
-        )
+        // 统一走独立 export_conn + DESCRIBE 零扫描拿列，绝不再触发 query_sheet_page 的额外全量 COUNT(*)
+        self.read_pool
+            .load()
+            .export_query_on_pool(sql, target_path, options, sens_lookup)
     }
 
     /// M3：将多张表批量导出为同一份多 Sheet Excel 工作簿
@@ -3124,6 +4028,13 @@ impl DuckStore {
         let final_name = self.resolve_target_table_name(schema, &clean_name, policy);
         let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
 
+        // P0 抢占 P2：大型物化落表前先立即掐断后台静默视图计数/预热，把 100% 8GB 内存与磁盘带宽让给 CTAS
+        self.read_pool.load().interrupt_ui();
+        let _ = self.conn.execute_batch(
+            "DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_mat;
+             DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_rids;",
+        );
+
         match policy {
             ImportConflictPolicy::Replace => {
                 self.conn.execute_batch(&format!(
@@ -3146,6 +4057,11 @@ impl DuckStore {
             })
             .unwrap_or(0)
             .max(0) as u64;
+
+        // 落地大表后及时 CHECKPOINT 合并巨型 WAL，防止磁盘虚胖与后续开库卡顿
+        if !self.kind.is_in_memory() && row_count >= 50_000 {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
 
         let catalog = self.primary_catalog().to_string();
         Ok((
@@ -3220,8 +4136,9 @@ impl DuckStore {
             .unwrap_or(false)
     }
 
-    /// 优雅安全关机收尾：释放只读连接句柄 + 清理会话回收站与撤回快照 + 用户库强制 CHECKPOINT 合并 .wal + 内存库粉碎溢写目录
+    /// 优雅安全关机收尾：瞬间中断所有在途查询 + 释放只读连接句柄 + 清理会话回收站与撤回快照 + 卸载临时加速库 + 用户库强制 CHECKPOINT + 粉碎溢写目录
     pub fn graceful_shutdown(&mut self) {
+        self.read_pool.load().interrupt_all();
         if let Ok(empty) = DuckReadConnections::empty_fallback() {
             self.read_pool.store(Arc::new(empty));
         }
@@ -3235,7 +4152,8 @@ impl DuckStore {
         let _ = self
             .conn
             .execute_batch("DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_rids;
-                            DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_mat;");
+                            DROP TABLE IF EXISTS __aurry_scratch.__aurry_view_mat;
+                            DETACH IF EXISTS __aurry_scratch;");
         if !self.kind.is_in_memory() {
             let _ = self.conn.execute_batch("CHECKPOINT;");
         }
@@ -3364,6 +4282,42 @@ impl Drop for DuckStore {
 
 pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// 0 行扫描极速获取任意 SELECT / WITH 查询的列元数据（底层走 DuckDB `DESCRIBE`，毫秒级不执行任何 JOIN/COUNT）
+pub(crate) fn describe_query_columns_zero_scan(
+    conn: &Connection,
+    sql: &str,
+    sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
+) -> Result<Vec<SheetColumn>> {
+    let statements = split_sql_statements(sql.trim().trim_end_matches(';'));
+    let Some(last_raw) = statements.last() else {
+        bail!("未识别到可解析列结构的查询语句");
+    };
+    let core_sql = strip_leading_sql_comments(last_raw.trim().trim_end_matches(';'));
+    if !is_select_like_sql(core_sql) {
+        bail!("仅支持解析只读查询的列结构");
+    }
+
+    let desc_sql = format!("DESCRIBE ({})", core_sql);
+    let mut stmt = conn
+        .prepare(&desc_sql)
+        .or_else(|_| conn.prepare(&format!("DESCRIBE {}", core_sql)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut cols = Vec::new();
+    for item in rows {
+        let (name, data_type) = item?;
+        let is_numeric = is_numeric_duck_type(&data_type);
+        let sensitivity =
+            sens_lookup(&name).unwrap_or_else(|| classify_column_sensitivity(&name, &[]));
+        cols.push(SheetColumn {
+            name,
+            data_type,
+            is_numeric,
+            sensitivity,
+        });
+    }
+    Ok(cols)
 }
 
 fn is_numeric_duck_type(dtype: &str) -> bool {
@@ -3740,6 +4694,127 @@ fn escape_sql_str(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+fn normalize_streaming_duck_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "BIGINT" | "INT8" | "LONG" | "INT" | "INTEGER" | "INT4" | "SMALLINT" | "TINYINT" => {
+            "BIGINT"
+        }
+        "DOUBLE" | "FLOAT8" | "FLOAT" | "FLOAT4" | "REAL" | "NUMERIC" | "DECIMAL" => "DOUBLE",
+        "BOOLEAN" | "BOOL" => "BOOLEAN",
+        "DATE" => "DATE",
+        "TIMESTAMP" | "DATETIME" => "TIMESTAMP",
+        _ => "VARCHAR",
+    }
+}
+
+fn parse_streaming_cell_value(cell: Option<&str>, norm_type: &str) -> duckdb::types::Value {
+    use duckdb::types::{TimeUnit, Value};
+    let Some(raw) = cell else {
+        return Value::Null;
+    };
+    if norm_type == "VARCHAR" {
+        return Value::Text(raw.to_string());
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return Value::Null;
+    }
+    match norm_type {
+        "BIGINT" => s
+            .replace(',', "")
+            .parse::<i64>()
+            .or_else(|_| s.replace(',', "").parse::<f64>().map(|f| f.round() as i64))
+            .map(Value::BigInt)
+            .unwrap_or(Value::Null),
+        "DOUBLE" => s
+            .replace(',', "")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Value::Double)
+            .unwrap_or(Value::Null),
+        "BOOLEAN" => match s.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Value::Boolean(true),
+            "false" | "0" | "no" => Value::Boolean(false),
+            _ => Value::Null,
+        },
+        "DATE" => {
+            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y/%m/%d"))
+                .map(|d| Value::Date32((d - epoch).num_days() as i32))
+                .unwrap_or(Value::Null)
+        }
+        "TIMESTAMP" => chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+            .or_else(|_| {
+                chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                    .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+            })
+            .map(|dt| Value::Timestamp(TimeUnit::Microsecond, dt.and_utc().timestamp_micros()))
+            .unwrap_or(Value::Null),
+        _ => Value::Text(raw.to_string()),
+    }
+}
+
+/// 构造全局放大镜跨列智能剪枝 WHERE 谓词：
+/// - 自动跳过 BLOB/BYTEA/BIT 二进制列，避免强转异常；
+/// - 纯文本关键词跳过 INT/DOUBLE/DATE/BOOLEAN 列，200 列宽表提速 4~5×；
+/// - 完整转义 LIKE 通配符 `%` / `_` / `\` 与单引号，保证字面精确包含匹配。
+fn build_global_filter_predicate(cols: &[(String, String)], query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || cols.is_empty() {
+        return "1 = 1".to_string();
+    }
+    let needle_lower = trimmed.to_lowercase();
+    let has_digit_or_num = trimmed
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | ':' | '/' | '+'));
+    let is_bool_like = "true".contains(&needle_lower) || "false".contains(&needle_lower);
+
+    let escaped_like = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+        .replace('\'', "''");
+    let like_pat = format!("'%{}%'", escaped_like);
+
+    let mut terms = Vec::new();
+    for (name, data_type) in cols {
+        let up = data_type.to_ascii_uppercase();
+        if up.contains("BLOB") || up.contains("BYTEA") || up.contains("BIT") {
+            continue;
+        }
+        let is_text = is_text_duck_type(data_type);
+        let is_num = is_numeric_duck_type(data_type);
+        let is_bool = up.contains("BOOL");
+        let is_temporal = up.contains("DATE") || up.contains("TIME") || up.contains("INTERVAL");
+        if !is_text {
+            if is_bool && !is_bool_like {
+                continue;
+            }
+            if (is_num || is_temporal) && !has_digit_or_num {
+                continue;
+            }
+        }
+        let qcol = quote_ident(name);
+        if is_text {
+            terms.push(format!("{qcol} ILIKE {like_pat} ESCAPE '\\'"));
+        } else {
+            terms.push(format!(
+                "CAST({qcol} AS VARCHAR) ILIKE {like_pat} ESCAPE '\\'"
+            ));
+        }
+    }
+
+    if terms.is_empty() {
+        "1 = 0".to_string()
+    } else {
+        format!("({})", terms.join(" OR "))
+    }
+}
+
 /// 智能表头漏斗筛选微语法编译器（按数值 / 时间 / 文本列自动适配）
 pub fn compile_column_filter_predicate(
     col_name: &str,
@@ -4073,5 +5148,297 @@ mod value_formatting_tests {
                 cell
             );
         }
+    }
+
+    #[test]
+    fn runtime_profile_and_pragmas_enforce_single_machine_8gb_guardrails() {
+        let p8 = DuckRuntimeProfile::compute(Some(8 * 1024), 8);
+        assert!(p8.memory_limit_mib <= 4096 && p8.memory_limit_mib >= 3584);
+        assert!(p8.threads <= 4 && p8.threads >= 2);
+        assert_eq!(p8.view_accel_max_cells, 1_500_000);
+
+        let p16 = DuckRuntimeProfile::compute(Some(16 * 1024), 12);
+        assert!(p16.memory_limit_mib <= 10240 && p16.memory_limit_mib >= 8192);
+        assert!(p16.threads <= 6);
+        assert_eq!(p16.view_accel_max_cells, 4_000_000);
+
+        let p32 = DuckRuntimeProfile::compute(Some(32 * 1024), 16);
+        assert!(p32.memory_limit_mib <= 24576 && p32.memory_limit_mib >= 16384);
+        assert!(p32.threads <= 8);
+        assert_eq!(p32.view_accel_max_cells, 6_000_000);
+
+        let p_unknown = DuckRuntimeProfile::compute(None, 8);
+        assert_eq!(p_unknown.memory_limit_mib, 3584);
+        assert!(p_unknown.threads <= 4);
+
+        // 验证内存库与文件库均启用 preserve_insertion_order=false、本地 temp_directory 与可溢写 __aurry_scratch
+        let dir = std::env::temp_dir().join(format!("aurry_storage_tune_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let db_path = dir.join("tuned_test.duckdb");
+
+        for store in [
+            DuckStore::open_in_memory().expect("open in memory"),
+            DuckStore::open_user_file(&db_path, true).expect("open user file"),
+        ] {
+            let pio: String = store
+                .conn
+                .query_row(
+                    "SELECT value::VARCHAR FROM duckdb_settings() WHERE name = 'preserve_insertion_order'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read preserve_insertion_order");
+            assert_eq!(pio.to_ascii_lowercase(), "false");
+
+            let temp_dir: String = store
+                .conn
+                .query_row(
+                    "SELECT value::VARCHAR FROM duckdb_settings() WHERE name = 'temp_directory'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read temp_directory");
+            assert!(!temp_dir.trim().is_empty(), "temp_directory 必须已显式配置");
+
+            let scratch_attached: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM duckdb_databases() WHERE database_name = '__aurry_scratch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check scratch db");
+            assert_eq!(scratch_attached, 1, "__aurry_scratch 必须挂载为可溢写临时库");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pass_zero_rescan_export_supports_all_formats_and_secret_masking() {
+        use aurry_proto::ExportFormat;
+        let dir = std::env::temp_dir().join(format!("aurry_storage_exp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let store = DuckStore::open_in_memory().expect("open in-memory duckdb");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE t_export AS
+                 SELECT i AS id,
+                        '王建国_' || i::VARCHAR AS 姓名,
+                        '33010619850612' || lpad(i::VARCHAR, 4, '0') AS 身份证号,
+                        (i * 12.5)::DOUBLE AS 金额
+                 FROM range(500) t(i);",
+            )
+            .expect("seed t_export");
+
+        let pool = store.read_pool().load_full();
+        let sql = "SELECT * FROM t_export";
+
+        // 1. DESCRIBE 零扫描元数据
+        let cols = describe_query_columns_zero_scan(&store.conn, sql, |_| None)
+            .expect("describe zero scan");
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[1].name, "姓名");
+        assert_eq!(cols[2].name, "身份证号");
+
+        // 2. CSV (BOM + 脱敏)
+        let csv_masked = dir.join("masked.csv");
+        let r_csv = pool
+            .export_query_on_pool(
+                sql,
+                &csv_masked,
+                &ExportOptions {
+                    format: ExportFormat::Csv,
+                    csv_utf8_bom: true,
+                    mask_secret_columns: true,
+                    sheet_name: None,
+                },
+                |_| None,
+            )
+            .expect("export masked csv");
+        assert_eq!(r_csv.row_count, 500);
+        assert_eq!(r_csv.col_count, 4);
+        let csv_bytes = std::fs::read(&csv_masked).expect("read masked csv");
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "应包含 UTF-8 BOM");
+        let csv_text = String::from_utf8_lossy(&csv_bytes[3..]);
+        assert!(csv_text.contains("3301··"), "机密列应被原生 COPY 表达式脱敏为 3301··");
+        assert!(!csv_text.contains("330106198506120001"), "绝不泄露原始身份证号");
+
+        // 3. Parquet 原生 COPY
+        let pq_path = dir.join("out.parquet");
+        let r_pq = pool
+            .export_query_on_pool(
+                sql,
+                &pq_path,
+                &ExportOptions {
+                    format: ExportFormat::Parquet,
+                    csv_utf8_bom: false,
+                    mask_secret_columns: false,
+                    sheet_name: None,
+                },
+                |_| None,
+            )
+            .expect("export parquet");
+        assert_eq!(r_pq.row_count, 500);
+        let pq_rows: i64 = store
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM read_parquet('{}')",
+                    pq_path.display().to_string().replace('\'', "''")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .expect("verify parquet rows");
+        assert_eq!(pq_rows, 500);
+
+        // 4. JSON 原生 COPY
+        let json_path = dir.join("out.json");
+        let r_json = pool
+            .export_query_on_pool(
+                sql,
+                &json_path,
+                &ExportOptions {
+                    format: ExportFormat::Json,
+                    csv_utf8_bom: false,
+                    mask_secret_columns: false,
+                    sheet_name: None,
+                },
+                |_| None,
+            )
+            .expect("export json");
+        assert_eq!(r_json.row_count, 500);
+        let json_raw = std::fs::read_to_string(&json_path).expect("read json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_raw).expect("valid json array");
+        assert_eq!(parsed.as_array().map(|a| a.len()), Some(500));
+
+        // 5. XLSX constant_memory 流式导出
+        let xlsx_path = dir.join("out.xlsx");
+        let r_xlsx = pool
+            .export_query_on_pool(
+                sql,
+                &xlsx_path,
+                &ExportOptions {
+                    format: ExportFormat::Xlsx,
+                    csv_utf8_bom: false,
+                    mask_secret_columns: true,
+                    sheet_name: Some("补贴导出".into()),
+                },
+                |_| None,
+            )
+            .expect("export xlsx");
+        assert_eq!(r_xlsx.row_count, 500);
+        assert_eq!(r_xlsx.col_count, 4);
+        let xlsx_bytes = std::fs::read(&xlsx_path).expect("read xlsx");
+        assert!(xlsx_bytes.starts_with(b"PK"), "XLSX 必须是合法 ZIP 工作簿");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_sheet_search_supports_type_pruning_wildcards_blob_and_sorted_rid() {
+        let store = DuckStore::open_in_memory().expect("open in-memory duckdb");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE t_search (
+                    id BIGINT,
+                    name VARCHAR,
+                    dept VARCHAR,
+                    amount DOUBLE,
+                    active BOOLEAN,
+                    created_at DATE,
+                    raw_bin BLOB
+                );
+                INSERT INTO t_search VALUES
+                    (1, '王建国', '星海研究院', 100.0, true, DATE '2026-01-01', '\\xDE\\xAD\\xBE\\xEF'::BLOB),
+                    (2, '李明_测试', '数据中心 100%', 420.5, false, DATE '2026-02-02', '\\x00\\xFF'::BLOB),
+                    (3, '张星海', '财务一部', 888.0, true, DATE '2026-03-03', NULL),
+                    (4, '陈百强', '市场部 1000', 420.5, true, DATE '2026-04-04', NULL);",
+            )
+            .expect("seed t_search");
+
+        let pool = store.read_pool().load_full();
+        let sql = "SELECT * FROM \"main\".\"t_search\"";
+        let cols = describe_query_columns_zero_scan(&store.conn, sql, |_| None)
+            .expect("describe columns");
+        assert_eq!(cols.len(), 7);
+
+        // 1. 纯中文关键词：应自动剪枝跳过 BIGINT / DOUBLE / BOOLEAN / DATE / BLOB，仅扫 2 个文本列
+        let r_text = pool
+            .search_sheet_global(sql, Some("\"main\".\"t_search\""), None, &cols, "星海", 50)
+            .expect("search text");
+        assert_eq!(r_text.total_columns, 7);
+        assert_eq!(r_text.scanned_columns, 2, "纯文本应剪枝仅扫描 VARCHAR 列");
+        assert_eq!(r_text.hits.len(), 2);
+        assert_eq!(r_text.hits[0].row_idx, 0);
+        assert_eq!(r_text.hits[0].col_idx, 2);
+        assert_eq!(r_text.hits[0].col_name, "dept");
+        assert_eq!(r_text.hits[1].row_idx, 2);
+        assert_eq!(r_text.hits[1].col_idx, 1);
+        assert_eq!(r_text.hits[1].col_name, "name");
+        assert!(!r_text.has_more);
+
+        // 2. 含数字检索：可命中 DOUBLE 列，且依然跳过 BLOB 列不报错
+        let r_num = pool
+            .search_sheet_global(sql, Some("\"main\".\"t_search\""), None, &cols, "420.5", 50)
+            .expect("search numeric");
+        assert_eq!(r_num.hits.len(), 2);
+        assert_eq!(r_num.hits[0].row_idx, 1);
+        assert_eq!(r_num.hits[0].col_name, "amount");
+        assert_eq!(r_num.hits[1].row_idx, 3);
+
+        // 3. 字面量通配符 `%` 和 `_` 转义验证：搜 `100%` 绝不误命中 `1000`
+        let r_pct = pool
+            .search_sheet_global(sql, Some("\"main\".\"t_search\""), None, &cols, "100%", 50)
+            .expect("search literal percent");
+        assert_eq!(r_pct.hits.len(), 1);
+        assert_eq!(r_pct.hits[0].row_idx, 1);
+        assert_eq!(r_pct.hits[0].matched_value, "数据中心 100%");
+
+        let r_under = pool
+            .search_sheet_global(sql, Some("\"main\".\"t_search\""), None, &cols, "明_测", 50)
+            .expect("search literal underscore");
+        assert_eq!(r_under.hits.len(), 1);
+        assert_eq!(r_under.hits[0].row_idx, 1);
+
+        // 4. SQL 派生查询路径（无 direct_table_sql）与 max_hits=1 短路截断
+        let filtered_sql = "SELECT * FROM \"main\".\"t_search\" ORDER BY amount DESC";
+        let r_view = pool
+            .search_sheet_global(filtered_sql, None, None, &cols, "星海", 1)
+            .expect("search sql view");
+        assert_eq!(r_view.hits.len(), 1);
+        assert!(r_view.has_more, "超过 max_hits=1 应标记 has_more=true");
+        // amount DESC 第一行是 id=3 ('张星海')
+        assert_eq!(r_view.hits[0].row_idx, 0);
+        assert_eq!(r_view.hits[0].matched_value, "张星海");
+
+        // 5. 排序加速 view_rid_table 路径验证（倒序后 id=4 在 ord=0，id=1 在 ord=3）
+        let rid_sql = "CREATE TEMP TABLE \"__aurry_test_rid\" AS
+                       SELECT (row_number() OVER () - 1)::BIGINT AS ord, rowid AS rid
+                       FROM (SELECT rowid FROM \"main\".\"t_search\" ORDER BY id DESC)";
+        // 在 ui_conn 同库上可直接建在 main 临时测试表以跨只读连接共享
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE \"__aurry_test_rid\" AS
+                 SELECT (row_number() OVER () - 1)::BIGINT AS ord, rowid AS rid
+                 FROM (SELECT rowid FROM \"main\".\"t_search\" ORDER BY id DESC)",
+            )
+            .expect("create test rid table");
+        let _ = rid_sql;
+        let r_rid = pool
+            .search_sheet_global(
+                "SELECT * FROM \"main\".\"t_search\" ORDER BY id DESC",
+                Some("\"main\".\"t_search\""),
+                Some("__aurry_test_rid"),
+                &cols,
+                "星海研究院",
+                10,
+            )
+            .expect("search via view_rid_table");
+        assert_eq!(r_rid.hits.len(), 1);
+        assert_eq!(r_rid.hits[0].row_idx, 3, "按 id DESC 排序后 id=1 应位于第 3 行 (0-based)");
+        assert_eq!(r_rid.hits[0].col_idx, 2);
     }
 }

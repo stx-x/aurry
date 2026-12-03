@@ -25,6 +25,10 @@ moka.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 ruff_python_formatter.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

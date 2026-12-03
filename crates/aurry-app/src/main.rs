@@ -21,7 +21,7 @@ mod workspace;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aurry_core::WorkbenchKernel;
+use aurry_core::{KernelHandle, WorkbenchKernel};
 use gpui_kit::assets::AllAssets;
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
@@ -41,6 +41,7 @@ actions!(
         EscapeBack,
         RunActiveSql,
         CopySelectionTsv,
+        OpenSheetSearch,
     ]
 );
 
@@ -50,10 +51,10 @@ fn main() {
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
-    let kernel = Arc::new(Mutex::new(
-        WorkbenchKernel::bootstrap_default(launch_file)
-            .expect("Aurry v4 核心引擎初始化失败"),
-    ));
+    let raw_kernel = WorkbenchKernel::bootstrap_default(launch_file)
+        .expect("Aurry v4 核心引擎初始化失败");
+    let kernel = KernelHandle::spawn(raw_kernel)
+        .expect("启动单写者 KernelActor 并发内核失败");
     let allow_immediate_close = Arc::new(Mutex::new(false));
 
     gpui_kit::application()
@@ -72,6 +73,7 @@ fn main() {
                 KeyBinding::new("cmd-,", OpenControlStage, None),
                 KeyBinding::new("cmd-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
+                KeyBinding::new("cmd-f", OpenSheetSearch, None),
                 KeyBinding::new("cmd-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
@@ -86,14 +88,16 @@ fn main() {
                 KeyBinding::new("ctrl-,", OpenControlStage, None),
                 KeyBinding::new("ctrl-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
+                KeyBinding::new("ctrl-f", OpenSheetSearch, None),
                 KeyBinding::new("ctrl-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
             let k_quit = kernel.clone();
             let allow_quit = allow_immediate_close.clone();
             cx.on_action(move |_: &QuitApp, cx| {
-                if *allow_quit.lock() || !k_quit.lock().needs_memory_close_prompt() {
-                    let _ = k_quit.lock().shutdown();
+                // 铁律 1：无锁读取内存退场标记，永不因后台长查询阻塞退出快捷键
+                if *allow_quit.lock() || !k_quit.needs_memory_close_prompt() {
+                    k_quit.shutdown_graceful();
                     cx.quit();
                 }
             });

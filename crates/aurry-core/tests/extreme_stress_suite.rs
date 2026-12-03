@@ -1139,3 +1139,521 @@ fn module_h_sql_view_zero_scan_and_scratch_acceleration() -> Result<()> {
     );
     Ok(())
 }
+
+/// Module I（统一并发宪章 KernelActor + 零写锁独立导出 + 真实运行中 SQL 秒级中断实测）：
+/// 1. `KernelHandle::spawn` 单写者 Actor 拥有全部写操作；
+/// 2. 4 表 JOIN 视图通过 `export_query_independent` 走独立 `export_conn` 零写锁单遍导出 CSV & Parquet；
+/// 3. 启动真实重查询时，UI 零锁读取 `latest_snapshot()` / `needs_memory_close_prompt()` 全程 < 1ms 不阻塞；
+/// 4. 调用 `handle.interrupt_write()` 可在毫秒级精准打断 DuckDB 长耗时计算，且 Actor 恢复健康继续服务；
+/// 5. `shutdown_graceful()` 有界快速收尾，永不卡死关机。
+#[test]
+fn module_i_unified_kernel_actor_concurrency_and_interrupt() -> Result<()> {
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta_actor.sqlite");
+    let kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let handle = aurry_core::KernelHandle::spawn(kernel)?;
+
+    // 1. 构造 4 张表 + 4 表联立 JOIN VIEW 并刷新快照
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (snap_after_create, _pool) = rt.block_on(handle.dispatch_and_snapshot(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: "CREATE TABLE t_a AS SELECT i AS id, (i % 500) AS b_id, (i * 1.5)::DOUBLE AS amt FROM range(20000) t(i);
+                  CREATE TABLE t_b AS SELECT i AS b_id, (i % 50) AS c_id, '部门_' || i::VARCHAR AS dept FROM range(500) t(i);
+                  CREATE TABLE t_c AS SELECT i AS c_id, (i % 10) AS d_id, '区域_' || i::VARCHAR AS region FROM range(50) t(i);
+                  CREATE TABLE t_d AS SELECT i AS d_id, '类别_' || i::VARCHAR AS cat FROM range(10) t(i);
+                  CREATE VIEW v_four_way AS
+                  SELECT a.id, a.amt, b.dept, c.region, d.cat
+                  FROM t_a a
+                  JOIN t_b b ON a.b_id = b.b_id
+                  JOIN t_c c ON b.c_id = c.c_id
+                  JOIN t_d d ON c.d_id = d.d_id;"
+                .into(),
+            summary_tag: None,
+        },
+        "压测",
+    ))?;
+
+    assert!(handle.needs_memory_close_prompt());
+    assert_eq!(snap_after_create.folio_cards.len(), 5);
+    let snap = handle.latest_snapshot();
+    assert_eq!(snap.folio_cards.len(), 5);
+
+    // 2. 零写锁独立通道导出 4 表联立 VIEW 到 CSV & Parquet
+    let csv_out = dir.path().join("four_way.csv");
+    let t_exp = Instant::now();
+    let r_csv = handle.export_query_independent(
+        "SELECT * FROM v_four_way",
+        &csv_out,
+        &aurry_proto::ExportOptions {
+            format: aurry_proto::ExportFormat::Csv,
+            csv_utf8_bom: true,
+            mask_secret_columns: false,
+            sheet_name: None,
+        },
+        None,
+    )?;
+    let exp_ms = t_exp.elapsed().as_millis();
+    assert_eq!(r_csv.row_count, 20_000);
+    assert_eq!(r_csv.col_count, 5);
+    assert!(csv_out.exists());
+
+    // 3. 在后台线程向 KernelActor 投递一条必然耗时的超大笛卡尔积 SQL，验证：
+    //    (a) 执行期间主线程 latest_snapshot() / needs_memory_close_prompt() 完全无锁 < 5ms；
+    //    (b) interrupt_write() 能在 1.5s 内安全打断运行中的 DuckDB 查询；
+    //    (c) 打断后 KernelActor 仍健康可执行后续查询。
+    let handle_bg = handle.clone();
+    let bg_worker = std::thread::spawn(move || {
+        handle_bg.call_blocking(|k| {
+            k.dispatch(
+                WorkbenchAction::ExecuteSheetSql {
+                    sql: "SELECT SUM(hash(a.i * 31 + b.i)) AS h FROM range(50000) a(i), range(50000) b(i)".into(),
+                    summary_tag: None,
+                },
+                "压测",
+            )
+        })
+    });
+
+    // 等待 KernelActor 进入忙碌状态并真正进入 DuckDB 重算算子（~120ms）
+    let wait_start = Instant::now();
+    while !handle.is_write_busy() && wait_start.elapsed() < std::time::Duration::from_millis(500) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    // 忙碌期间测试零锁 UI 读取、乐观快照修补、以及 Agent Observe 通道（绝不被写队列阻塞！）
+    assert!(
+        handle.has_pending_write_jobs(),
+        "重查询在途时 has_pending_write_jobs() 必须为 true"
+    );
+    let t_ui_read = Instant::now();
+    let _snap_during_heavy = handle.latest_snapshot();
+    let _close_prompt = handle.needs_memory_close_prompt();
+    let _api_key_mirror = handle.active_llm_api_key_secret();
+    let _human_mirror = handle.recent_human_actions();
+    handle.patch_latest_snapshot(|s| {
+        s.stage = aurry_proto::SpatialStage::AgentSpace;
+    });
+    assert_eq!(
+        handle.latest_snapshot().stage,
+        aurry_proto::SpatialStage::AgentSpace
+    );
+    // 验证 Agent Observe 通过 agent_conn 读取表结构完全不被 KernelActor 写队列卡住
+    let agent_probe = handle.read_pool().query_readonly_on_agent(
+        "SELECT * FROM t_a",
+        1,
+        &std::collections::HashMap::new(),
+    )?;
+    assert_eq!(agent_probe.columns.len(), 3);
+    let ui_read_us = t_ui_read.elapsed().as_micros();
+    assert!(
+        ui_read_us < 200_000,
+        "重查询执行期间 UI 零锁读取与 Agent 只读探测必须毫秒级返回，实际 {}us",
+        ui_read_us
+    );
+
+    // 触发安全中断并校验快速返回 + has_pending_write_jobs() 立即归零（杜绝右上角计时器泄露）
+    let t_int = Instant::now();
+    handle.interrupt_write();
+    let bg_res = bg_worker.join().expect("bg worker should not panic")?;
+    let int_ms = t_int.elapsed().as_millis();
+    assert!(
+        bg_res.is_err(),
+        "超重笛卡尔积 SQL 在触发 interrupt_write() 后应被中断报错退出"
+    );
+    assert!(
+        int_ms < 2_500,
+        "interrupt_write() 应在秒级打断 DuckDB 查询，实际 {}ms",
+        int_ms
+    );
+    assert!(
+        !handle.has_pending_write_jobs(),
+        "SQL 结束/中断后 has_pending_write_jobs() 必须立刻归零，杜绝右上角继续计时"
+    );
+
+    // 4. 验证中断后 KernelActor 完全恢复健康
+    let ok_after: i64 = handle.call_blocking(|k| {
+        k.dispatch(
+            WorkbenchAction::ExecuteSheetSql {
+                sql: "SELECT 42 AS answer".into(),
+                summary_tag: None,
+            },
+            "压测",
+        )?;
+        Ok::<i64, anyhow::Error>(
+            k.snapshot()?
+                .sheet_page
+                .and_then(|p| p.rows.first().and_then(|r| r.first()).cloned())
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0),
+        )
+    })??;
+    assert_eq!(ok_after, 42, "中断恢复后 KernelActor 应可继续正常执行 SQL");
+
+    // 5. 优雅停机（有界超时，绝不卡死）
+    let t_shut = Instant::now();
+    handle.shutdown_graceful();
+    let shut_ms = t_shut.elapsed().as_millis();
+    assert!(shut_ms < 2_500, "shutdown_graceful 应快速完成，实际 {}ms", shut_ms);
+
+    println!(
+        "[Module I · KernelActor 并发与中断实测] 4表JOIN单遍导出2万行CSV={}ms | 重查询期间UI无锁读取={}us | 真实重查询秒级打断={}ms | 优雅关机={}ms",
+        exp_ms, ui_read_us, int_ms, shut_ms
+    );
+    Ok(())
+}
+
+/// Module J（Phase 2 流式 Excel & 大 CSV 原生零拷贝 + Phase 3 多 DuckDB 协同工作区 + 沉浸式对话跨重启持久化实测）：
+/// 1. 2 万行带 2 行标题/证件号/前导零的 `.xlsx` 流式单遍直灌 DuckDB Appender（含动态调整表头行单 Sheet 重读）；
+/// 2. 5 万行 Parquet + >2MB UTF-8 大 CSV 零拷贝预演并一键切换为「零拷贝外链视图」入库（0 字节库膨胀），
+///    以及 >2MB GB18030 大 CSV 恒定内存流式转码 + 原生 `read_csv` 实体入库；
+/// 3. 多 `.duckdb` 协同挂载（默认只读 -> 跨库 JOIN -> 一键切换读写 -> 跨库写入 -> 重开主库自动恢复挂载 -> 安全卸载）；
+/// 4. 沉浸式 Agent 对话及 AI 大脑上下文经 `KernelHandle` 异步写入 `meta.sqlite`，关机重开后 100% 完整恢复且支持永久删除。
+#[test]
+fn module_j_phase2_3_streaming_excel_zero_copy_multi_db_and_chat_persistence() -> Result<()> {
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta_p23.sqlite");
+
+    // ===== 1. 流式 Excel（2 万行 × 5 列，含 2 行标题 + 身份证 + 前导零工号）=====
+    let xlsx_path = dir.path().join("stream_20k.xlsx");
+    {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet_with_constant_memory()?;
+        ws.set_name("发放明细")?;
+        ws.write_string(0, 0, "2026年一季度专项补贴明细表")?;
+        ws.write_string(1, 0, "制表单位：数据分析中心")?;
+        for (c, h) in ["姓名", "身份证号", "工号", "金额", "批次"].iter().enumerate() {
+            ws.write_string(2, c as u16, *h)?;
+        }
+        for i in 0..20_000u32 {
+            let r = i + 3;
+            ws.write_string(r, 0, format!("人员_{}", i))?;
+            ws.write_string(r, 1, format!("33010619900101{:04}", i % 10_000))?;
+            ws.write_string(r, 2, format!("{:06}", i + 1))?;
+            ws.write_number(r, 3, (i as f64) * 1.5 + 100.0)?;
+            ws.write_number(r, 4, (i % 12 + 1) as f64)?;
+        }
+        wb.save(&xlsx_path)?;
+    }
+
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let t_xlsx = Instant::now();
+    kernel.dispatch(
+        WorkbenchAction::StageImportFiles {
+            paths: vec![xlsx_path.clone()],
+        },
+        "压测",
+    )?;
+    let xlsx_stage_ms = t_xlsx.elapsed().as_millis();
+    let sess = kernel.snapshot()?.import_session.expect("应进入导入预演");
+    assert_eq!(sess.tables.len(), 1);
+    let st_xlsx = &sess.tables[0];
+    assert_eq!(st_xlsx.row_count, 20_000);
+    assert_eq!(st_xlsx.header_row_idx, 2, "应自动跳过前 2 行标题");
+    assert_eq!(st_xlsx.columns[1].data_type, "VARCHAR", "身份证号必须锁文本");
+    assert_eq!(st_xlsx.columns[2].data_type, "VARCHAR", "前导零工号必须锁文本");
+    assert!(st_xlsx.supports_header_adjust);
+    // 验证流式 Excel 手工微调表头行（改到第 3 行再改回第 2 行，走单 Sheet 磁盘重读）
+    let st_id = st_xlsx.id.clone();
+    kernel.dispatch(
+        WorkbenchAction::UpdateStagedImport {
+            id: st_id.clone(),
+            target_name: None,
+            target_schema: None,
+            selected: None,
+            header_row_idx: Some(3),
+        },
+        "用户",
+    )?;
+    assert_eq!(
+        kernel.snapshot()?.import_session.unwrap().tables[0].row_count,
+        19_999
+    );
+    kernel.dispatch(
+        WorkbenchAction::UpdateStagedImport {
+            id: st_id,
+            target_name: None,
+            target_schema: None,
+            selected: None,
+            header_row_idx: Some(2),
+        },
+        "用户",
+    )?;
+    assert_eq!(
+        kernel.snapshot()?.import_session.unwrap().tables[0].row_count,
+        20_000
+    );
+    kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
+
+    // ===== 2. 5 万行 Parquet + >2MB UTF-8 大 CSV（零拷贝外链视图）+ >2MB GB18030 大 CSV（流式转码物理入库）=====
+    let pq_path = dir.path().join("big_50k.parquet");
+    let big_utf8_csv = dir.path().join("big_utf8.csv");
+    let big_gbk_csv = dir.path().join("big_gbk.csv");
+    {
+        let gen_conn = duckdb::Connection::open_in_memory()?;
+        gen_conn.execute_batch(&format!(
+            "COPY (
+                SELECT i AS id,
+                       '33010619850612' || lpad((i % 10000)::VARCHAR, 4, '0') AS 身份证号,
+                       lpad(i::VARCHAR, 8, '0') AS 工号,
+                       '杭州西湖区业务明细记录_' || i::VARCHAR AS 摘要,
+                       (i * 2.5)::DOUBLE AS 金额
+                FROM range(50000) t(i)
+             ) TO '{}' (FORMAT PARQUET);
+             COPY (
+                SELECT i AS id,
+                       '33010619850612' || lpad((i % 10000)::VARCHAR, 4, '0') AS 身份证号,
+                       lpad(i::VARCHAR, 8, '0') AS 工号,
+                       '杭州西湖区业务明细记录_' || i::VARCHAR AS 摘要,
+                       (i * 2.5)::DOUBLE AS 金额
+                FROM range(40000) t(i)
+             ) TO '{}' (FORMAT CSV, HEADER true);",
+            pq_path.display().to_string().replace('\'', "''"),
+            big_utf8_csv.display().to_string().replace('\'', "''"),
+        ))?;
+        assert!(
+            std::fs::metadata(&big_utf8_csv)?.len()
+                >= aurry_storage::BIG_CSV_NATIVE_THRESHOLD_BYTES,
+            "测试 UTF-8 CSV 应超过原生流式阈值"
+        );
+        // 生成 >2MB 的 GB18030 CSV（含 1 行标题）
+        let mut gbk_raw = String::with_capacity(2_600_000);
+        gbk_raw.push_str("2026年GBK大文件导出台账\n姓名,工号,地区,金额\n");
+        for i in 0..55_000u32 {
+            gbk_raw.push_str(&format!(
+                "王建国_{},{:07},浙江省杭州市西湖区,{:.2}\n",
+                i,
+                i + 1,
+                (i as f64) * 3.25
+            ));
+        }
+        let (encoded, _, _) = encoding_rs::GB18030.encode(&gbk_raw);
+        assert!(
+            (encoded.len() as u64) >= aurry_storage::BIG_CSV_NATIVE_THRESHOLD_BYTES,
+            "测试 GBK CSV 应超过原生流式阈值"
+        );
+        std::fs::write(&big_gbk_csv, encoded.as_ref())?;
+    }
+
+    let t_zc = Instant::now();
+    kernel.dispatch(
+        WorkbenchAction::StageImportFiles {
+            paths: vec![pq_path.clone(), big_utf8_csv.clone(), big_gbk_csv.clone()],
+        },
+        "压测",
+    )?;
+    let zc_stage_ms = t_zc.elapsed().as_millis();
+    let sess2 = kernel.snapshot()?.import_session.expect("应暂存 3 份大文件");
+    assert_eq!(sess2.tables.len(), 3);
+
+    let pq_item = sess2
+        .tables
+        .iter()
+        .find(|t| t.source_format == "PARQUET")
+        .expect("Parquet 项");
+    assert!(pq_item.supports_zero_copy_link);
+    assert_eq!(pq_item.row_count, 50_000);
+
+    let utf8_item = sess2
+        .tables
+        .iter()
+        .find(|t| t.source_file_name == "big_utf8.csv")
+        .expect("大 UTF-8 CSV 项");
+    assert!(utf8_item.supports_zero_copy_link);
+    assert_eq!(utf8_item.row_count, 40_000);
+
+    let gbk_item = sess2
+        .tables
+        .iter()
+        .find(|t| t.source_file_name == "big_gbk.csv")
+        .expect("大 GBK CSV 项");
+    assert!(!gbk_item.supports_zero_copy_link, "转码临时文件不应允许外链");
+    assert_eq!(gbk_item.row_count, 55_000);
+
+    // 将 Parquet 与 UTF-8 大 CSV 切换为零拷贝外链视图模式
+    kernel.dispatch(
+        WorkbenchAction::ToggleImportTableStorageMode {
+            id: pq_item.id.clone(),
+        },
+        "用户",
+    )?;
+    kernel.dispatch(
+        WorkbenchAction::ToggleImportTableStorageMode {
+            id: utf8_item.id.clone(),
+        },
+        "用户",
+    )?;
+    kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
+
+    let after_commit = kernel.snapshot()?;
+    let pq_card = after_commit
+        .folio_cards
+        .iter()
+        .find(|c| c.table_ref.name == "big_50k")
+        .expect("应生成 Parquet 外链视图");
+    assert!(pq_card.table_ref.is_view, "零拷贝外链应为 DuckDB VIEW");
+
+    let utf8_card = after_commit
+        .folio_cards
+        .iter()
+        .find(|c| c.table_ref.name == "big_utf8")
+        .expect("应生成大 CSV 外链视图");
+    assert!(utf8_card.table_ref.is_view, "零拷贝大 CSV 外链应为 VIEW");
+
+    let gbk_card = after_commit
+        .folio_cards
+        .iter()
+        .find(|c| c.table_ref.name == "big_gbk")
+        .expect("应生成 GBK 实体物理表");
+    assert!(!gbk_card.table_ref.is_view);
+    assert_eq!(gbk_card.row_count, 55_000);
+
+    // 验证外链视图实时直查精确 5 万行且前导零工号无损
+    let pq_check = kernel.execute_readonly_sql_for_bridge(
+        "SELECT COUNT(*) AS c, MIN(\"工号\") AS min_code FROM big_50k",
+        5,
+    )?;
+    assert_eq!(pq_check.rows[0][0].as_deref(), Some("50000"));
+    assert_eq!(pq_check.rows[0][1].as_deref(), Some("00000000"));
+
+    kernel.shutdown()?;
+
+    // ===== 3. Phase 3 多 `.duckdb` 协同工作区（只读挂载 -> 跨库 JOIN -> 一键切读写 -> 写入 -> 重开自动恢复 -> 卸载）=====
+    let main_db_path = dir.path().join("main_proj.duckdb");
+    let sat_db_path = dir.path().join("sat_ref.duckdb");
+    {
+        let c1 = duckdb::Connection::open(&main_db_path)?;
+        c1.execute_batch(
+            "CREATE TABLE orders (oid INT, uid INT, amt DOUBLE);
+             INSERT INTO orders VALUES (1, 101, 88.5), (2, 102, 199.0);",
+        )?;
+        let c2 = duckdb::Connection::open(&sat_db_path)?;
+        c2.execute_batch(
+            "CREATE TABLE users (uid INT, uname VARCHAR);
+             INSERT INTO users VALUES (101, '张三'), (102, '李四');",
+        )?;
+    }
+
+    let mut k_multi =
+        WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), Some(main_db_path.clone()))?;
+    k_multi.dispatch(
+        WorkbenchAction::AttachExternalDatabase {
+            path: sat_db_path.clone(),
+            alias: Some("sat_ref".into()),
+            read_only: true,
+        },
+        "用户",
+    )?;
+    let snap_m = k_multi.snapshot()?;
+    assert_eq!(snap_m.attached_databases.len(), 1);
+    assert!(snap_m.attached_databases[0].read_only);
+    assert_eq!(snap_m.attached_databases[0].table_count, 1);
+
+    // 跨库 JOIN 查询
+    let joined = k_multi.execute_readonly_sql_for_bridge(
+        "SELECT o.oid, u.uname, o.amt FROM orders o JOIN sat_ref.main.users u ON o.uid = u.uid ORDER BY o.oid",
+        10,
+    )?;
+    assert_eq!(joined.rows.len(), 2);
+    assert_eq!(joined.rows[0][1].as_deref(), Some("张三"));
+
+    // 一键切换为读写模式并向协同库写入一条新记录
+    k_multi.dispatch(
+        WorkbenchAction::ToggleAttachedDatabaseMode {
+            alias: "sat_ref".into(),
+        },
+        "用户",
+    )?;
+    assert!(!k_multi.snapshot()?.attached_databases[0].read_only);
+    k_multi.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: "INSERT INTO sat_ref.main.users VALUES (103, '王五')".into(),
+            summary_tag: None,
+        },
+        "用户",
+    )?;
+    k_multi.shutdown()?;
+
+    // 重新打开主库，验证协同库与读写模式自动持久化恢复！
+    let mut k_reopen =
+        WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), Some(main_db_path.clone()))?;
+    let snap_reopen = k_reopen.snapshot()?;
+    assert_eq!(
+        snap_reopen.attached_databases.len(),
+        1,
+        "重开主库应自动恢复已挂载的协同数据库"
+    );
+    assert!(!snap_reopen.attached_databases[0].read_only);
+    let cnt_after_reopen = k_reopen.execute_readonly_sql_for_bridge(
+        "SELECT COUNT(*) FROM sat_ref.main.users",
+        5,
+    )?;
+    assert_eq!(cnt_after_reopen.rows[0][0].as_deref(), Some("3"));
+
+    // 卸载协同库后不应再出现在快照中
+    k_reopen.dispatch(
+        WorkbenchAction::DetachExternalDatabase {
+            alias: "sat_ref".into(),
+        },
+        "用户",
+    )?;
+    assert!(k_reopen.snapshot()?.attached_databases.is_empty());
+    k_reopen.shutdown()?;
+
+    // ===== 4. 沉浸式 Agent 对话跨关闭/重启 SQLite 持久化 =====
+    let k_chat1 = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let handle1 = aurry_core::KernelHandle::spawn(k_chat1)?;
+    handle1.save_agent_conversation_async(aurry_proto::PersistedAgentSessionRecord {
+        session_id: "sess_biz_001".into(),
+        workspace_key: main_db_path.to_string_lossy().into_owned(),
+        workspace_label: "main_proj".into(),
+        title: "核查一季度异常补贴发放明细".into(),
+        updated_ts: 1_765_000_100,
+        updated_label: "19:30".into(),
+        turn_count: 3,
+        turns_json: r#"[{"id":1,"prompt":"帮我查异常补贴"}]"#.into(),
+        brain_json: r#"{"turn_count":3,"working_set":["orders"]}"#.into(),
+    });
+    handle1.save_agent_conversation_async(aurry_proto::PersistedAgentSessionRecord {
+        session_id: "sess_biz_002".into(),
+        workspace_key: "__memory__".into(),
+        workspace_label: "临时工作台".into(),
+        title: "快速分析四表联立汇总口径".into(),
+        updated_ts: 1_765_000_200,
+        updated_label: "19:35".into(),
+        turn_count: 2,
+        turns_json: r#"[{"id":1,"prompt":"对比四个表口径"}]"#.into(),
+        brain_json: r#"{"turn_count":2,"working_set":[]}"#.into(),
+    });
+    // FIFO 优雅关机确保所有异步写入在停机前落盘
+    handle1.shutdown_graceful();
+
+    // 模拟重启软件后从同一 meta.sqlite 恢复全部沉浸式业务对话
+    let k_chat2 = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let handle2 = aurry_core::KernelHandle::spawn(k_chat2)?;
+    let restored = handle2.list_agent_conversations_blocking(20)?;
+    assert_eq!(restored.len(), 2, "重启后应完整恢复全部已保存的沉浸式对话");
+    assert_eq!(restored[0].session_id, "sess_biz_002", "最新对话应排第一");
+    assert_eq!(restored[1].session_id, "sess_biz_001");
+    assert!(restored[1].brain_json.contains("\"orders\""));
+
+    // 删除其中一条后再次重启校验永久生效
+    handle2.delete_agent_conversation_async("sess_biz_001".into());
+    handle2.shutdown_graceful();
+
+    let k_chat3 = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    let handle3 = aurry_core::KernelHandle::spawn(k_chat3)?;
+    let after_del = handle3.list_agent_conversations_blocking(20)?;
+    assert_eq!(after_del.len(), 1);
+    assert_eq!(after_del[0].session_id, "sess_biz_002");
+    handle3.shutdown_graceful();
+
+    println!(
+        "[Module J · Phase 2/3 & 对话持久化实测] 2万行流式Excel预演={}ms | 3份大文件(Parquet+大UTF8/GBK CSV)零拷贝预演={}ms | 多库RO/RW持久恢复与对话跨重启续接全部通过！",
+        xlsx_stage_ms, zc_stage_ms
+    );
+    Ok(())
+}

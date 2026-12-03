@@ -249,6 +249,9 @@ pub struct SheetPage {
     /// 按优先级排列的当前排序规则（单列排序为 1 项，Shift+点击可叠加多项）
     pub sort_states: Vec<SortState>,
     pub active_filters: Vec<ActiveColumnFilter>,
+    /// 全局放大镜跨全表任意列筛选关键词（非空时表格原地仅展示命中行）
+    #[serde(default)]
+    pub global_search_query: Option<String>,
     /// 当为纯物理表直开（无筛选/无排序）时记录带引号表名，供千万行视口走 DuckDB `rowid` O(1) 极速分页
     #[serde(default)]
     pub direct_table_sql: Option<String>,
@@ -443,6 +446,29 @@ pub struct RecentUserDb {
     pub last_opened_ts: i64,
 }
 
+/// 已挂载的多数据库协同外部库信息（`.duckdb` / `.sqlite`，支持只读 / 读写切换与随工作区持久化）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedDatabaseInfo {
+    pub alias: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub table_count: usize,
+}
+
+/// 沉浸式 Agent 对话持久化记录（跨关闭/重启完整保留多轮业务对话、产物图表与 AI 上下文记忆）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedAgentSessionRecord {
+    pub session_id: String,
+    pub workspace_key: String,
+    pub workspace_label: String,
+    pub title: String,
+    pub updated_ts: i64,
+    pub updated_label: String,
+    pub turn_count: usize,
+    pub turns_json: String,
+    pub brain_json: String,
+}
+
 /// 专供后续大模型 / Agent 感知上下文的底层结构化遥测日志分类（对人类 UI 不可见）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentTelemetryKind {
@@ -635,7 +661,7 @@ fn default_llm_temperature() -> f32 {
 }
 
 fn default_llm_max_steps() -> usize {
-    12
+    0
 }
 
 fn default_llm_max_output_tokens() -> u32 {
@@ -1283,6 +1309,32 @@ impl ImportConflictPolicy {
     }
 }
 
+/// 导入落盘模式：实体入库（物理表）或零拷贝外链（DuckDB VIEW 直读外部 Parquet/CSV/JSON）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImportStorageMode {
+    /// 实体复制到主 `.duckdb` 物理表（独立便携、支持原地修改与删改）
+    #[default]
+    PhysicalTable,
+    /// 零拷贝外链视图（0 字节库文件膨胀、秒级挂接数 GB 外部 Parquet / CSV / JSON）
+    ZeroCopyExternalView,
+}
+
+impl ImportStorageMode {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::PhysicalTable => "实体入库",
+            Self::ZeroCopyExternalView => "零拷贝外链",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::PhysicalTable => Self::ZeroCopyExternalView,
+            Self::ZeroCopyExternalView => Self::PhysicalTable,
+        }
+    }
+}
+
 /// 单张待入库暂存表（零向导先成象：静默加载至 temp 临时区，放弃零残留）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedImportTable {
@@ -1299,6 +1351,13 @@ pub struct StagedImportTable {
     pub header_row_idx: usize,
     pub skipped_banner_rows: usize,
     pub supports_header_adjust: bool,
+    #[serde(default)]
+    pub storage_mode: ImportStorageMode,
+    #[serde(default)]
+    pub supports_zero_copy_link: bool,
+    /// 若该暂存项源自外部零拷贝文件（Parquet / 大 CSV / JSON），记录 DuckDB 原生直读 SQL 表达式（如 `read_parquet(...)` / `read_csv(...)`）
+    #[serde(default)]
+    pub direct_reader_sql: Option<String>,
     pub row_count: u64,
     pub column_count: usize,
     pub columns: Vec<SheetColumn>,
@@ -1361,7 +1420,12 @@ pub enum WorkbenchAction {
     OpenMemoryWorkspace,
     OpenUserDatabase { path: PathBuf, create: bool },
     SaveMemoryToUserDatabase { path: PathBuf },
-    AttachExternalDatabase { path: PathBuf, alias: Option<String> },
+    AttachExternalDatabase {
+        path: PathBuf,
+        alias: Option<String>,
+        read_only: bool,
+    },
+    ToggleAttachedDatabaseMode { alias: String },
     DetachExternalDatabase { alias: String },
 
     CreateSchema { name: String },
@@ -1392,7 +1456,9 @@ pub enum WorkbenchAction {
         column: String,
         expression: Option<String>,
     },
-    /// 清空当前所有列头漏斗筛选条件
+    /// 设置或清除全表放大镜跨列过滤关键词（无需指定列名，原地仅筛选出命中行，支持叠加列筛选与排序）
+    SetGlobalTableFilter { query: Option<String> },
+    /// 清空当前所有列头漏斗筛选条件（含全局放大镜过滤）
     ClearColumnFilters,
     /// 手动切换列敏感分级（公开 / 敏感 / 涉密）并持久化至内务库
     SetColumnSensitivity {
@@ -1438,6 +1504,8 @@ pub enum WorkbenchAction {
     ToggleAllStagedImports { selected: bool },
     /// 批量设置全部待导入表的目标分区（支持尚未存在的新分区，入库时自动创建）
     SetAllStagedImportSchema { target_schema: String },
+    /// 切换单张外部文件表的入库方式（实体物理表 ⇄ 零拷贝外链视图）
+    ToggleImportTableStorageMode { id: String },
     /// 切换二级「单表全屏深看」(`Some(id)`) 与一级「待导画卷」(`None`)
     InspectStagedTable { id: Option<String> },
     /// 调整本次导入冲突策略与多表纵向合并选项

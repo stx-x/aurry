@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{Cursor, Read};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use aurry_proto::{LockedImportFile, SensitivityLevel, SheetColumn, StagedImportTable};
-use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use aurry_proto::{
+    ImportStorageMode, LockedImportFile, SensitivityLevel, SheetColumn, StagedImportTable,
+};
+use calamine::{Data, Range, Reader, open_workbook_auto, open_workbook_auto_from_rs};
 use chrono::{NaiveDate, NaiveDateTime};
 use duckdb::Connection;
 use duckdb::types::{TimeUnit, Value};
@@ -19,6 +21,10 @@ use crate::duck_store::quote_ident;
 
 const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FOLDER_DEPTH: usize = 2;
+/// 超过该体积的本地 CSV/TSV 文件自动切换为 DuckDB 原生 C++ 流式 `read_csv`（零全文件堆加载，杜绝 8GB 机器 OOM）
+pub const BIG_CSV_NATIVE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+/// 流式 Excel 预演与智能类型推断采样上限（仅采样前 600 行，其余行零中间拷贝直灌 DuckDB Appender）
+const EXCEL_SAMPLE_ROW_LIMIT: usize = 600;
 
 static RE_CODE_LIKE_COL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(身份证|证件号|卡号|银行卡|账号|手机号?|电话|联系方式|邮编|邮政编码|编码|编号|代码|信用代码|税号|发票号|单号|订单号|工号|学号|流水号|批次号|code|phone|mobile|id_card|card_no|zip|sku|barcode)").unwrap()
@@ -85,17 +91,46 @@ pub struct ParsedRawSheet {
     pub suggested_table_name: String,
 }
 
-/// 直接由 DuckDB 原生编译引擎加载的列式/半结构化文件（Parquet / JSON）
+/// 直接由 DuckDB 原生编译引擎加载的列式/半结构化/大体积文本文件（Parquet / JSON / 大 CSV-TSV）
+/// 预演期以 `CREATE TEMP VIEW` 零拷贝挂载，支持用户在「实体入库」与「零拷贝外链视图」之间一键切换
 #[derive(Debug, Clone)]
 pub struct DirectDuckFile {
     pub source_path: PathBuf,
     pub source_file_name: String,
     pub source_format: String,
+    pub encoding_note: String,
     pub suggested_table_name: String,
+    pub reader_sql: String,
+    pub supports_zero_copy_link: bool,
+    pub skipped_banner_rows: usize,
+    pub smart_notes: Vec<String>,
+    pub temp_transcoded_file: Option<PathBuf>,
+}
+
+/// 磁盘直读流式 Excel 描述符（无需在内存中保留百万行 `Vec<Vec<RawCell>>`，按需调整表头时单 Sheet 重读）
+#[derive(Debug, Clone)]
+pub struct StreamedExcelDescriptor {
+    pub source_path: PathBuf,
+    pub source_file_name: String,
+    pub source_format: String,
+    pub sheet_name: String,
+    pub encoding_note: String,
+    pub suggested_table_name: String,
+    pub decrypted_password: Option<String>,
+}
+
+/// 磁盘待流式直灌的 Excel 文件入口（打开工作簿一次，逐 Sheet 零中间矩阵直灌 DuckDB Appender 后立即释放内存）
+#[derive(Debug, Clone)]
+pub struct PendingExcelFile {
+    pub source_path: PathBuf,
+    pub source_file_name: String,
+    pub stem: String,
+    pub ext: String,
 }
 
 pub enum DiscoveredImportSource {
     ParsedGrid(ParsedRawSheet),
+    StreamedExcelFile(PendingExcelFile),
     DirectFile(DirectDuckFile),
     Locked(LockedImportFile),
 }
@@ -171,11 +206,21 @@ fn collect_paths_recursive(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 扫描并解析单个本地文件（自动试密、转码、解包 ZIP，零外部依赖）
+/// 扫描并解析单个本地文件（自动试密、转码、解包 ZIP、大 CSV 原生流式、磁盘 Excel 流式直灌）
 pub fn discover_file_sources(
     path: &Path,
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
+) -> Result<Vec<DiscoveredImportSource>> {
+    discover_file_sources_with_temp_dir(path, vault_passwords, explicit_password, None)
+}
+
+/// 扫描并解析单个本地文件（可指定大 GBK CSV 流式转码缓存目录）
+pub fn discover_file_sources_with_temp_dir(
+    path: &Path,
+    vault_passwords: &[EphemeralSecret],
+    explicit_password: Option<&str>,
+    temp_dir: Option<&Path>,
 ) -> Result<Vec<DiscoveredImportSource>> {
     let file_name = path
         .file_name()
@@ -195,19 +240,22 @@ pub fn discover_file_sources(
 
     match ext.as_str() {
         "xlsx" | "xls" | "xlsb" | "ods" => {
-            let bytes = fs::read(path)
-                .with_context(|| format!("读取表格文件失败：{}", path.display()))?;
-            parse_excel_bytes(
-                Some(path.to_path_buf()),
-                &file_name,
-                &stem,
-                &ext,
-                bytes,
-                vault_passwords,
-                explicit_password,
-            )
+            // 磁盘 Excel 文件默认走流式直灌引擎（零整文件 clone、零全表 RawCell 矩阵内存膨胀）
+            Ok(vec![DiscoveredImportSource::StreamedExcelFile(
+                PendingExcelFile {
+                    source_path: path.to_path_buf(),
+                    source_file_name: file_name,
+                    stem,
+                    ext,
+                },
+            )])
         }
         "csv" | "tsv" | "txt" => {
+            let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if file_len >= BIG_CSV_NATIVE_THRESHOLD_BYTES {
+                let direct = probe_native_csv_source(path, temp_dir)?;
+                return Ok(vec![DiscoveredImportSource::DirectFile(direct)]);
+            }
             let bytes = fs::read(path)
                 .with_context(|| format!("读取文本表格失败：{}", path.display()))?;
             let sheet = parse_delimited_bytes(
@@ -220,16 +268,282 @@ pub fn discover_file_sources(
             Ok(vec![DiscoveredImportSource::ParsedGrid(sheet)])
         }
         "parquet" | "json" | "jsonl" | "ndjson" => {
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            let fmt = ext.to_ascii_uppercase();
+            let reader_sql = if ext == "parquet" {
+                format!("read_parquet('{}')", escaped)
+            } else {
+                format!("read_json_auto('{}')", escaped)
+            };
             Ok(vec![DiscoveredImportSource::DirectFile(DirectDuckFile {
                 source_path: path.to_path_buf(),
                 source_file_name: file_name,
-                source_format: ext.to_ascii_uppercase(),
+                source_format: fmt.clone(),
+                encoding_note: format!("DuckDB 内嵌 {} 引擎（零拷贝）", fmt),
                 suggested_table_name: sanitize_table_name(&stem),
+                reader_sql,
+                supports_zero_copy_link: true,
+                skipped_banner_rows: 0,
+                smart_notes: vec![format!("{} 零拷贝列式直读（支持外链视图）", fmt)],
+                temp_transcoded_file: None,
             })])
         }
         "zip" => discover_zip_sources(path, &file_name, vault_passwords, explicit_password),
         _ => bail!("暂不支持的文件格式：.{}", ext),
     }
+}
+
+/// 仅探测磁盘 CSV/TSV 前 64KB 样本，构造 DuckDB 原生 C++ 多线程 `read_csv(...)` 零 OOM 直读方案：
+/// - UTF-8 / UTF-8 BOM 文件直接零拷贝由 DuckDB 直读磁盘，支持「零拷贝外链视图」；
+/// - GB18030 / GBK / UTF-16 文件采用 256KB 恒定内存流式分块转码至临时 UTF-8 文件再喂给 DuckDB；
+/// - 自动探测分隔符、跳过政企报表顶部标题行，并对身份证号/工号/前导零编码列下推 `VARCHAR` 类型锁定！
+pub fn probe_native_csv_source(path: &Path, temp_dir: Option<&Path>) -> Result<DirectDuckFile> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("导入表.csv")
+        .to_string();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("导入表")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let fmt = ext.to_ascii_uppercase();
+
+    let mut f = File::open(path)
+        .with_context(|| format!("打开文本表格失败：{}", path.display()))?;
+    let mut sample_buf = vec![0u8; 64 * 1024];
+    let n = f.read(&mut sample_buf)?;
+    sample_buf.truncate(n);
+
+    // 探测编码（安全处理 64KB 截断处的半个多字节 UTF-8 字符）
+    let (sample_text, enc_note, needs_transcode_enc, skip_bom_bytes) =
+        detect_sample_encoding(&sample_buf);
+
+    let (effective_path, temp_transcoded_file, supports_zero_copy_link) =
+        if let Some(enc) = needs_transcode_enc {
+            let cache_root = temp_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = fs::create_dir_all(&cache_root);
+            let tmp_utf8 = cache_root.join(format!("aurry_csv_utf8_{}.csv", Uuid::new_v4().simple()));
+            stream_transcode_file_to_utf8(path, &tmp_utf8, enc, skip_bom_bytes)?;
+            (tmp_utf8.clone(), Some(tmp_utf8), false)
+        } else {
+            (path.to_path_buf(), None, true)
+        };
+
+    // 用前 64KB 样本探测分隔符、表头行号与需要锁定为 VARCHAR 的长编号/证件列
+    let delim = detect_delimiter(&sample_text, &fmt);
+    let mut sample_reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delim)
+        .from_reader(sample_text.as_bytes());
+    let mut sample_rows: Vec<Vec<RawCell>> = Vec::with_capacity(64);
+    for rec in sample_reader.records().take(80) {
+        let Ok(r) = rec else {
+            continue;
+        };
+        sample_rows.push(
+            r.iter()
+                .map(|fld| {
+                    let t = fld.trim();
+                    if t.is_empty() {
+                        RawCell::Empty
+                    } else {
+                        RawCell::Text(t.to_string())
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    let hdr_idx = detect_header_row(&sample_rows);
+    let mut protected_cols: Vec<String> = Vec::new();
+    if let Some(hdr_row) = sample_rows.get(hdr_idx) {
+        let data_slice = if hdr_idx + 1 < sample_rows.len() {
+            &sample_rows[hdr_idx + 1..]
+        } else {
+            &[]
+        };
+        let col_count = hdr_row.len().max(1);
+        let col_names = build_clean_headers(hdr_row, col_count);
+        let (_types, prot) = infer_column_types(&col_names, data_slice);
+        protected_cols = prot;
+    }
+
+    let escaped_path = effective_path.to_string_lossy().replace('\'', "''");
+    let delim_sql = match delim {
+        b'\t' => "\\t".to_string(),
+        b'\'' => "''".to_string(),
+        other => (other as char).to_string(),
+    };
+    let mut opts = vec![
+        format!("delim = '{}'", delim_sql),
+        "header = true".to_string(),
+        "auto_detect = true".to_string(),
+        "null_padding = true".to_string(),
+        "sample_size = 20480".to_string(),
+    ];
+    if hdr_idx > 0 {
+        opts.push(format!("skip = {}", hdr_idx));
+    }
+    if !protected_cols.is_empty() {
+        let pairs: Vec<String> = protected_cols
+            .iter()
+            .map(|c| format!("'{}': 'VARCHAR'", c.replace('\'', "''")))
+            .collect();
+        opts.push(format!("types = {{{}}}", pairs.join(", ")));
+    }
+    let reader_sql = format!("read_csv('{}', {})", escaped_path, opts.join(", "));
+
+    let mut smart_notes = vec![format!(
+        "DuckDB 原生 C++ 流式 read_csv（{}）",
+        if supports_zero_copy_link {
+            "支持零拷贝外链"
+        } else {
+            "已流式转码 UTF-8"
+        }
+    )];
+    if hdr_idx > 0 {
+        smart_notes.push(format!("已自动跳过前 {} 行标题/说明行", hdr_idx));
+    }
+    if !protected_cols.is_empty() {
+        let preview = protected_cols
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
+        smart_notes.push(format!(
+            "已锁定长编号/证件列「{}」为文本，杜绝科学计数法失真",
+            preview
+        ));
+    }
+
+    Ok(DirectDuckFile {
+        source_path: path.to_path_buf(),
+        source_file_name: file_name,
+        source_format: fmt,
+        encoding_note: format!("{} · DuckDB 原生流式", enc_note),
+        suggested_table_name: sanitize_table_name(&stem),
+        reader_sql,
+        supports_zero_copy_link,
+        skipped_banner_rows: hdr_idx,
+        smart_notes,
+        temp_transcoded_file,
+    })
+}
+
+fn detect_sample_encoding(
+    sample: &[u8],
+) -> (String, String, Option<&'static encoding_rs::Encoding>, usize) {
+    if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let s = valid_utf8_prefix(&sample[3..]);
+        return (s, "UTF-8 (含 BOM)".to_string(), None, 3);
+    }
+    if sample.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&sample[2..]);
+        return (
+            cow.into_owned(),
+            "UTF-16LE 流式转码".to_string(),
+            Some(encoding_rs::UTF_16LE),
+            2,
+        );
+    }
+    if sample.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&sample[2..]);
+        return (
+            cow.into_owned(),
+            "UTF-16BE 流式转码".to_string(),
+            Some(encoding_rs::UTF_16BE),
+            2,
+        );
+    }
+    // 校验 UTF-8：若仅因末尾 1~3 字节被 64KB 截断导致报错，仍视作纯 UTF-8
+    match std::str::from_utf8(sample) {
+        Ok(s) => return (s.to_string(), "UTF-8".to_string(), None, 0),
+        Err(e) if e.error_len().is_none() => {
+            let valid = &sample[..e.valid_up_to()];
+            return (
+                String::from_utf8_lossy(valid).into_owned(),
+                "UTF-8".to_string(),
+                None,
+                0,
+            );
+        }
+        Err(_) => {}
+    }
+
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(sample, false);
+    let guessed = detector.guess(None, true);
+    let final_enc = if guessed == encoding_rs::WINDOWS_1252 || guessed == encoding_rs::UTF_8 {
+        encoding_rs::GB18030
+    } else {
+        guessed
+    };
+    let (cow, _, _) = final_enc.decode(sample);
+    (
+        cow.into_owned(),
+        format!("{} 流式转码", final_enc.name()),
+        Some(final_enc),
+        0,
+    )
+}
+
+fn valid_utf8_prefix(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+    }
+}
+
+/// 恒定内存（512KB）分块将数 GB GB18030 / UTF-16 CSV 流式转码为 UTF-8 临时文件
+fn stream_transcode_file_to_utf8(
+    src_path: &Path,
+    dst_path: &Path,
+    encoding: &'static encoding_rs::Encoding,
+    skip_bom_bytes: usize,
+) -> Result<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(src_path)?);
+    if skip_bom_bytes > 0 {
+        let mut bom = vec![0u8; skip_bom_bytes];
+        let _ = reader.read_exact(&mut bom);
+    }
+    let mut writer = BufWriter::with_capacity(256 * 1024, File::create(dst_path)?);
+    let mut decoder = encoding.new_decoder();
+    let mut in_buf = vec![0u8; 256 * 1024];
+    let mut out_buf = String::with_capacity(512 * 1024);
+
+    loop {
+        let read_n = reader.read(&mut in_buf)?;
+        let last = read_n == 0;
+        let mut slice = &in_buf[..read_n];
+        loop {
+            out_buf.clear();
+            let (res, consumed, _) = decoder.decode_to_string(slice, &mut out_buf, last);
+            if !out_buf.is_empty() {
+                writer.write_all(out_buf.as_bytes())?;
+            }
+            slice = &slice[consumed..];
+            match res {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => continue,
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 /// 剪贴板文本（Excel / WPS / 网页复制的 TSV/CSV）直解析
@@ -358,7 +672,8 @@ fn parse_excel_bytes(
 ) -> Result<Vec<DiscoveredImportSource>> {
     let mut encoding_note = format!("纯 Rust 解析 {}", ext.to_ascii_uppercase());
 
-    let workbook_res = open_workbook_auto_from_rs(Cursor::new(raw_bytes.clone()));
+    let workbook_res =
+        open_workbook_auto_from_rs(Cursor::new(std::borrow::Cow::Borrowed(raw_bytes.as_slice())));
     let mut workbook = match workbook_res {
         Ok(wb) => wb,
         Err(open_err) => {
@@ -384,7 +699,8 @@ fn parse_excel_bytes(
             let mut decrypted_wb = None;
             for (pwd, from_vault) in candidate_pwds {
                 if let Ok(plain) = office_crypto::decrypt_from_bytes(raw_bytes.clone(), pwd)
-                    && let Ok(wb) = open_workbook_auto_from_rs(Cursor::new(plain))
+                    && let Ok(wb) =
+                        open_workbook_auto_from_rs(Cursor::new(std::borrow::Cow::Owned(plain)))
                 {
                     encoding_note = if from_vault {
                         "密码本自动纯内存解密".to_string()
@@ -887,6 +1203,9 @@ pub fn stage_parsed_sheet_into_duck(
         header_row_idx: safe_hdr_idx,
         skipped_banner_rows: safe_hdr_idx,
         supports_header_adjust: true,
+        storage_mode: ImportStorageMode::PhysicalTable,
+        supports_zero_copy_link: false,
+        direct_reader_sql: None,
         row_count: loaded_rows,
         column_count: col_count,
         columns,
@@ -897,32 +1216,624 @@ pub fn stage_parsed_sheet_into_duck(
     })
 }
 
-/// 将 Parquet / JSON 文件通过 DuckDB 静态内嵌引擎零拷贝载入 `temp` 临时预演表
+/// 流式直灌单个磁盘 Excel 工作簿的全部工作表（零整文件 `Vec<u8>` 克隆、零全表 `Vec<Vec<RawCell>>` 内存膨胀）：
+/// - 未加密文件直接通过 `calamine::open_workbook_auto(path)` 从磁盘流式打开；
+/// - 仅采样前 600 行做表头行探测、政企防科学计数法文本锁定与涉密识别；
+/// - 其余全部数据行直接从 `calamine::Range<Data>` 单遍零中间拷贝写入 DuckDB Native `Appender`，每写完一张 Sheet 立刻释放其 `Range` 内存！
+pub fn stage_streamed_excel_file_into_duck(
+    conn: &Connection,
+    pending: &PendingExcelFile,
+    vault_passwords: &[EphemeralSecret],
+    explicit_password: Option<&str>,
+) -> Result<(Vec<(StagedImportTable, StreamedExcelDescriptor)>, Option<LockedImportFile>)> {
+    let mut encoding_note = format!("流式直灌 {}", pending.ext.to_ascii_uppercase());
+    let mut used_password: Option<String> = None;
+
+    // 路径 1：直接文件句柄打开（0 全文件字节拷贝）
+    let mut staged_pairs = Vec::new();
+    match open_workbook_auto(&pending.source_path) {
+        Ok(mut wb) => {
+            let sheet_names = wb.sheet_names().to_vec();
+            let multi_sheet = sheet_names.len() > 1;
+            for sname in sheet_names {
+                let Ok(range) = wb.worksheet_range(&sname) else {
+                    continue;
+                };
+                if range.is_empty() {
+                    continue;
+                }
+                let suggested = if multi_sheet {
+                    sanitize_table_name(&format!("{}_{}", pending.stem, sname))
+                } else {
+                    sanitize_table_name(&pending.stem)
+                };
+                let desc = StreamedExcelDescriptor {
+                    source_path: pending.source_path.clone(),
+                    source_file_name: pending.source_file_name.clone(),
+                    source_format: pending.ext.to_ascii_uppercase(),
+                    sheet_name: sname,
+                    encoding_note: encoding_note.clone(),
+                    suggested_table_name: suggested,
+                    decrypted_password: None,
+                };
+                if let Some(staged) = stream_calamine_range_into_duck(
+                    conn,
+                    &range,
+                    &desc,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                )? {
+                    staged_pairs.push((staged, desc));
+                }
+                // `range` 在此处立即 Drop，多 Sheet 工作簿峰值内存恒定在单 Sheet 级别
+            }
+            if staged_pairs.is_empty() {
+                bail!("Excel 文件「{}」中未发现包含数据的工作表", pending.source_file_name);
+            }
+            return Ok((staged_pairs, None));
+        }
+        Err(open_err) => {
+            // 路径 2：检查是否为加密 OLE 复合文档，按需读取并走纯内存解密
+            let raw_bytes = fs::read(&pending.source_path)
+                .with_context(|| format!("读取表格文件失败：{}", pending.source_path.display()))?;
+            let looks_encrypted = is_ole_compound_header(&raw_bytes)
+                || format!("{}", open_err).to_ascii_lowercase().contains("encrypt")
+                || format!("{}", open_err).to_ascii_lowercase().contains("password");
+            if !looks_encrypted {
+                return Err(anyhow!(
+                    "解析 Excel「{}」失败：{}",
+                    pending.source_file_name,
+                    open_err
+                ));
+            }
+
+            let mut candidate_pwds: Vec<(&str, bool)> = Vec::new();
+            if let Some(p) = explicit_password
+                && !p.is_empty()
+            {
+                candidate_pwds.push((p, false));
+            }
+            for s in vault_passwords {
+                candidate_pwds.push((s.expose(), true));
+            }
+
+            let mut decrypted_wb = None;
+            for (pwd, from_vault) in candidate_pwds {
+                if let Ok(plain) = office_crypto::decrypt_from_bytes(raw_bytes.clone(), pwd)
+                    && let Ok(wb) = open_workbook_auto_from_rs(Cursor::new(plain))
+                {
+                    encoding_note = if from_vault {
+                        "密码本自动纯内存解密 · 流式直灌".to_string()
+                    } else {
+                        "已通过口令纯内存解密 · 流式直灌".to_string()
+                    };
+                    used_password = Some(pwd.to_string());
+                    decrypted_wb = Some(wb);
+                    break;
+                }
+            }
+
+            let Some(mut wb) = decrypted_wb else {
+                return Ok((
+                    Vec::new(),
+                    Some(LockedImportFile {
+                        id: format!("locked_{}", Uuid::new_v4().simple()),
+                        path: pending.source_path.clone(),
+                        file_name: pending.source_file_name.clone(),
+                        last_error: explicit_password.map(|_| "密码不正确，请重试".to_string()),
+                    }),
+                ));
+            };
+
+            let sheet_names = wb.sheet_names().to_vec();
+            let multi_sheet = sheet_names.len() > 1;
+            for sname in sheet_names {
+                let Ok(range) = wb.worksheet_range(&sname) else {
+                    continue;
+                };
+                if range.is_empty() {
+                    continue;
+                }
+                let suggested = if multi_sheet {
+                    sanitize_table_name(&format!("{}_{}", pending.stem, sname))
+                } else {
+                    sanitize_table_name(&pending.stem)
+                };
+                let desc = StreamedExcelDescriptor {
+                    source_path: pending.source_path.clone(),
+                    source_file_name: pending.source_file_name.clone(),
+                    source_format: pending.ext.to_ascii_uppercase(),
+                    sheet_name: sname,
+                    encoding_note: encoding_note.clone(),
+                    suggested_table_name: suggested,
+                    decrypted_password: used_password.clone(),
+                };
+                if let Some(staged) = stream_calamine_range_into_duck(
+                    conn,
+                    &range,
+                    &desc,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                )? {
+                    staged_pairs.push((staged, desc));
+                }
+            }
+            if staged_pairs.is_empty() {
+                bail!("Excel 文件「{}」中未发现包含数据的工作表", pending.source_file_name);
+            }
+            Ok((staged_pairs, None))
+        }
+    }
+}
+
+/// 当用户在预演界面手工微调流式 Excel 的表头行号时，按需单 Sheet 重读并流式重灌 `temp` 临时表
+#[allow(clippy::too_many_arguments)]
+pub fn restage_streamed_excel_sheet_into_duck(
+    conn: &Connection,
+    desc: &StreamedExcelDescriptor,
+    header_row_idx: usize,
+    existing_temp_name: Option<&str>,
+    existing_id: Option<&str>,
+    existing_target_name: Option<&str>,
+    existing_schema: Option<&str>,
+    selected: bool,
+) -> Result<StagedImportTable> {
+    if let Some(ref pwd) = desc.decrypted_password {
+        let raw_bytes = fs::read(&desc.source_path)?;
+        let plain = office_crypto::decrypt_from_bytes(raw_bytes, pwd)
+            .map_err(|e| anyhow!("重新解密 Excel 失败：{:?}", e))?;
+        let mut wb = open_workbook_auto_from_rs(Cursor::new(plain))?;
+        let range = wb
+            .worksheet_range(&desc.sheet_name)
+            .map_err(|e| anyhow!("读取工作表「{}」失败：{}", desc.sheet_name, e))?;
+        stream_calamine_range_into_duck(
+            conn,
+            &range,
+            desc,
+            Some(header_row_idx),
+            existing_temp_name,
+            existing_id,
+            existing_target_name,
+            existing_schema,
+            selected,
+        )?
+        .ok_or_else(|| anyhow!("工作表「{}」在指定表头行后无有效数据", desc.sheet_name))
+    } else {
+        let mut wb = open_workbook_auto(&desc.source_path)?;
+        let range = wb
+            .worksheet_range(&desc.sheet_name)
+            .map_err(|e| anyhow!("读取工作表「{}」失败：{}", desc.sheet_name, e))?;
+        stream_calamine_range_into_duck(
+            conn,
+            &range,
+            desc,
+            Some(header_row_idx),
+            existing_temp_name,
+            existing_id,
+            existing_target_name,
+            existing_schema,
+            selected,
+        )?
+        .ok_or_else(|| anyhow!("工作表「{}」在指定表头行后无有效数据", desc.sheet_name))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_calamine_range_into_duck(
+    conn: &Connection,
+    range: &Range<Data>,
+    desc: &StreamedExcelDescriptor,
+    explicit_header_row: Option<usize>,
+    existing_temp_name: Option<&str>,
+    existing_id: Option<&str>,
+    existing_target_name: Option<&str>,
+    existing_schema: Option<&str>,
+    selected: bool,
+) -> Result<Option<StagedImportTable>> {
+    let total_height = range.height();
+    if total_height == 0 {
+        return Ok(None);
+    }
+
+    // 仅采样前 EXCEL_SAMPLE_ROW_LIMIT 行做表头探测、类型推断与涉密分析（~100KB，绝不拷贝整表！）
+    let sample_cap = total_height.min(EXCEL_SAMPLE_ROW_LIMIT);
+    let mut sample_rows: Vec<Vec<RawCell>> = Vec::with_capacity(sample_cap);
+    for row in range.rows().take(sample_cap) {
+        sample_rows.push(row.iter().map(calamine_cell_to_raw).collect());
+    }
+    while sample_rows
+        .last()
+        .is_some_and(|r| r.iter().all(RawCell::is_empty))
+    {
+        sample_rows.pop();
+    }
+    if sample_rows.is_empty() {
+        return Ok(None);
+    }
+
+    let safe_hdr_idx = match explicit_header_row {
+        Some(idx) => idx.min(sample_rows.len().saturating_sub(1)),
+        None => detect_header_row(&sample_rows),
+    };
+    let header_row = &sample_rows[safe_hdr_idx];
+    let sample_data = if safe_hdr_idx + 1 < sample_rows.len() {
+        &sample_rows[safe_hdr_idx + 1..]
+    } else {
+        &[]
+    };
+    let col_count = range
+        .width()
+        .max(header_row.len())
+        .max(sample_data.iter().take(200).map(Vec::len).max().unwrap_or(0))
+        .max(1);
+
+    let col_names = build_clean_headers(header_row, col_count);
+    let (col_types, protected_text_cols) = infer_column_types(&col_names, sample_data);
+
+    let temp_name = existing_temp_name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("__aurry_imp_{}", Uuid::new_v4().simple()));
+
+    let col_defs: Vec<String> = col_names
+        .iter()
+        .zip(col_types.iter())
+        .map(|(n, ty)| format!("{} {}", quote_ident(n), ty.sql_type()))
+        .collect();
+
+    let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS temp.{};", quote_ident(&temp_name)));
+    let _ = conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", quote_ident(&temp_name)));
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE {} ({});",
+        quote_ident(&temp_name),
+        col_defs.join(", ")
+    ))
+    .with_context(|| format!("创建流式 Excel 临时导入表 {} 失败", temp_name))?;
+
+    // 单遍零中间矩阵直灌 DuckDB Native Appender（复用单份 row_vals 缓冲区）
+    let mut loaded_rows = 0u64;
+    {
+        let mut appender = conn
+            .appender_to_catalog_and_db(&temp_name, "temp", "main")
+            .with_context(|| format!("初始化 DuckDB Appender 失败：{}", temp_name))?;
+        let mut row_vals: Vec<Value> = Vec::with_capacity(col_count);
+
+        for raw_row in range.rows().skip(safe_hdr_idx + 1) {
+            if raw_row.iter().all(calamine_cell_is_empty) {
+                continue;
+            }
+            row_vals.clear();
+            for c_idx in 0..col_count {
+                let val = match raw_row.get(c_idx) {
+                    Some(cell) => calamine_cell_to_duck_value(cell, col_types[c_idx]),
+                    None => Value::Null,
+                };
+                row_vals.push(val);
+            }
+            appender
+                .append_row(duckdb::appender_params_from_iter(row_vals.iter()))
+                .with_context(|| format!("Excel 流式 Appender 写入第 {} 行失败", loaded_rows + 1))?;
+            loaded_rows += 1;
+        }
+        appender.flush()?;
+    }
+
+    let mut columns = Vec::with_capacity(col_count);
+    let mut has_secret_columns = false;
+    for (c_idx, (cname, ctype)) in col_names.iter().zip(col_types.iter()).enumerate() {
+        let samples: Vec<String> = sample_data
+            .iter()
+            .filter(|r| !r.iter().all(RawCell::is_empty))
+            .take(16)
+            .filter_map(|r| r.get(c_idx))
+            .filter(|c| !c.is_empty())
+            .map(RawCell::as_display_string)
+            .collect();
+        let sens = classify_column_sensitivity(cname, &samples);
+        if sens == SensitivityLevel::Secret {
+            has_secret_columns = true;
+        }
+        columns.push(SheetColumn {
+            name: cname.clone(),
+            data_type: ctype.sql_type().to_string(),
+            is_numeric: ctype.is_numeric(),
+            sensitivity: sens,
+        });
+    }
+
+    let preview_col_limit = col_count.min(6);
+    let preview_headers: Vec<String> = col_names.iter().take(preview_col_limit).cloned().collect();
+    let preview_rows: Vec<Vec<String>> = sample_data
+        .iter()
+        .filter(|r| !r.iter().all(RawCell::is_empty))
+        .take(3)
+        .map(|r| {
+            (0..preview_col_limit)
+                .map(|ci| {
+                    let raw = r
+                        .get(ci)
+                        .map(RawCell::as_display_string)
+                        .unwrap_or_default();
+                    if raw.is_empty() {
+                        "—".to_string()
+                    } else if columns[ci].sensitivity == SensitivityLevel::Secret {
+                        soften_secret_preview(&raw)
+                    } else {
+                        raw
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut smart_notes = vec!["流式单遍直灌 DuckDB（低内存极速模式）".to_string()];
+    if safe_hdr_idx > 0 {
+        smart_notes.push(format!("已自动跳过前 {} 行标题/说明行", safe_hdr_idx));
+    }
+    if !protected_text_cols.is_empty() {
+        let preview_cols = protected_text_cols
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
+        smart_notes.push(format!(
+            "已锁定长编号/证件列「{}」为文本，杜绝科学计数法失真",
+            preview_cols
+        ));
+    }
+    if has_secret_columns {
+        smart_notes.push("已自动识别并标记涉密字段".to_string());
+    }
+
+    Ok(Some(StagedImportTable {
+        id: existing_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("imp_{}", Uuid::new_v4().simple())),
+        source_path: Some(desc.source_path.clone()),
+        source_file_name: desc.source_file_name.clone(),
+        source_format: desc.source_format.clone(),
+        sheet_name: Some(desc.sheet_name.clone()),
+        encoding_note: desc.encoding_note.clone(),
+        temp_table_name: temp_name,
+        target_table_name: existing_target_name
+            .map(str::to_string)
+            .unwrap_or_else(|| desc.suggested_table_name.clone()),
+        target_schema: existing_schema.unwrap_or("main").to_string(),
+        selected,
+        header_row_idx: safe_hdr_idx,
+        skipped_banner_rows: safe_hdr_idx,
+        supports_header_adjust: true,
+        storage_mode: ImportStorageMode::PhysicalTable,
+        supports_zero_copy_link: false,
+        direct_reader_sql: None,
+        row_count: loaded_rows,
+        column_count: col_count,
+        columns,
+        preview_headers,
+        preview_rows,
+        has_secret_columns,
+        smart_notes,
+    }))
+}
+
+#[inline]
+fn calamine_cell_is_empty(cell: &Data) -> bool {
+    match cell {
+        Data::Empty | Data::Error(_) => true,
+        Data::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// 零中间 `RawCell` 堆分配：直接将 `calamine::Data` 转换为目标 DuckDB `Value`
+#[inline]
+fn calamine_cell_to_duck_value(cell: &Data, target: InferredColType) -> Value {
+    match cell {
+        Data::Empty | Data::Error(_) => Value::Null,
+        Data::Int(v) => match target {
+            InferredColType::BigInt => Value::BigInt(*v),
+            InferredColType::Double => Value::Double(*v as f64),
+            InferredColType::Varchar => Value::Text(v.to_string()),
+            _ => Value::Null,
+        },
+        Data::Float(v) => {
+            if v.is_nan() || v.is_infinite() {
+                return Value::Null;
+            }
+            match target {
+                InferredColType::Double => Value::Double(*v),
+                InferredColType::BigInt => Value::BigInt(v.round() as i64),
+                InferredColType::Varchar => {
+                    if (v - v.round()).abs() < 1e-9 && v.abs() < 9_007_199_254_740_992.0 {
+                        Value::Text(format!("{:.0}", v))
+                    } else {
+                        Value::Text(format!("{}", v))
+                    }
+                }
+                _ => Value::Null,
+            }
+        }
+        Data::Bool(b) => match target {
+            InferredColType::Boolean => Value::Boolean(*b),
+            InferredColType::Varchar => Value::Text(if *b { "true" } else { "false" }.into()),
+            _ => Value::Null,
+        },
+        Data::DateTime(edt) => {
+            if let Some(dt) = edt.as_datetime() {
+                match target {
+                    InferredColType::Date => Value::Date32(naive_date_to_days(dt.date())),
+                    InferredColType::Timestamp => {
+                        Value::Timestamp(TimeUnit::Microsecond, dt.and_utc().timestamp_micros())
+                    }
+                    InferredColType::Varchar => {
+                        if dt.time() == chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap() {
+                            Value::Text(dt.date().format("%Y-%m-%d").to_string())
+                        } else {
+                            Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                        }
+                    }
+                    _ => Value::Null,
+                }
+            } else {
+                let f = edt.as_f64();
+                match target {
+                    InferredColType::Double => Value::Double(f),
+                    InferredColType::Varchar => Value::Text(format!("{}", f)),
+                    _ => Value::Null,
+                }
+            }
+        }
+        Data::DateTimeIso(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Value::Null;
+            }
+            match target {
+                InferredColType::Date => try_parse_date(t)
+                    .map(|d| Value::Date32(naive_date_to_days(d)))
+                    .unwrap_or(Value::Null),
+                InferredColType::Timestamp => try_parse_timestamp(t)
+                    .or_else(|| try_parse_date(t).and_then(|d| d.and_hms_opt(0, 0, 0)))
+                    .map(|dt| Value::Timestamp(TimeUnit::Microsecond, dt.and_utc().timestamp_micros()))
+                    .unwrap_or(Value::Null),
+                InferredColType::Varchar => Value::Text(t.to_string()),
+                _ => Value::Null,
+            }
+        }
+        Data::DurationIso(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Value::Null
+            } else if target == InferredColType::Varchar {
+                Value::Text(t.to_string())
+            } else {
+                Value::Null
+            }
+        }
+        Data::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Value::Null;
+            }
+            match target {
+                InferredColType::Varchar => Value::Text(t.to_string()),
+                InferredColType::Boolean => match t.to_ascii_lowercase().as_str() {
+                    "true" => Value::Boolean(true),
+                    "false" => Value::Boolean(false),
+                    _ => Value::Null,
+                },
+                InferredColType::BigInt => t
+                    .replace(',', "")
+                    .parse::<i64>()
+                    .map(Value::BigInt)
+                    .unwrap_or(Value::Null),
+                InferredColType::Double => t
+                    .replace(',', "")
+                    .parse::<f64>()
+                    .map(Value::Double)
+                    .unwrap_or(Value::Null),
+                InferredColType::Date => try_parse_date(t)
+                    .map(|d| Value::Date32(naive_date_to_days(d)))
+                    .unwrap_or(Value::Null),
+                InferredColType::Timestamp => try_parse_timestamp(t)
+                    .or_else(|| try_parse_date(t).and_then(|d| d.and_hms_opt(0, 0, 0)))
+                    .map(|dt| Value::Timestamp(TimeUnit::Microsecond, dt.and_utc().timestamp_micros()))
+                    .unwrap_or(Value::Null),
+            }
+        }
+    }
+}
+
+/// 将 Parquet / JSON / 大体积 CSV 文件以零拷贝 `CREATE TEMP VIEW` 极速挂入预演区（毫秒级、0 字节数据复制）
 pub fn stage_direct_file_into_duck(
     conn: &Connection,
     direct: &DirectDuckFile,
 ) -> Result<StagedImportTable> {
     let temp_name = format!("__aurry_imp_{}", Uuid::new_v4().simple());
-    let escaped_path = direct.source_path.to_string_lossy().replace('\'', "''");
-    let reader_expr = if direct.source_format.eq_ignore_ascii_case("PARQUET") {
-        format!("read_parquet('{}')", escaped_path)
-    } else {
-        format!("read_json_auto('{}')", escaped_path)
+    let mut active_reader_sql = direct.reader_sql.clone();
+
+    let create_view = |reader: &str| {
+        let _ = conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", quote_ident(&temp_name)));
+        let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS temp.{};", quote_ident(&temp_name)));
+        conn.execute_batch(&format!(
+            "CREATE TEMP VIEW {} AS SELECT * FROM {};",
+            quote_ident(&temp_name),
+            reader
+        ))
     };
 
-    conn.execute_batch(&format!(
-        "DROP TABLE IF EXISTS temp.{}; CREATE TEMP TABLE {} AS SELECT * FROM {};",
-        quote_ident(&temp_name),
-        quote_ident(&temp_name),
-        reader_expr
-    ))
-    .with_context(|| format!("读取 {} 文件失败：{}", direct.source_format, direct.source_file_name))?;
+    if let Err(first_err) = create_view(&active_reader_sql) {
+        // 若大 CSV 因罕见列名导致 types={...} 绑定失败，降级为宽松 auto_detect 重试
+        if matches!(
+            direct.source_format.as_str(),
+            "CSV" | "TSV" | "TXT"
+        ) {
+            let eff_path = direct
+                .temp_transcoded_file
+                .as_ref()
+                .unwrap_or(&direct.source_path);
+            let escaped = eff_path.to_string_lossy().replace('\'', "''");
+            let fallback = format!(
+                "read_csv('{}', auto_detect = true, null_padding = true, ignore_errors = true)",
+                escaped
+            );
+            create_view(&fallback).with_context(|| {
+                format!(
+                    "读取 {} 文件失败（{}）：{}",
+                    direct.source_format, direct.source_file_name, first_err
+                )
+            })?;
+            active_reader_sql = fallback;
+        } else {
+            return Err(first_err).with_context(|| {
+                format!(
+                    "读取 {} 文件失败：{}",
+                    direct.source_format, direct.source_file_name
+                )
+            });
+        }
+    }
 
-    let row_count: u64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM temp.{}", quote_ident(&temp_name)),
-        [],
-        |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64),
-    )?;
+    // 零拷贝快速行数获取：Parquet 走 O(1) 页脚元数据，中小 CSV/JSON 精准计数，超大 CSV（>32MB）免全扫极速秒开
+    let file_len = fs::metadata(&direct.source_path).map(|m| m.len()).unwrap_or(0);
+    let mut smart_notes = direct.smart_notes.clone();
+    let row_count: u64 = if direct.source_format.eq_ignore_ascii_case("PARQUET") {
+        let escaped = direct.source_path.to_string_lossy().replace('\'', "''");
+        conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(num_rows), 0)::BIGINT FROM parquet_file_metadata('{}')",
+                escaped
+            ),
+            [],
+            |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64),
+        )
+        .unwrap_or_else(|_| {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM temp.{}", quote_ident(&temp_name)),
+                [],
+                |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64),
+            )
+            .unwrap_or(0)
+        })
+    } else if file_len <= 32 * 1024 * 1024 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM temp.{}", quote_ident(&temp_name)),
+            [],
+            |r| Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64),
+        )
+        .unwrap_or(0)
+    } else {
+        smart_notes.push("超大文件零拷贝极速预演（入库或查询时流式全量扫描）".to_string());
+        0
+    };
 
     let mut desc_stmt = conn.prepare(&format!("DESCRIBE temp.{}", quote_ident(&temp_name)))?;
     let desc_rows = desc_stmt.query_map([], |r| {
@@ -1010,7 +1921,6 @@ pub fn stage_direct_file_into_duck(
         })
         .collect();
 
-    let mut smart_notes = vec![format!("{} 原生高速列式直读", direct.source_format)];
     if has_secret_columns {
         smart_notes.push("已自动识别并标记涉密字段".to_string());
     }
@@ -1021,14 +1931,17 @@ pub fn stage_direct_file_into_duck(
         source_file_name: direct.source_file_name.clone(),
         source_format: direct.source_format.clone(),
         sheet_name: None,
-        encoding_note: format!("DuckDB 内嵌 {} 引擎", direct.source_format),
+        encoding_note: direct.encoding_note.clone(),
         temp_table_name: temp_name,
         target_table_name: direct.suggested_table_name.clone(),
         target_schema: "main".to_string(),
         selected: true,
-        header_row_idx: 0,
-        skipped_banner_rows: 0,
+        header_row_idx: direct.skipped_banner_rows,
+        skipped_banner_rows: direct.skipped_banner_rows,
         supports_header_adjust: false,
+        storage_mode: ImportStorageMode::PhysicalTable,
+        supports_zero_copy_link: direct.supports_zero_copy_link,
+        direct_reader_sql: Some(active_reader_sql),
         row_count,
         column_count: columns.len(),
         columns,

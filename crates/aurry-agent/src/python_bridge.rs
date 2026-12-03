@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use aurry_core::WorkbenchKernel;
+use aurry_core::KernelHandle;
 use aurry_proto::{
     AgentChartKind, AgentChartSpec, ChartDataPoint, ExportFormat, ExportOptions, SecurityPosture,
     SensitivityLevel, TemporalGranularity, ToolApprovalMode, ToolRiskLevel, WorkbenchAction,
@@ -16,6 +17,7 @@ use rustpython::{InterpreterBuilder, InterpreterBuilderExt, vm};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::python_sandbox::SANDBOX_SAFE_STDLIB_SHIMS_PY;
 use crate::sql_guard::classify_sql_ast;
 
 /// 由内嵌 RustPython 附带的 Ruff Python 3.13 解析器产出的实时语法诊断条目（零额外依赖，亚毫秒执行）
@@ -79,8 +81,9 @@ impl Default for PythonWorkbenchConfig {
             posture: SecurityPosture::PublicAirlock,
             approval_mode: ToolApprovalMode::Standard,
             local_trusted_context: false,
-            timeout_secs: 25,
-            max_bridge_calls: 256,
+            // 0 = 不设人为超时与调用次数上限，完全由用户点击「停止」实时物理中断
+            timeout_secs: 0,
+            max_bridge_calls: 0,
         }
     }
 }
@@ -113,10 +116,26 @@ struct RawWorkbenchPayload {
     summary_markdown: Option<String>,
 }
 
+struct StreamingWriterSession {
+    table: aurry_proto::TableRef,
+    headers: Vec<String>,
+    col_types: Vec<String>,
+    note: String,
+    show: bool,
+    redirected: bool,
+    total_rows: u64,
+    preview_rows: Vec<Vec<String>>,
+    closed: bool,
+}
+
 struct BridgeRuntimeState {
-    kernel: Arc<Mutex<WorkbenchKernel>>,
+    kernel: KernelHandle,
     cfg: PythonWorkbenchConfig,
+    cancel: Option<Arc<AtomicBool>>,
     bridge_calls: usize,
+    writer_append_calls: usize,
+    writers: HashMap<String, StreamingWriterSession>,
+    next_writer_id: u64,
     charts: Vec<AgentChartSpec>,
     created_tables: Vec<(String, u64)>,
     exported_files: Vec<String>,
@@ -132,11 +151,15 @@ struct BridgeRuntimeState {
 }
 
 impl BridgeRuntimeState {
-    fn new(kernel: Arc<Mutex<WorkbenchKernel>>, cfg: PythonWorkbenchConfig) -> Self {
+    fn new(kernel: KernelHandle, cfg: PythonWorkbenchConfig, cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
             kernel,
             cfg,
+            cancel,
             bridge_calls: 0,
+            writer_append_calls: 0,
+            writers: HashMap::new(),
+            next_writer_id: 1,
             charts: Vec::new(),
             created_tables: Vec::new(),
             exported_files: Vec::new(),
@@ -161,16 +184,10 @@ impl BridgeRuntimeState {
         });
     }
 
-    /// 涉密列污点追踪 + 动态收集涉密实体（公网模式下供 Egress Airlock 自动 100% 脱敏）
-    /// v4.5 无锁只读 SQL 执行：微秒级取走只读连接池与敏感度表后立即释放 kernel 锁，避免阻塞 UI
+    /// 统一并发宪章：完全无锁取得只读连接池与敏感度表，直走独立 `agent_conn`（0 阻塞 UI 与 Actor）
     fn query_readonly_lockfree(&self, sql: &str, max_rows: u64) -> Result<aurry_proto::SheetPage> {
-        let (read_pool, col_sens) = {
-            let k = self.kernel.lock();
-            (
-                k.read_pool().load_full(),
-                k.all_column_highest_sensitivities(),
-            )
-        };
+        let read_pool = self.kernel.read_pool();
+        let col_sens = self.kernel.column_highest_sensitivities();
         read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_sens)
     }
 
@@ -229,17 +246,26 @@ impl BridgeRuntimeState {
     }
 
     fn handle_bridge_call(&mut self, op: &str, payload: &Value) -> Result<Value> {
-        self.bridge_calls += 1;
-        if self.bridge_calls > self.cfg.max_bridge_calls {
-            bail!(
-                "单次 Python 脚本桥接调用次数超过安全上限（{} 次），已中止以防止无限循环",
-                self.cfg.max_bridge_calls
-            );
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            bail!("已按用户要求中止 Python 剧本");
+        }
+        if op != "writer_append" {
+            self.bridge_calls += 1;
+            if self.cfg.max_bridge_calls > 0 && self.bridge_calls > self.cfg.max_bridge_calls {
+                bail!(
+                    "单次 Python 脚本桥接调用次数超过设定上限（{} 次）",
+                    self.cfg.max_bridge_calls
+                );
+            }
         }
 
         match op {
             "tables" => {
-                let snap = self.kernel.lock().snapshot()?;
+                let snap = self.kernel.call_blocking(|g| g.snapshot())??;
                 let items: Vec<Value> = snap
                     .folio_cards
                     .iter()
@@ -290,7 +316,7 @@ impl BridgeRuntimeState {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(24)
                     .clamp(1, 100) as usize;
-                let snap = self.kernel.lock().snapshot()?;
+                let snap = self.kernel.call_blocking(|g| g.snapshot())??;
                 let mut matched = Vec::new();
                 for c in &snap.folio_cards {
                     let hay_hit = query.is_empty()
@@ -327,8 +353,11 @@ impl BridgeRuntimeState {
                     .get("table")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .trim();
-                let (tbl, cols) = self.kernel.lock().list_table_columns_full(table)?;
+                    .trim()
+                    .to_string();
+                let (tbl, cols) = self
+                    .kernel
+                    .call_blocking(move |g| g.list_table_columns_full(&table))??;
                 let col_json: Vec<Value> = cols
                     .iter()
                     .map(|c| {
@@ -394,16 +423,17 @@ impl BridgeRuntimeState {
                                 SHADOW_STAGE_SCHEMA
                             );
                         }
-                        let mut guard = self.kernel.lock();
-                        guard.dispatch(
-                            WorkbenchAction::ExecuteSheetSql {
-                                sql: query.to_string(),
-                                summary_tag: Some("Python 桥接 SQL".into()),
-                            },
-                            "智能助手",
-                        )?;
-                        let page_opt = guard.snapshot().ok().and_then(|s| s.sheet_page);
-                        drop(guard);
+                        let q_owned = query.to_string();
+                        let page_opt = self.kernel.call_blocking(move |guard| {
+                            guard.dispatch(
+                                WorkbenchAction::ExecuteSheetSql {
+                                    sql: q_owned,
+                                    summary_tag: Some("Python 桥接 SQL".into()),
+                                },
+                                "智能助手",
+                            )?;
+                            Ok::<_, anyhow::Error>(guard.snapshot().ok().and_then(|s| s.sheet_page))
+                        })??;
                         self.snapshot_mutated = true;
                         self.record_action(
                             "sql",
@@ -470,19 +500,20 @@ impl BridgeRuntimeState {
                     bail!("source 不能为空");
                 }
 
-                // 若能匹配已存在表，同步登记涉密列污点
-                if let Ok((_, cols)) = self.kernel.lock().list_table_columns_full(source) {
+                // 若能匹配已存在表，同步登记涉密列污点并读取原始矩阵
+                let src_owned = source.to_string();
+                let (opt_cols, (headers, rows)) = self.kernel.call_blocking(move |g| {
+                    let cols = g.list_table_columns_full(&src_owned).ok().map(|(_, c)| c);
+                    let mat = g.fetch_table_matrix_for_python(&src_owned, limit)?;
+                    Ok::<_, anyhow::Error>((cols, mat))
+                })??;
+                if let Some(cols) = opt_cols {
                     for c in &cols {
                         if c.sensitivity == SensitivityLevel::Secret {
                             self.tainted_secret_cols.insert(c.name.clone());
                         }
                     }
                 }
-
-                let (headers, rows) = self
-                    .kernel
-                    .lock()
-                    .fetch_table_matrix_for_python(source, limit)?;
                 let total_rows = rows.len() as u64;
                 // 若存在污点列且处于公网模式，按列采集实体进出境词典
                 if self.cfg.posture == SecurityPosture::PublicAirlock
@@ -575,10 +606,11 @@ impl BridgeRuntimeState {
                     "hour" => TemporalGranularity::Hour,
                     _ => TemporalGranularity::Auto,
                 };
+                let tbl_owned = table.to_string();
+                let col_owned = column.to_string();
                 let prof = self
                     .kernel
-                    .lock()
-                    .profile_table_column(table, column, gran)?;
+                    .call_blocking(move |g| g.profile_table_column(&tbl_owned, &col_owned, gran))??;
                 if prof.sensitivity == SensitivityLevel::Secret {
                     self.tainted_secret_cols.insert(prof.column_name.clone());
                     if self.cfg.posture == SecurityPosture::PublicAirlock {
@@ -702,15 +734,21 @@ impl BridgeRuntimeState {
                     .unwrap_or_default();
                 let total_rows = rows.len() as u64;
                 let preview_rows: Vec<Vec<String>> = rows.iter().take(12).cloned().collect();
-                let created = self.kernel.lock().materialize_python_cleaned_table_opts(
-                    schema,
-                    name,
-                    headers.clone(),
-                    rows,
-                    note,
-                    "智能助手",
-                    show,
-                )?;
+                let schema_owned = schema.to_string();
+                let name_owned = name.to_string();
+                let headers_for_mat = headers.clone();
+                let note_owned = note.to_string();
+                let created = self.kernel.call_blocking(move |g| {
+                    g.materialize_python_cleaned_table_opts(
+                        &schema_owned,
+                        &name_owned,
+                        headers_for_mat,
+                        rows,
+                        &note_owned,
+                        "智能助手",
+                        show,
+                    )
+                })??;
                 self.snapshot_mutated = true;
                 let qual = format!("{}.{}", created.schema, created.name);
                 self.created_tables.push((qual.clone(), total_rows));
@@ -769,14 +807,20 @@ impl BridgeRuntimeState {
                     bail!("save_sql_table 的 select_sql 参数仅允许只读 SELECT / WITH 查询");
                 }
 
-                let (created, row_count) = self.kernel.lock().materialize_sql_as_table(
-                    schema,
-                    name,
-                    select_sql,
-                    note,
-                    "智能助手",
-                    show,
-                )?;
+                let schema_owned = schema.to_string();
+                let name_owned = name.to_string();
+                let sql_owned = select_sql.to_string();
+                let note_owned = note.to_string();
+                let (created, row_count) = self.kernel.call_blocking(move |g| {
+                    g.materialize_sql_as_table(
+                        &schema_owned,
+                        &name_owned,
+                        &sql_owned,
+                        &note_owned,
+                        "智能助手",
+                        show,
+                    )
+                })??;
                 self.snapshot_mutated = true;
                 let qual = format!("{}.{}", created.schema, created.name);
                 self.created_tables.push((qual.clone(), row_count));
@@ -795,6 +839,227 @@ impl BridgeRuntimeState {
                     "name": created.name,
                     "qualified": created.qualified_sql(),
                     "row_count": row_count,
+                    "redirected_to_shadow": redirected,
+                }))
+            }
+
+            "writer_open" => {
+                self.ensure_write_allowed("writer_open")?;
+                let name = payload
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("python_stream")
+                    .trim();
+                let raw_schema = payload
+                    .get("schema")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main")
+                    .trim();
+                let (schema, redirected) = if self.cfg.approval_mode == ToolApprovalMode::Strict
+                    && raw_schema != SHADOW_STAGE_SCHEMA
+                {
+                    (SHADOW_STAGE_SCHEMA, true)
+                } else {
+                    (if raw_schema.is_empty() { "main" } else { raw_schema }, false)
+                };
+                let note = payload
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Python Workbench 流式高速写表")
+                    .to_string();
+                let show = payload.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut col_specs: Vec<(String, String)> = Vec::new();
+                if let Some(arr) = payload.get("columns").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            col_specs.push((s.to_string(), "VARCHAR".to_string()));
+                        } else if let Some(pair) = item.as_array()
+                            && !pair.is_empty()
+                        {
+                            let cname = value_to_cell_str(&pair[0]);
+                            let ctype = pair
+                                .get(1)
+                                .map(value_to_cell_str)
+                                .unwrap_or_else(|| "VARCHAR".to_string());
+                            col_specs.push((cname, ctype));
+                        } else if let Some(obj) = item.as_object() {
+                            let cname = obj
+                                .get("name")
+                                .map(value_to_cell_str)
+                                .unwrap_or_default();
+                            let ctype = obj
+                                .get("type")
+                                .map(value_to_cell_str)
+                                .unwrap_or_else(|| "VARCHAR".to_string());
+                            col_specs.push((cname, ctype));
+                        }
+                    }
+                }
+                if col_specs.is_empty() {
+                    bail!("aurry.writer(name, columns) 必须提供至少 1 列定义");
+                }
+                let headers: Vec<String> = col_specs.iter().map(|(n, _)| n.clone()).collect();
+                let schema_owned = schema.to_string();
+                let name_owned = name.to_string();
+                let specs_owned = col_specs.clone();
+                let (table_ref, col_types) = self.kernel.call_blocking(move |g| {
+                    g.begin_python_streaming_table(&schema_owned, &name_owned, &specs_owned)
+                })??;
+                let wid = format!("w_{}", self.next_writer_id);
+                self.next_writer_id += 1;
+                let resp = json!({
+                    "writer_id": wid,
+                    "schema": table_ref.schema,
+                    "name": table_ref.name,
+                    "qualified": table_ref.qualified_sql(),
+                    "columns": headers,
+                    "types": col_types,
+                    "redirected_to_shadow": redirected,
+                });
+                self.writers.insert(
+                    wid,
+                    StreamingWriterSession {
+                        table: table_ref,
+                        headers,
+                        col_types,
+                        note,
+                        show,
+                        redirected,
+                        total_rows: 0,
+                        preview_rows: Vec::new(),
+                        closed: false,
+                    },
+                );
+                Ok(resp)
+            }
+
+            "writer_append" => {
+                self.writer_append_calls += 1;
+                let wid = payload
+                    .get("writer_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (table, col_types) = {
+                    let sess = self
+                        .writers
+                        .get(wid)
+                        .ok_or_else(|| anyhow!("无效的 writer_id：{}", wid))?;
+                    if sess.closed {
+                        bail!("该流式写入器已关闭，无法继续追加");
+                    }
+                    (sess.table.clone(), sess.col_types.clone())
+                };
+                let rows: Vec<Vec<Option<String>>> = payload
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|r| {
+                                r.as_array()
+                                    .map(|cells| {
+                                        cells
+                                            .iter()
+                                            .map(|c| {
+                                                if c.is_null() {
+                                                    None
+                                                } else {
+                                                    Some(value_to_cell_str(c))
+                                                }
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let preview_sample: Vec<Vec<String>> = {
+                    let sess = self.writers.get(wid).unwrap();
+                    let need = 12usize.saturating_sub(sess.preview_rows.len());
+                    if need > 0 {
+                        rows.iter()
+                            .take(need)
+                            .map(|r| {
+                                r.iter()
+                                    .map(|c| c.clone().unwrap_or_else(|| "—".into()))
+                                    .collect()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let written = self.kernel.call_blocking(move |g| {
+                    g.append_python_streaming_rows(&table, &col_types, &rows)
+                })??;
+                if let Some(sess) = self.writers.get_mut(wid) {
+                    sess.total_rows = sess.total_rows.saturating_add(written);
+                    sess.preview_rows.extend(preview_sample);
+                }
+                let total = self.writers.get(wid).map(|s| s.total_rows).unwrap_or(written);
+                Ok(json!({ "written": written, "total_rows": total }))
+            }
+
+            "writer_close" => {
+                let wid = payload
+                    .get("writer_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (table, headers, note, show, redirected, total_rows, preview_rows) = {
+                    let sess = self
+                        .writers
+                        .get_mut(wid)
+                        .ok_or_else(|| anyhow!("无效的 writer_id：{}", wid))?;
+                    if sess.closed {
+                        return Ok(json!({
+                            "schema": sess.table.schema,
+                            "name": sess.table.name,
+                            "qualified": sess.table.qualified_sql(),
+                            "row_count": sess.total_rows,
+                            "redirected_to_shadow": sess.redirected,
+                        }));
+                    }
+                    sess.closed = true;
+                    (
+                        sess.table.clone(),
+                        sess.headers.clone(),
+                        sess.note.clone(),
+                        sess.show,
+                        sess.redirected,
+                        sess.total_rows,
+                        sess.preview_rows.clone(),
+                    )
+                };
+                let tbl_for_fin = table.clone();
+                let note_owned = note.clone();
+                self.kernel.call_blocking(move |g| {
+                    g.finish_python_streaming_table(
+                        &tbl_for_fin,
+                        total_rows,
+                        &note_owned,
+                        "智能助手",
+                        show,
+                    )
+                })??;
+                self.snapshot_mutated = true;
+                let qual = format!("{}.{}", table.schema, table.name);
+                self.created_tables.push((qual.clone(), total_rows));
+                self.capture_preview(headers, preview_rows, total_rows);
+                self.record_action(
+                    "writer",
+                    ToolRiskLevel::L1Reversible,
+                    if redirected {
+                        format!("流式写入影子表「{}」({} 行)", qual, total_rows)
+                    } else {
+                        format!("流式高速写入表「{}」({} 行)", qual, total_rows)
+                    },
+                    true,
+                );
+                Ok(json!({
+                    "schema": table.schema,
+                    "name": table.name,
+                    "qualified": table.qualified_sql(),
+                    "row_count": total_rows,
                     "redirected_to_shadow": redirected,
                 }))
             }
@@ -872,86 +1137,91 @@ impl BridgeRuntimeState {
             }
 
             "view" => {
-                let mut guard = self.kernel.lock();
-                let mut steps = Vec::new();
-                if let Some(tbl_name) = payload
-                    .get("table")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let tbl = guard.resolve_table_ref(tbl_name)?;
-                    guard.dispatch(WorkbenchAction::FocusTable { table: tbl.clone() }, "智能助手")?;
-                    steps.push(format!("打开表「{}」", tbl.name));
-                }
-                if let Some(sql) = payload
-                    .get("sql")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let verdict = classify_sql_ast(sql);
-                    if verdict.risk != ToolRiskLevel::L0ReadOnly {
-                        bail!("aurry.view(sql=...) 仅允许只读 SELECT 查询");
-                    }
-                    guard.dispatch(
-                        WorkbenchAction::ExecuteSheetSql {
-                            sql: sql.to_string(),
-                            summary_tag: Some("AI 联动视图".into()),
-                        },
-                        "智能助手",
-                    )?;
-                    steps.push("投影查询至主画布".into());
-                }
-                if let Some(fcol) = payload
-                    .get("filter_col")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let expr = payload
-                        .get("filter_expr")
+                let payload_owned = payload.clone();
+                let steps = self.kernel.call_blocking(move |guard| {
+                    let mut steps = Vec::new();
+                    if let Some(tbl_name) = payload_owned
+                        .get("table")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    guard.dispatch(
-                        WorkbenchAction::SetColumnFilter {
-                            column: fcol.to_string(),
-                            expression: expr.clone(),
-                        },
-                        "智能助手",
-                    )?;
-                    steps.push(format!(
-                        "筛选「{}」={}",
-                        fcol,
-                        expr.as_deref().unwrap_or("清除")
-                    ));
-                }
-                if let Some(scol) = payload
-                    .get("sort_col")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let desc = payload
-                        .get("descending")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    guard.dispatch(
-                        WorkbenchAction::SortByColumn {
-                            column: scol.to_string(),
-                            descending: desc,
-                        },
-                        "智能助手",
-                    )?;
-                    steps.push(format!(
-                        "按「{}」{}",
-                        scol,
-                        if desc { "降序" } else { "升序" }
-                    ));
-                }
-                drop(guard);
+                    {
+                        let tbl = guard.resolve_table_ref(tbl_name)?;
+                        guard.dispatch(
+                            WorkbenchAction::FocusTable { table: tbl.clone() },
+                            "智能助手",
+                        )?;
+                        steps.push(format!("打开表「{}」", tbl.name));
+                    }
+                    if let Some(sql) = payload_owned
+                        .get("sql")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let verdict = classify_sql_ast(sql);
+                        if verdict.risk != ToolRiskLevel::L0ReadOnly {
+                            bail!("aurry.view(sql=...) 仅允许只读 SELECT 查询");
+                        }
+                        guard.dispatch(
+                            WorkbenchAction::ExecuteSheetSql {
+                                sql: sql.to_string(),
+                                summary_tag: Some("AI 联动视图".into()),
+                            },
+                            "智能助手",
+                        )?;
+                        steps.push("投影查询至主画布".into());
+                    }
+                    if let Some(fcol) = payload_owned
+                        .get("filter_col")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let expr = payload_owned
+                            .get("filter_expr")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        guard.dispatch(
+                            WorkbenchAction::SetColumnFilter {
+                                column: fcol.to_string(),
+                                expression: expr.clone(),
+                            },
+                            "智能助手",
+                        )?;
+                        steps.push(format!(
+                            "筛选「{}」={}",
+                            fcol,
+                            expr.as_deref().unwrap_or("清除")
+                        ));
+                    }
+                    if let Some(scol) = payload_owned
+                        .get("sort_col")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let desc = payload_owned
+                            .get("descending")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        guard.dispatch(
+                            WorkbenchAction::SortByColumn {
+                                column: scol.to_string(),
+                                descending: desc,
+                            },
+                            "智能助手",
+                        )?;
+                        steps.push(format!(
+                            "按「{}」{}",
+                            scol,
+                            if desc { "降序" } else { "升序" }
+                        ));
+                    }
+                    Ok::<_, anyhow::Error>(steps)
+                })??;
                 self.snapshot_mutated = true;
                 let summary = if steps.is_empty() {
                     "视图保持不变".into()
@@ -997,27 +1267,16 @@ impl BridgeRuntimeState {
                 }
                 let clean_stem = sanitize_table_name(fname);
                 let dest = safe_export_dir().join(format!("{}.{}", clean_stem, fmt.extension()));
-                let mut guard = self.kernel.lock();
-                guard.dispatch(
-                    WorkbenchAction::ExportQueryResult {
-                        sql,
-                        target_path: dest.clone(),
-                        options: ExportOptions {
-                            format: fmt,
-                            csv_utf8_bom: true,
-                            mask_secret_columns: mask_secret,
-                            sheet_name: Some(clean_stem),
-                        },
-                    },
-                    "智能助手",
-                )?;
-                let rows = guard
-                    .snapshot()
-                    .ok()
-                    .and_then(|s| s.last_export_receipt)
-                    .map(|r| r.row_count)
-                    .unwrap_or(0);
-                drop(guard);
+                let opts = ExportOptions {
+                    format: fmt,
+                    csv_utf8_bom: true,
+                    mask_secret_columns: mask_secret,
+                    sheet_name: Some(clean_stem),
+                };
+                let receipt = self
+                    .kernel
+                    .export_query_independent(&sql, &dest, &opts, None)?;
+                let rows = receipt.row_count;
                 self.snapshot_mutated = true;
                 let dest_str = dest.display().to_string();
                 self.exported_files.push(dest_str.clone());
@@ -1070,22 +1329,25 @@ impl BridgeRuntimeState {
                 let clean_stem = sanitize_table_name(fname);
                 let dest = safe_export_dir().join(format!("{}.xlsx", clean_stem));
                 let sheet_cnt = sheets.len();
-                let mut guard = self.kernel.lock();
-                guard.dispatch(
-                    WorkbenchAction::ExportQueriesToWorkbook {
-                        sheets,
-                        target_path: dest.clone(),
-                        mask_secret_columns: mask_secret,
-                    },
-                    "智能助手",
-                )?;
-                let rows = guard
-                    .snapshot()
-                    .ok()
-                    .and_then(|s| s.last_export_receipt)
-                    .map(|r| r.row_count)
-                    .unwrap_or(0);
-                drop(guard);
+                let dest_clone = dest.clone();
+                let rows = self.kernel.call_blocking(move |guard| {
+                    guard.dispatch(
+                        WorkbenchAction::ExportQueriesToWorkbook {
+                            sheets,
+                            target_path: dest_clone,
+                            mask_secret_columns: mask_secret,
+                        },
+                        "智能助手",
+                    )?;
+                    Ok::<_, anyhow::Error>(
+                        guard
+                            .snapshot()
+                            .ok()
+                            .and_then(|s| s.last_export_receipt)
+                            .map(|r| r.row_count)
+                            .unwrap_or(0),
+                    )
+                })??;
                 self.snapshot_mutated = true;
                 let dest_str = dest.display().to_string();
                 self.exported_files.push(dest_str.clone());
@@ -1126,17 +1388,20 @@ impl BridgeRuntimeState {
                     "secret" | "涉密" => SensitivityLevel::Secret,
                     other => bail!("无效密级 `{}`，仅支持 public / sensitive / secret", other),
                 };
-                let mut guard = self.kernel.lock();
-                let tbl = guard.resolve_table_ref(table)?;
-                guard.dispatch(
-                    WorkbenchAction::SetColumnSensitivity {
-                        table: tbl.clone(),
-                        column: column.to_string(),
-                        level,
-                    },
-                    "智能助手",
-                )?;
-                drop(guard);
+                let tbl_owned = table.to_string();
+                let col_owned = column.to_string();
+                let tbl = self.kernel.call_blocking(move |guard| {
+                    let tbl = guard.resolve_table_ref(&tbl_owned)?;
+                    guard.dispatch(
+                        WorkbenchAction::SetColumnSensitivity {
+                            table: tbl.clone(),
+                            column: col_owned,
+                            level,
+                        },
+                        "智能助手",
+                    )?;
+                    Ok::<_, anyhow::Error>(tbl)
+                })??;
                 if level == SensitivityLevel::Secret {
                     self.tainted_secret_cols.insert(column.to_string());
                 }
@@ -1169,16 +1434,18 @@ impl BridgeRuntimeState {
                 if !matches!(upper_head.as_str(), "UPDATE" | "DELETE") {
                     bail!("propose_mutation 仅支持单表 UPDATE 或 DELETE 语句进入原地差异预演");
                 }
-                let mut guard = self.kernel.lock();
-                guard.dispatch(
-                    WorkbenchAction::ExecuteSheetSql {
-                        sql: sql.to_string(),
-                        summary_tag: Some(reason.chars().take(24).collect()),
-                    },
-                    "智能助手",
-                )?;
-                let mp_opt = guard.snapshot().ok().and_then(|s| s.pending_mutation);
-                drop(guard);
+                let sql_owned = sql.to_string();
+                let tag_owned: String = reason.chars().take(24).collect();
+                let mp_opt = self.kernel.call_blocking(move |guard| {
+                    guard.dispatch(
+                        WorkbenchAction::ExecuteSheetSql {
+                            sql: sql_owned,
+                            summary_tag: Some(tag_owned),
+                        },
+                        "智能助手",
+                    )?;
+                    Ok::<_, anyhow::Error>(guard.snapshot().ok().and_then(|s| s.pending_mutation))
+                })??;
                 let Some(mp) = mp_opt else {
                     bail!("该语句未生成可预演的修改差异");
                 };
@@ -1207,7 +1474,7 @@ impl BridgeRuntimeState {
             }
 
             "staged_imports" => {
-                let snap = self.kernel.lock().snapshot()?;
+                let snap = self.kernel.call_blocking(|g| g.snapshot())??;
                 let Some(sess) = snap.import_session else {
                     return Ok(json!({ "active": false, "tables": [], "locked_files": [] }));
                 };
@@ -1280,18 +1547,20 @@ impl BridgeRuntimeState {
                         );
                     }
                 }
-                let mut guard = self.kernel.lock();
-                guard.dispatch(
-                    WorkbenchAction::StageImportFiles { paths: raw_paths },
-                    "智能助手",
-                )?;
-                let count = guard
-                    .snapshot()
-                    .ok()
-                    .and_then(|s| s.import_session)
-                    .map(|s| s.tables.len())
-                    .unwrap_or(0);
-                drop(guard);
+                let count = self.kernel.call_blocking(move |guard| {
+                    guard.dispatch(
+                        WorkbenchAction::StageImportFiles { paths: raw_paths },
+                        "智能助手",
+                    )?;
+                    Ok::<_, anyhow::Error>(
+                        guard
+                            .snapshot()
+                            .ok()
+                            .and_then(|s| s.import_session)
+                            .map(|s| s.tables.len())
+                            .unwrap_or(0),
+                    )
+                })??;
                 self.snapshot_mutated = true;
                 self.record_action(
                     "import_files",
@@ -1326,16 +1595,19 @@ impl BridgeRuntimeState {
                     .get("header_row")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
-                self.kernel.lock().dispatch(
-                    WorkbenchAction::UpdateStagedImport {
-                        id: id.clone(),
-                        target_name,
-                        target_schema,
-                        selected,
-                        header_row_idx,
-                    },
-                    "智能助手",
-                )?;
+                let id_for_act = id.clone();
+                self.kernel.call_blocking(move |g| {
+                    g.dispatch(
+                        WorkbenchAction::UpdateStagedImport {
+                            id: id_for_act,
+                            target_name,
+                            target_schema,
+                            selected,
+                            header_row_idx,
+                        },
+                        "智能助手",
+                    )
+                })??;
                 self.snapshot_mutated = true;
                 self.record_action(
                     "configure_import",
@@ -1352,8 +1624,7 @@ impl BridgeRuntimeState {
                     bail!("严格审阅策略下请由用户在导入预演区点击「确认正式入库」");
                 }
                 self.kernel
-                    .lock()
-                    .dispatch(WorkbenchAction::CommitImportSession, "智能助手")?;
+                    .call_blocking(|g| g.dispatch(WorkbenchAction::CommitImportSession, "智能助手"))??;
                 self.snapshot_mutated = true;
                 self.record_action(
                     "commit_import",
@@ -1365,7 +1636,7 @@ impl BridgeRuntimeState {
             }
 
             "memories" => {
-                let snap = self.kernel.lock().snapshot()?;
+                let snap = self.kernel.call_blocking(|g| g.snapshot())??;
                 let mems: Vec<Value> = snap
                     .workspace_memories
                     .iter()
@@ -1384,7 +1655,9 @@ impl BridgeRuntimeState {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(15)
                     .clamp(1, 50) as usize;
-                let entries = self.kernel.lock().query_agent_telemetry(true, None, limit * 2)?;
+                let entries = self
+                    .kernel
+                    .call_blocking(move |g| g.query_agent_telemetry(true, None, limit * 2))??;
                 let filtered: Vec<Value> = entries
                     .into_iter()
                     .filter(|e| !only_errors || e.error_detail.is_some())
@@ -1418,8 +1691,14 @@ impl BridgeRuntimeState {
         if keys.is_empty() {
             bail!("diff_tables 必须至少指定 1 个关联主键列 keys");
         }
-        let (left_ref, left_cols) = self.kernel.lock().list_table_columns_full(left)?;
-        let (right_ref, right_cols) = self.kernel.lock().list_table_columns_full(right)?;
+        let left_owned = left.to_string();
+        let right_owned = right.to_string();
+        let ((left_ref, left_cols), (right_ref, right_cols)) =
+            self.kernel.call_blocking(move |g| {
+                let l = g.list_table_columns_full(&left_owned)?;
+                let r = g.list_table_columns_full(&right_owned)?;
+                Ok::<_, anyhow::Error>((l, r))
+            })??;
 
         let left_names: HashSet<&str> = left_cols.iter().map(|c| c.name.as_str()).collect();
         let right_names: HashSet<&str> = right_cols.iter().map(|c| c.name.as_str()).collect();
@@ -1579,20 +1858,44 @@ impl BridgeRuntimeState {
 /// 在纯 Rust 隔离沙箱中运行 Aurry Python Workbench 脚本（原生能力桥 + 污点追踪 + 双域出口熔断）
 pub fn run_workbench_script(
     script: &str,
-    kernel: Arc<Mutex<WorkbenchKernel>>,
+    kernel: KernelHandle,
     cfg: PythonWorkbenchConfig,
+) -> Result<PythonWorkbenchOutput> {
+    run_workbench_script_cancellable(script, kernel, cfg, None)
+}
+
+/// 可协同取消版本的 Python Workbench 执行器：
+/// - 支持外部 `cancel` 原子标记在 ~100ms 内实时响应用户「停止」按钮；
+/// - 无论是用户主动停止还是执行超时，都会立刻物理中断 DuckDB 读写双通道（`interrupt_write` + `interrupt_agent`），
+///   彻底杜绝超时后 DuckDB 仍在后台空转烧满 CPU/内存或锁死写队列！
+pub fn run_workbench_script_cancellable(
+    script: &str,
+    kernel: KernelHandle,
+    cfg: PythonWorkbenchConfig,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PythonWorkbenchOutput> {
     if script.trim().is_empty() {
         bail!("Python 剧本代码不能为空");
     }
 
     let script_owned = script.to_string();
-    let timeout_secs = cfg.timeout_secs.clamp(2, 60);
+    // timeout_secs == 0 表示不设人为超时，由用户随时点击「停止」实时中断
+    let deadline: Option<Duration> = if cfg.timeout_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(cfg.timeout_secs))
+    };
+    let timeout_secs = cfg.timeout_secs;
     let local_trusted = cfg.local_trusted_context;
     let posture = cfg.posture;
     let started = Instant::now();
 
-    let state = Arc::new(Mutex::new(BridgeRuntimeState::new(kernel, cfg)));
+    let kernel_for_interrupt = kernel.clone();
+    let state = Arc::new(Mutex::new(BridgeRuntimeState::new(
+        kernel,
+        cfg,
+        cancel.clone(),
+    )));
     let state_worker = state.clone();
     let (tx, rx) = mpsc::channel::<Result<RawWorkbenchPayload>>();
 
@@ -1604,16 +1907,35 @@ pub fn run_workbench_script(
         })
         .map_err(|e| anyhow!("无法启动 Python Workbench 沙箱线程：{}", e))?;
 
-    let raw = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(res) => res?,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            bail!(
-                "Python Workbench 脚本执行超时（>{} 秒），已安全中止以保护工作台响应",
-                timeout_secs
-            );
+    let raw = loop {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            kernel_for_interrupt.interrupt_write();
+            kernel_for_interrupt.interrupt_agent();
+            bail!("已按用户要求中止 Python 剧本（底层 DuckDB 算子已同步中断）");
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            bail!("Python Workbench 沙箱异常终止");
+        let slice = if let Some(limit) = deadline {
+            let elapsed = started.elapsed();
+            if elapsed >= limit {
+                if let Some(ref c) = cancel {
+                    c.store(true, Ordering::Relaxed);
+                }
+                kernel_for_interrupt.interrupt_write();
+                kernel_for_interrupt.interrupt_agent();
+                bail!(
+                    "Python Workbench 脚本执行超时（>{} 秒），已安全中止并物理中断底层 DuckDB 计算",
+                    timeout_secs
+                );
+            }
+            (limit - elapsed).min(Duration::from_millis(120))
+        } else {
+            Duration::from_millis(120)
+        };
+        match rx.recv_timeout(slice) {
+            Ok(res) => break res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("Python Workbench 沙箱异常终止");
+            }
         }
     };
 
@@ -1667,9 +1989,21 @@ fn execute_workbench_vm(
 
     let raw_json_result: Result<String> = interp.enter(|vm| {
         let scope = vm.new_scope_with_builtins();
+        let entropy_seed = {
+            let u = uuid::Uuid::new_v4().as_u128();
+            ((u >> 64) as u64) ^ (u as u64)
+        };
         scope
             .globals
             .set_item("__aurry_user_code__", vm.ctx.new_str(user_script).into(), vm)
+            .map_err(|e| format_py_err(vm, e))?;
+        scope
+            .globals
+            .set_item(
+                "__aurry_entropy_seed__",
+                vm.ctx.new_int(entropy_seed).into(),
+                vm,
+            )
             .map_err(|e| format_py_err(vm, e))?;
 
         let bridge_state = state.clone();
@@ -1690,9 +2024,10 @@ fn execute_workbench_vm(
             .set_item("__aurry_bridge_call__", bridge_fn.into(), vm)
             .map_err(|e| format_py_err(vm, e))?;
 
+        let full_harness = format!("{}\n{}", SANDBOX_SAFE_STDLIB_SHIMS_PY, WORKBENCH_HARNESS_PY);
         let code_obj = vm
             .compile(
-                WORKBENCH_HARNESS_PY,
+                &full_harness,
                 vm::compiler::Mode::Exec,
                 "<aurry_workbench_harness>".to_owned(),
             )
@@ -1757,15 +2092,16 @@ fn apply_egress_stdout_budget(
     (clipped, truncated)
 }
 
-fn normalize_sql_or_table(src: &str, kernel: &Arc<Mutex<WorkbenchKernel>>) -> Result<String> {
+fn normalize_sql_or_table(src: &str, kernel: &KernelHandle) -> Result<String> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         bail!("SQL 或表名不能为空");
     }
     let lower = trimmed.to_ascii_lowercase();
+    let trimmed_owned = trimmed.to_string();
     if lower.starts_with("select ") || lower.starts_with("with ") {
-        Ok(trimmed.to_string())
-    } else if let Ok(tbl) = kernel.lock().resolve_table_ref(trimmed) {
+        Ok(trimmed_owned)
+    } else if let Ok(Ok(tbl)) = kernel.call_blocking(move |g| g.resolve_table_ref(&trimmed_owned)) {
         Ok(format!("SELECT * FROM {}", tbl.qualified_sql()))
     } else {
         Ok(format!("SELECT * FROM {}", quote_ident(trimmed)))
@@ -1855,12 +2191,32 @@ import io
 import json
 
 _ALLOWED_MODULES = {
-    "re", "json", "csv", "math", "decimal", "datetime", "time", "calendar",
+    "re", "json", "csv", "math", "cmath", "decimal", "datetime", "time", "calendar",
     "collections", "itertools", "functools", "operator", "string", "textwrap",
     "unicodedata", "statistics", "fractions", "bisect", "heapq", "copy", "io",
-    "typing", "enum", "dataclasses", "numbers", "difflib", "hashlib", "base64",
+    "typing", "enum", "dataclasses", "numbers", "difflib", "hashlib", "hmac", "base64",
     "urllib", "urllib.parse",
+    "random", "uuid", "secrets", "struct", "array", "binascii", "zlib", "gzip",
+    "pprint", "shlex", "fnmatch", "abc", "contextlib", "types", "weakref", "copyreg",
+    "html", "html.parser", "xml", "xml.etree", "xml.etree.ElementTree",
+    "email", "email.utils", "ipaddress", "colorsys", "graphlib", "keyword",
 }
+
+# 预先在沙箱锁定前加载依赖底层熵源（如 os.urandom）的纯数据安全模块：
+# 用户代码 `import random / uuid / secrets / statistics / gzip / ipaddress` 可 100% 正常使用，
+# 但直接 `import os / sys / subprocess / socket` 或调用 `open()` 仍会被铁闸彻底阻断！
+_PRELOADED_SAFE = _install_safe_entropy_modules(__aurry_entropy_seed__)
+for _mod_name in (
+    "statistics", "datetime", "decimal",
+    "hashlib", "hmac", "base64", "zlib", "ipaddress",
+    "collections", "itertools", "functools", "re", "csv", "math", "cmath",
+    "struct", "array", "binascii", "string", "textwrap", "unicodedata",
+    "difflib", "pprint", "shlex", "fnmatch", "html", "colorsys", "graphlib",
+):
+    try:
+        _PRELOADED_SAFE[_mod_name] = __import__(_mod_name, None, None, (), 0)
+    except Exception:
+        pass
 
 _orig_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
 
@@ -1868,6 +2224,8 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".")[0]
     if name not in _ALLOWED_MODULES and root not in _ALLOWED_MODULES:
         raise ImportError(f"安全沙箱已禁止导入外部/系统模块: {name}")
+    if name in _PRELOADED_SAFE and not fromlist and level == 0:
+        return _PRELOADED_SAFE[name]
     return _orig_import(name, globals, locals, fromlist, level)
 
 _raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
@@ -1966,7 +2324,136 @@ def _normalize_tabular_input(headers_or_dicts, rows=None):
             norm_rows.append(["" if r is None else str(r)])
     return headers, norm_rows
 
+class TableWriter:
+    """高速流式写表器：分批直通 DuckDB 原生 Appender，支持 with 上下文自动刷盘收尾"""
+    def __init__(self, name, columns, schema="main", note=None, show=True, batch_size=5000):
+        norm_cols = []
+        col_names = []
+        for c in (columns or []):
+            if isinstance(c, (list, tuple)) and len(c) >= 2:
+                norm_cols.append([str(c[0]), str(c[1])])
+                col_names.append(str(c[0]))
+            elif isinstance(c, dict):
+                nm = str(c.get("name", ""))
+                tp = str(c.get("type", "VARCHAR"))
+                norm_cols.append([nm, tp])
+                col_names.append(nm)
+            else:
+                norm_cols.append([str(c), "VARCHAR"])
+                col_names.append(str(c))
+        meta = _call_bridge("writer_open", {
+            "name": str(name),
+            "columns": norm_cols,
+            "schema": str(schema or "main"),
+            "note": note,
+            "show": bool(show),
+        })
+        self.writer_id = meta["writer_id"]
+        self.schema = meta["schema"]
+        self.name = meta["name"]
+        self.qualified = meta["qualified"]
+        self.columns = col_names
+        self.batch_size = max(100, min(int(batch_size or 5000), 50000))
+        self._buf = []
+        self._closed = False
+        self.row_count = 0
+
+    def _norm_row(self, row):
+        if isinstance(row, dict):
+            return [None if row.get(c) is None else row.get(c) for c in self.columns]
+        if isinstance(row, (list, tuple)):
+            return [None if v is None else v for v in row]
+        return [row]
+
+    def write_row(self, row):
+        if self._closed:
+            raise RuntimeError("TableWriter 已关闭")
+        self._buf.append(self._norm_row(row))
+        if len(self._buf) >= self.batch_size:
+            self.flush()
+
+    def write_rows(self, rows):
+        if self._closed:
+            raise RuntimeError("TableWriter 已关闭")
+        for r in rows:
+            self._buf.append(self._norm_row(r))
+            if len(self._buf) >= self.batch_size:
+                self.flush()
+
+    def flush(self):
+        if not self._buf:
+            return 0
+        res = _call_bridge("writer_append", {
+            "writer_id": self.writer_id,
+            "rows": self._buf,
+        })
+        self._buf = []
+        self.row_count = int(res.get("total_rows", self.row_count))
+        return int(res.get("written", 0))
+
+    def finish(self):
+        if self._closed:
+            return {"schema": self.schema, "name": self.name, "qualified": self.qualified, "row_count": self.row_count}
+        self.flush()
+        self._closed = True
+        res = _call_bridge("writer_close", {"writer_id": self.writer_id})
+        self.row_count = int(res.get("row_count", self.row_count))
+        return res
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.finish()
+        return False
+
 class AurryWorkbench:
+    def capabilities(self):
+        return {
+            "python_modules": sorted(_ALLOWED_MODULES),
+            "forbidden": ["os", "sys", "subprocess", "socket", "open (物理断网零逃逸)"],
+            "duckdb_sql": [
+                "aurry.sql(query, limit=5000) -> QueryResult（DuckDB SQL 查询，L0 只读走并发通道）",
+                "aurry.save_sql_table(name, select_sql, schema='main', note=None, show=True) -> 亚秒级 DuckDB 向量化建表/造数（推荐百万行大表用 range(N)）",
+                "aurry.stage_table(name, headers_or_sql, rows=None) -> 写入影子草稿分区 __aurry_stage",
+            ],
+            "streaming_writer": [
+                "with aurry.writer(name, columns, schema='main', batch_size=5000) as w: w.write_row(r) / w.write_rows(batch) -> 直通 DuckDB Appender 高速流式写表（columns 支持 ['col'] 或 [('id','BIGINT'),('amt','DOUBLE'),('dt','DATE')]）",
+                "aurry.save_table(name, headers_or_dicts, rows=None, schema='main', show=True) -> 中小表一键落表",
+            ],
+            "inspect_and_analysis": [
+                "aurry.tables() / aurry.search_tables(query) / aurry.schema(table) / aurry.read_table(source, limit=20000)",
+                "aurry.profile(table, column, granularity='auto') / aurry.diff_tables(left, right, keys, compare_cols=None)",
+                "aurry.chart(title, x_label, y_label, points, kind='bar'|'line') / aurry.view(table=..., sql=..., filter_col=..., sort_col=...)",
+            ],
+            "import_export_and_governance": [
+                "aurry.export(sql_or_table, file_name, format='xlsx'|'csv'|'parquet'|'json', mask_secret=False) -> 导出至桌面",
+                "aurry.export_workbook(sheets, file_name, mask_secret=False) -> 多 Sheet 工作簿导出至桌面",
+                "aurry.import_files(paths) / aurry.staged_imports() / aurry.configure_import(...) / aurry.commit_import()",
+                "aurry.mark_sensitivity(table, column, level) / aurry.propose_mutation(sql, reason) / aurry.memories() / aurry.telemetry()",
+            ],
+        }
+
+    def help(self):
+        cap = self.capabilities()
+        lines = [
+            "=== Aurry Python Workbench 能力自省 ===",
+            "可用标准库: " + ", ".join(cap["python_modules"]),
+            "安全禁区: " + ", ".join(cap["forbidden"]),
+            "[DuckDB SQL 直通]",
+            *("  - " + x for x in cap["duckdb_sql"]),
+            "[高速流式写表 / 造数]",
+            *("  - " + x for x in cap["streaming_writer"]),
+            "[查表 / 统计 / 对账 / 图表]",
+            *("  - " + x for x in cap["inspect_and_analysis"]),
+            "[导入 / 桌面导出 / 治理]",
+            *("  - " + x for x in cap["import_export_and_governance"]),
+        ]
+        return "\n".join(lines)
+
+    def writer(self, name, columns, schema="main", note=None, show=True, batch_size=5000):
+        return TableWriter(name, columns, schema=schema, note=note, show=show, batch_size=batch_size)
+
     def tables(self):
         return _call_bridge("tables").get("tables", [])
 

@@ -1584,6 +1584,85 @@ impl AurryWorkspace {
                                         ),
                                 )
                             })
+                            // Phase 2：外部 Parquet / 大 CSV / JSON 支持「实体入库 ⇄ 零拷贝外链」一键切换
+                            .when(staged.supports_zero_copy_link, |el| {
+                                let is_link = staged.storage_mode
+                                    == aurry_proto::ImportStorageMode::ZeroCopyExternalView;
+                                let toggle_id = staged.id.clone();
+                                el.child(
+                                    div()
+                                        .id("imp-storage-mode-toggle-pill")
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .rounded_full()
+                                        .bg(if is_link {
+                                            pal.jade_soft
+                                        } else {
+                                            pal.surface_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if is_link {
+                                            pal.jade_ok.opacity(0.45)
+                                        } else {
+                                            pal.border_strong
+                                        })
+                                        .hover(|s| {
+                                            s.border_color(pal.jade_ok)
+                                                .bg(if is_link {
+                                                    pal.jade_soft
+                                                } else {
+                                                    pal.surface_hover
+                                                })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(if is_link {
+                                                "当前：零拷贝外链视图（0 字节库膨胀，直读原磁盘文件；点击切回实体入库）"
+                                            } else {
+                                                "当前：实体入库为物理表（点击切换为 0 字节零拷贝外链视图）"
+                                            })
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            this.commit_active_import_name_edit(win, cx);
+                                            this.apply_action(
+                                                WorkbenchAction::ToggleImportTableStorageMode {
+                                                    id: toggle_id.clone(),
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(vec_icon(
+                                            if is_link {
+                                                IconName::Link2
+                                            } else {
+                                                IconName::Database
+                                            },
+                                            11.5,
+                                            if is_link {
+                                                pal.jade_ok
+                                            } else {
+                                                pal.ink_secondary
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_link {
+                                                    pal.jade_ok
+                                                } else {
+                                                    pal.ink_primary
+                                                })
+                                                .child(staged.storage_mode.label_cn()),
+                                        ),
+                                )
+                            })
                             // 同名策略循环药丸
                             .child(
                                 div()

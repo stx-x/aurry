@@ -1,23 +1,25 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 
-use aurry_core::{WorkbenchKernel, WorkbenchSnapshot};
+use aurry_core::{KernelHandle, WorkbenchSnapshot};
 use aurry_proto::{
     AgentChartKind, AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, ChartDataPoint,
     ContextualChip, FocusContext, InlineTweakSpan, SecurityPosture, SensitivityLevel,
     SpatialStage, ToolApprovalMode, ToolRiskLevel,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::airlock::AirlockSession;
 use crate::llm::{ChatMessage, stream_llm_with_airlock, test_llm_connectivity};
 use crate::tools::{
-    AgentArtifactPayload, AskUserArgs, build_unified_tool_definitions, execute_tool_call,
+    AgentArtifactPayload, AskUserArgs, build_unified_tool_definitions,
+    execute_tool_call_cancellable,
 };
 
 /// 交互式意图澄清单个可选项（供 GPUI 决策卡片渲染）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserDecisionOption {
     pub label: String,
     pub description: Option<String>,
@@ -25,7 +27,7 @@ pub struct UserDecisionOption {
 }
 
 /// 挂起/恢复决策卡片载荷（由 `ask_user` 工具经 `oneshot` 频道驱动）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserDecisionRequest {
     pub question: String,
     pub context_hint: Option<String>,
@@ -91,8 +93,10 @@ pub struct HistoryTurnBrief {
 /// - 完整保留多轮 `user / assistant / tool_calls / tool_result` 真实轨迹（彻底根治 600 字失忆）
 /// - 会话级持久 `AirlockSession`（整场会话共享同一 AES-FF1 密钥与实体代号 ⟨人名_01⟩）
 /// - 三层记忆分层：热区（最近 4 轮完整） / 温区（旧工具输出折叠为结构化回执） / 冷区（逼近预算自动压缩摘要）
+#[derive(Serialize, Deserialize)]
 pub struct AgentSessionState {
     pub messages: Vec<ChatMessage>,
+    #[serde(skip)]
     pub airlock: Option<AirlockSession>,
     pub working_set: Vec<String>,
     pub compacted_summary: Option<String>,
@@ -324,23 +328,17 @@ impl AgentRuntime {
         Self { rt }
     }
 
-    /// 异步执行偏好设置页「一键连通测试」
+    /// 异步执行偏好设置页「一键连通测试」（全链路无锁读取最新配置与密钥，绝不排队等写队列）
     pub fn spawn_connectivity_test(
         &self,
-        kernel: Arc<Mutex<WorkbenchKernel>>,
-    ) -> mpsc::Receiver<Result<(String, u64), String>> {
-        let (tx, rx) = mpsc::channel();
+        kernel: KernelHandle,
+    ) -> oneshot::Receiver<Result<(String, u64), String>> {
+        let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
-            let (cfg, posture, api_key) = {
-                let guard = kernel.lock();
-                let Ok(snap) = guard.snapshot() else {
-                    let _ = tx.send(Err("读取工作台配置失败".into()));
-                    return;
-                };
-                let pkey = snap.settings.llm_config.active_keychain_key();
-                let secret = guard.get_llm_api_key_secret(&pkey);
-                (snap.settings.llm_config, snap.settings.security_posture, secret)
-            };
+            let snap = kernel.latest_snapshot();
+            let cfg = snap.settings.llm_config.clone();
+            let posture = snap.settings.security_posture;
+            let api_key = kernel.active_llm_api_key_secret();
             let res = test_llm_connectivity(
                 &cfg,
                 api_key.as_ref().map(|s| s.expose()),
@@ -354,15 +352,15 @@ impl AgentRuntime {
         rx
     }
 
-    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环（持久化多轮大脑状态 + 会话级空气锁）
+    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环（返回 `tokio::sync::mpsc::UnboundedReceiver`，GPUI 直接 `.await` 0ms 瞬时唤醒）
     pub fn spawn_agent_turn(
         &self,
         user_prompt: String,
         focus: FocusContext,
         session: Arc<Mutex<AgentSessionState>>,
-        kernel: Arc<Mutex<WorkbenchKernel>>,
-    ) -> (mpsc::Receiver<AgentEvent>, Arc<AtomicBool>) {
-        let (tx, rx) = mpsc::channel();
+        kernel: KernelHandle,
+    ) -> (mpsc::UnboundedReceiver<AgentEvent>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
 
@@ -373,13 +371,13 @@ impl AgentRuntime {
         (rx, cancel)
     }
 
-    /// 异步请求配置的大模型接口生成悬浮指令舱上方的 3 枚动态情境建议（仅发送元数据，全程经四道铁闸护航）
+    /// 异步请求配置的大模型接口生成悬浮指令舱上方的 3 枚动态情境建议（返回 `oneshot::Receiver`，零定时器轮询）
     pub fn spawn_ai_suggestions(
         &self,
         focus: FocusContext,
-        kernel: Arc<Mutex<WorkbenchKernel>>,
-    ) -> mpsc::Receiver<Result<Vec<ContextualChip>, String>> {
-        let (tx, rx) = mpsc::channel();
+        kernel: KernelHandle,
+    ) -> oneshot::Receiver<Result<Vec<ContextualChip>, String>> {
+        let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
             let res = fetch_ai_suggestions(focus, kernel).await;
             let _ = tx.send(res);
@@ -390,17 +388,11 @@ impl AgentRuntime {
 
 async fn fetch_ai_suggestions(
     focus: FocusContext,
-    kernel: Arc<Mutex<WorkbenchKernel>>,
+    kernel: KernelHandle,
 ) -> Result<Vec<ContextualChip>, String> {
-    let (snap, api_key) = {
-        let guard = kernel.lock();
-        let snap = guard
-            .snapshot()
-            .map_err(|e| format!("读取快照失败：{}", e))?;
-        let pkey = snap.settings.llm_config.active_keychain_key();
-        let secret = guard.get_llm_api_key_secret(&pkey);
-        (snap, secret)
-    };
+    // 统一并发宪章：只读态势与活跃密钥全走无锁 O(1) 镜像，永不阻塞于 KernelActor 写队列
+    let snap = kernel.latest_snapshot();
+    let api_key = kernel.active_llm_api_key_secret();
 
     let cfg = snap.settings.llm_config.clone();
     let posture = snap.settings.security_posture;
@@ -558,36 +550,140 @@ impl Drop for AirlockSessionGuard {
     }
 }
 
+/// RAII 守卫：精准标记 Agent 当前正在执行可能占用 `KernelActor` 写通道的工具，供一键「停止」精确联动打断写连接
+struct AgentWriteScope {
+    kernel: KernelHandle,
+}
+
+impl AgentWriteScope {
+    fn enter(kernel: KernelHandle) -> Self {
+        kernel.set_agent_write_active(true);
+        Self { kernel }
+    }
+}
+
+impl Drop for AgentWriteScope {
+    fn drop(&mut self) {
+        self.kernel.set_agent_write_active(false);
+    }
+}
+
 async fn run_agent_loop(
     user_prompt: String,
     focus: FocusContext,
     session: Arc<Mutex<AgentSessionState>>,
-    kernel: Arc<Mutex<WorkbenchKernel>>,
-    tx: mpsc::Sender<AgentEvent>,
+    kernel: KernelHandle,
+    tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: Arc<AtomicBool>,
 ) {
-    // 1. 观测阶段（Observe）：拉取当前快照、当前聚焦表完整全列、人类近期操作、涉密词表缓存
-    let (snap, api_key_secret, secret_entities, focused_full_cols, recent_human_actions) = {
-        let guard = kernel.lock();
-        let Ok(snap) = guard.snapshot() else {
-            let _ = tx.send(AgentEvent::Error("无法读取工作台态势快照".into()));
-            return;
-        };
-        let pkey = snap.settings.llm_config.active_keychain_key();
-        let secret = guard.get_llm_api_key_secret(&pkey);
-        let entities = if snap.settings.security_posture == SecurityPosture::PublicAirlock {
-            guard.collect_secret_entity_values(240)
-        } else {
-            Vec::new()
-        };
-        let full_cols = focus.active_table.as_ref().and_then(|t| {
-            guard
-                .list_table_columns_full(&format!("{}.{}", t.schema, t.name))
-                .ok()
-                .map(|(_, cols)| cols)
-        });
-        let human_actions = guard.recent_human_actions();
-        (snap, secret, entities, full_cols, human_actions)
+    // 1. 观测阶段（Observe）：严格遵守统一并发宪章——全部走无锁 O(1) 镜像 + 独立只读 `agent_conn`，
+    //    绝不进入单写者 `KernelActor` 写队列！即使后台正在建千万行物理表，本轮对话也能 0ms 秒发请求并流式吐字！
+    let snap = kernel.latest_snapshot();
+    let api_key_secret = kernel.active_llm_api_key_secret();
+    let recent_human_actions = kernel.recent_human_actions();
+
+    let focus_active = focus.active_table.clone();
+    let need_entities = snap.settings.security_posture == SecurityPosture::PublicAirlock;
+    let cached_entities = if need_entities {
+        kernel.cached_secret_entities(240)
+    } else {
+        Vec::new()
+    };
+    let secret_cards: Vec<aurry_proto::FolioTableCard> = if need_entities && cached_entities.is_empty()
+    {
+        snap.folio_cards
+            .iter()
+            .filter(|c| c.has_secret_columns)
+            .take(8)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let (focused_full_cols, secret_entities) = if focus_active.is_some() || !secret_cards.is_empty()
+    {
+        let k_bg = kernel.clone();
+        let cached_bg = cached_entities;
+        tokio::task::spawn_blocking(move || {
+            let pool = k_bg.read_pool();
+            let col_highest_sens = k_bg.column_highest_sensitivities();
+
+            let full_cols = focus_active.as_ref().and_then(|t| {
+                let sql = format!("SELECT * FROM {}", t.qualified_sql());
+                pool.query_readonly_on_agent(&sql, 1, &col_highest_sens)
+                    .ok()
+                    .map(|p| p.columns)
+            });
+
+            let entities = if !cached_bg.is_empty() || secret_cards.is_empty() {
+                cached_bg
+            } else {
+                let mut out: Vec<(String, String)> = Vec::new();
+                for card in &secret_cards {
+                    if out.len() >= 240 {
+                        break;
+                    }
+                    let sql = format!("SELECT * FROM {}", card.table_ref.qualified_sql());
+                    let Ok(page) = pool.query_readonly_on_agent(&sql, 80, &col_highest_sens)
+                    else {
+                        continue;
+                    };
+                    for (ci, col) in page.columns.iter().enumerate() {
+                        if col.sensitivity != SensitivityLevel::Secret {
+                            continue;
+                        }
+                        let category = if col.name.contains("姓名")
+                            || col.name.contains("名字")
+                            || col.name.contains("联系人")
+                            || col.name.contains("法人")
+                            || col.name.contains("收款人")
+                            || col.name.contains("户名")
+                        {
+                            "人名"
+                        } else if col.name.contains("单位")
+                            || col.name.contains("公司")
+                            || col.name.contains("机构")
+                            || col.name.contains("部门")
+                        {
+                            "单位"
+                        } else if col.name.contains("地址") || col.name.contains("住址") {
+                            "住址"
+                        } else {
+                            "密值"
+                        };
+                        for row in &page.rows {
+                            if out.len() >= 240 {
+                                break;
+                            }
+                            if let Some(Some(val)) = row.get(ci) {
+                                let trimmed = val.trim();
+                                if trimmed.chars().count() >= 2
+                                    && !trimmed
+                                        .bytes()
+                                        .all(|b| b.is_ascii_digit() || b == b'X' || b == b'x')
+                                {
+                                    let pair = (category.to_string(), trimmed.to_string());
+                                    if !out.contains(&pair) {
+                                        out.push(pair);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    k_bg.store_secret_entities(out.clone());
+                }
+                out
+            };
+
+            (full_cols, entities)
+        })
+        .await
+        .unwrap_or((None, Vec::new()))
+    } else {
+        (None, cached_entities)
     };
 
     let cfg = snap.settings.llm_config.clone();
@@ -625,7 +721,12 @@ async fn run_agent_loop(
     let _ = tx.send(AgentEvent::ContextLensReady(lens_snap));
 
     let tools = build_unified_tool_definitions();
-    let max_steps = cfg.max_steps.clamp(2, 24);
+    // max_steps == 0 表示不设人为步数上限，一直推进到完成或用户手动点击「停止」
+    let max_steps = if cfg.max_steps == 0 {
+        usize::MAX
+    } else {
+        cfg.max_steps.max(2)
+    };
     let mut total_fpe = 0usize;
     let mut total_entities = 0usize;
     let mut best_diff_hits = 0usize;
@@ -833,16 +934,49 @@ async fn run_agent_loop(
                     pending_l2_approval: None,
                 }
             } else {
-                execute_tool_call(
-                    &tc.name,
-                    &tc.arguments,
-                    posture,
-                    cfg.tool_approval_mode,
-                    local_trusted_context,
-                    &focus,
-                    &kernel,
-                    airlock_guard.as_mut(),
-                )
+                // 铁律：所有阻塞式 DuckDB / RustPython 工具调用统一卸载到 Tokio `spawn_blocking` 池，绝不阻塞异步网络调度线程！
+                let tc_name = tc.name.clone();
+                let tc_args = tc.arguments.clone();
+                let focus_owned = focus.clone();
+                let kernel_owned = kernel.clone();
+                let approval_mode = cfg.tool_approval_mode;
+                let cancel_for_tool = cancel.clone();
+                let mut moved_airlock = airlock_guard.airlock.take().expect("airlock present");
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let _write_scope = AgentWriteScope::enter(kernel_owned.clone());
+                    let out = execute_tool_call_cancellable(
+                        &tc_name,
+                        &tc_args,
+                        posture,
+                        approval_mode,
+                        local_trusted_context,
+                        &focus_owned,
+                        &kernel_owned,
+                        &mut moved_airlock,
+                        Some(cancel_for_tool),
+                    );
+                    (out, moved_airlock)
+                })
+                .await;
+                match join_res {
+                    Ok((out, restored_airlock)) => {
+                        airlock_guard.airlock = Some(restored_airlock);
+                        out
+                    }
+                    Err(e) => crate::tools::ToolExecutionOutcome {
+                        risk: ToolRiskLevel::L0ReadOnly,
+                        ok: false,
+                        label_cn: friendly_tool_label(&tc.name).into(),
+                        detail_cn: format!("工具执行线程异常：{}", e),
+                        llm_result_text: format!("工具执行线程异常：{}", e),
+                        elapsed_ms: 0,
+                        snapshot_mutated: false,
+                        artifact: None,
+                        charts: Vec::new(),
+                        tweaks: Vec::new(),
+                        pending_l2_approval: None,
+                    },
+                }
             };
             let _ = tx.send(AgentEvent::ToolFinished {
                 name: tc.name.clone(),
@@ -1260,7 +1394,10 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
         "1. 【快通道优先】遇到简单日常需求（单表汇总/排名/筛选/排序/去重/查重/异常排查/两表简单 JOIN），直接 1 次 `execute_sql` 或 `control_table_view` 或 `profile_column` 毫秒级搞定！严禁杀鸡用牛刀去写冗长 Python 剧本！".to_string(),
         "2. 【按需查完整表结构】每轮消息头部 `<workspace_state>` 已展开当前聚焦表的完整全列；对于其他表或宽表，如需全部精确列名或按关键词/拼音找表，请先调用 `inspect_tables(tables/query)` 按需读取，绝不盲猜列名。".to_string(),
         "3. 【千万行超大表铁律】凡标注 `[超大表]`（≥50万行）的数据表，严禁在 Python 中全表 `read_table` 或执行无 `LIMIT` 的全表明细拉取！必须用 `execute_sql` 或 `aurry.sql()` 做 DuckDB 向量化聚合/过滤并加 `LIMIT`。".to_string(),
-        "4. 【复合工程通道】当任务需要多表对账(`aurry.diff_tables`)、复杂中文文本/金额正则清洗、跨多表批量校验(`assert`)、单次输出多张定制图表(`aurry.chart`)、或打包多 Sheet Excel 报告(`aurry.export_workbook`)时，调用 `run_python_workbench` 一气呵成完成，并把重算下推给 `aurry.sql()`。".to_string(),
+        "4. 【Python 工程舱与 DuckDB 协同】当任务涉及生成测试大表、多表对账(`aurry.diff_tables`)、复杂中文文本/金额正则清洗、跨多表批量校验、多图表输出(`aurry.chart`)或打包多 Sheet Excel(`aurry.export_workbook`)时，直接调用 `run_python_workbench`。沙箱已预注入全局对象 `aurry`（无需 import）：\n\
+   - 可在 Python 中直接调用 DuckDB SQL：`aurry.sql(query)`、`aurry.save_sql_table(name, select_sql)`（生成十万~千万级测试大表优先用 `SELECT ... FROM range(N) t(i)`，亚秒级完成）；\n\
+   - 复杂逐行造数/清洗请用流式写表 `with aurry.writer(name, [('id','BIGINT'),('name','VARCHAR'),...]) as w: w.write_rows(...)`（直通 DuckDB 原生 Appender，支持 `random`/`uuid`/`secrets`/`datetime`/`decimal`/`statistics`/`re`/`json`/`csv` 等纯计算标准库）；\n\
+   - 严禁试图 `import os`/`socket`/`subprocess` 或调用 `open()`（物理断网防泄密）；如需确认当前沙箱完整接口与模块清单，可随时在剧本中 `print(aurry.help())` 或读 `aurry.capabilities()` 自省。".to_string(),
         "5. 【意图澄清克制原则】绝大多数明确需求应直接执行交付；仅当存在真正影响业务口径的歧义（例如多张同名候选表、多种互斥统计口径、覆写 vs 新建表、全量 vs 抽样导出）时，才调用 `ask_user` 给出 2~4 个清晰可点选方案，用户点选后立即继续执行，绝不反复打扰。".to_string(),
         "6. 【零破坏与影子分区护栏】严禁无审批 DROP/TRUNCATE 或直接覆写原表。清洗加工请建新表或写影子草稿分区(`__aurry_stage`)，转正/清理影子草稿使用 `manage_assets`；确实需要原地改删原表行时走 `execute_sql` 或 `aurry.propose_mutation` 触发差异预演待人确认。".to_string(),
         "7. 【表达质感与上下文连贯】结论先行、数字说话、善用结构化 Markdown；你拥有本会话完整的多轮历史与工具执行记录，请充分承接前文的表名、口径与分析结论，不要重复问已确认的细节。".to_string(),
