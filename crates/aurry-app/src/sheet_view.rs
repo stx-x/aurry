@@ -696,9 +696,14 @@ impl AurryWorkspace {
                                 ))
                                 .into_any_element()
                         } else {
+                            let has_multi_tables = self.snapshot.folio_cards.len() >= 2;
+                            let switcher_open = self.folio.sheet_switcher_open;
                             let full_tip = match &focused_opt {
                                 Some(t) if t.is_external => {
                                     format!("{}.{}.{}\n外部只读参考库", t.catalog, t.schema, t.name)
+                                }
+                                Some(t) if has_multi_tables => {
+                                    format!("{}\n点击快速切换其他数据表", t.name)
                                 }
                                 Some(t) => format!(
                                     "{}\n点击右侧铅笔图标可原地重命名此表",
@@ -710,23 +715,77 @@ impl AurryWorkspace {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(4.0))
                                 .min_w_0()
                                 .child(
                                     div()
                                         .id("sheet-tb-title")
                                         .min_w_0()
                                         .max_w(px(360.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(ts.body)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.ink_primary)
+                                        .when(has_multi_tables, |d| {
+                                            d.cursor_pointer()
+                                                .px(px(6.5))
+                                                .py(px(2.5))
+                                                .rounded(px(6.5))
+                                                .bg(if switcher_open {
+                                                    pal.accent_soft
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.folio.sheet_switcher_open =
+                                                        !this.folio.sheet_switcher_open;
+                                                    if this.folio.sheet_switcher_open {
+                                                        this.sheet.open_filter_column = None;
+                                                        this.io.export_popover_open = false;
+                                                        this.folio.sheet_switcher_input.update(
+                                                            cx,
+                                                            |s, cx| {
+                                                                s.set_value("", win, cx);
+                                                                s.focus(win, cx);
+                                                            },
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.5))
                                         .tooltip(move |w, cx| {
                                             Tooltip::new(full_tip.clone()).build(w, cx)
                                         })
-                                        .child(table_title),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(ts.body)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if switcher_open {
+                                                    pal.accent
+                                                } else {
+                                                    pal.ink_primary
+                                                })
+                                                .child(table_title),
+                                        )
+                                        .when(has_multi_tables, |d| {
+                                            d.child(vec_icon(
+                                                IconName::ChevronDown,
+                                                11.0,
+                                                if switcher_open {
+                                                    pal.accent
+                                                } else {
+                                                    pal.ink_faint
+                                                },
+                                            ))
+                                        }),
                                 )
                                 .when(can_rename_sheet, |d| {
                                     let t_rn = tbl_for_rn.clone();
@@ -753,7 +812,7 @@ impl AurryWorkspace {
                                             .child(vec_icon(
                                                 IconName::FilePenLine,
                                                 12.0,
-                                                pal.ink_muted,
+                                                pal.ink_faint,
                                             )),
                                     )
                                 })
@@ -1210,14 +1269,6 @@ impl AurryWorkspace {
             .relative()
             .flex()
             .flex_col()
-            .when_some(
-                if pending_mut.is_none() {
-                    self.render_sheet_tab_strip(pal, ts, cx)
-                } else {
-                    None
-                },
-                |el, tab_bar| el.child(tab_bar),
-            )
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("sheet-sql-split").children([
@@ -1258,8 +1309,8 @@ impl AurryWorkspace {
                 }),
                 |el, page| el.child(self.render_sheet_spotlight_bar(page, pal, ts, cx)),
             )
-            .when(self.folio.quick_switcher_open && pending_mut.is_none(), |el| {
-                el.child(self.render_sheet_quick_switcher_popover(pal, ts, cx))
+            .when(self.folio.sheet_switcher_open && pending_mut.is_none(), |el| {
+                el.child(self.render_sheet_titlebar_switcher_popover(pal, ts, cx))
             })
             .when_some(self.folio.inspected_cell.clone(), |el, cell| {
                 el.child(self.render_sheet_cell_inspector_modal(&cell, pal, ts, cx))

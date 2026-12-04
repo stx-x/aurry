@@ -12,17 +12,13 @@ mod agent_popovers;
 mod agent_view;
 mod airlock_diff_view;
 mod ascii_pond;
-mod chamber_workbench;
-mod command_palette;
 mod control_assistant;
 mod control_security;
 mod control_view;
 mod ds;
-mod export_studio_tabs;
 mod export_view;
 mod folio_inspector;
 mod folio_view;
-mod import_studio_tabs;
 mod import_view;
 mod latest_task;
 mod omni_dock;
@@ -34,14 +30,12 @@ mod sheet_profile;
 mod sheet_spotlight;
 mod sheet_view;
 mod sql_lsp;
-mod table_diff_modal;
 mod ui_kit;
 mod workspace;
 mod workspace_agent;
 mod workspace_agent_sessions;
 mod workspace_editor;
 mod workspace_io;
-mod workspace_io_studio;
 mod workspace_llm;
 mod workspace_state;
 
@@ -69,7 +63,6 @@ actions!(
         RunActiveSql,
         CopySelectionTsv,
         OpenSheetSearch,
-        OpenCommandPalette,
     ]
 );
 
@@ -102,8 +95,6 @@ fn main() {
                 KeyBinding::new("cmd-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("cmd-f", OpenSheetSearch, None),
-                KeyBinding::new("cmd-p", OpenCommandPalette, None),
-                KeyBinding::new("cmd-shift-k", OpenCommandPalette, None),
                 KeyBinding::new("cmd-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
@@ -119,8 +110,6 @@ fn main() {
                 KeyBinding::new("ctrl-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("ctrl-f", OpenSheetSearch, None),
-                KeyBinding::new("ctrl-p", OpenCommandPalette, None),
-                KeyBinding::new("ctrl-shift-k", OpenCommandPalette, None),
                 KeyBinding::new("ctrl-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 

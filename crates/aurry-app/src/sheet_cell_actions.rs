@@ -1,14 +1,13 @@
-//! 数据表工作台 · 多表无缝穿梭标签轨、瞬时切表检索浮层、分析师级单元格右键菜单、完整值透视舱与导出工作台直连
+//! 数据表工作台 · 标题栏零占空切表浮窗、分析师级单元格右键菜单与完整值透视舱
 //!
-//! 设计原则：专业 · 强大 · 克制
-//! - 多表标签轨仅在工作区拥有 ≥ 2 张表时呈现（单表场景零垂直占用），支持一键切表、关闭标签与 `+ 切表` 拼音检索直达；
+//! 设计原则：克制 · 零占空 · 不可少做到极致
+//! - 零额外标签条：点击现有顶栏表名即可浮出拼音检索切表浮窗（搜表名/分区名/全量列名，单表零入口）；
 //! - 双击单元格或右键「查看完整内容」瞬开完整透视弹窗（自动检测并格式化 JSON，显示字符/字节数，一键复制）；
-//! - 单元格右键支持「仅筛选此值 (=)」「排除此值 (!=)」「复制为 SQL 条件」「复制选中列为 SQL IN (...)」；
-//! - 快捷导出浮窗底部一键直连「导出工作台」精调列筛选/脱敏规则。
+//! - 单元格右键支持「仅筛选此值 (=)」「排除此值 (!=)」「复制为 SQL 条件」「复制选中列为 SQL IN (...)」。
 
 use std::collections::HashSet;
 
-use aurry_proto::{FolioTableCard, SensitivityLevel, SheetColumn, TableRef, WorkbenchAction};
+use aurry_proto::{FolioTableCard, SensitivityLevel, SheetColumn, WorkbenchAction};
 use aurry_storage::cn_format::{format_cn_table_rows, matches_pinyin_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -149,38 +148,6 @@ impl AurryWorkspace {
         cx.notify();
     }
 
-    /// 关闭多表标签轨上的某个标签（若关闭的是当前聚焦表，自动无缝切至相邻活跃表）
-    pub(crate) fn close_sheet_tab(
-        &mut self,
-        target: TableRef,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pos) = self.folio.open_sheet_tabs.iter().position(|t| t == &target) else {
-            return;
-        };
-        self.folio.open_sheet_tabs.remove(pos);
-        if self.snapshot.focused_table.as_ref() == Some(&target) {
-            let next_tab = if pos < self.folio.open_sheet_tabs.len() {
-                self.folio.open_sheet_tabs.get(pos).cloned()
-            } else {
-                self.folio.open_sheet_tabs.last().cloned()
-            };
-            if let Some(next_t) = next_tab {
-                self.open_table_from_folio(next_t, window, cx);
-            } else {
-                self.apply_action(
-                    WorkbenchAction::SwitchStage(aurry_proto::SpatialStage::Folio),
-                    "用户",
-                    window,
-                    cx,
-                );
-            }
-        } else {
-            cx.notify();
-        }
-    }
-
     /// 复制当前选区在指定列上的全部值，去重生成标准 SQL `IN (...)` 条件
     pub(crate) fn copy_column_selection_as_sql_in(
         &mut self,
@@ -225,274 +192,8 @@ impl AurryWorkspace {
         );
     }
 
-    /// 数据表顶栏下方的 `30px` 多表穿梭标签轨（多表工作区零返航直切 + `+ 切表` 拼音检索浮层）
-    pub(crate) fn render_sheet_tab_strip(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let total_tables = self.snapshot.folio_cards.len();
-        if total_tables < 2 {
-            return None;
-        }
-        let focused = self.snapshot.focused_table.as_ref();
-        let mut tabs = self.folio.open_sheet_tabs.clone();
-        if tabs.is_empty()
-            && let Some(f) = focused
-        {
-            tabs.push(f.clone());
-        }
-        let switcher_open = self.folio.quick_switcher_open;
-        let tab_count = tabs.len();
-
-        Some(
-            div()
-                .w_full()
-                .h(px(30.0))
-                .flex_shrink_0()
-                .px(px(10.0))
-                .bg(pal.surface_subtle)
-                .border_b_1()
-                .border_color(pal.hairline)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .children(tabs.into_iter().enumerate().map(|(idx, tref)| {
-                            let is_active = focused == Some(&tref);
-                            let is_view = tref.is_view;
-                            let tref_open = tref.clone();
-                            let tref_close = tref.clone();
-                            let full_tip = if tref.is_external {
-                                format!("{}.{}.{}", tref.catalog, tref.schema, tref.name)
-                            } else if tref.schema == "main" {
-                                tref.name.clone()
-                            } else {
-                                format!("{}.{}", tref.schema, tref.name)
-                            };
-                            let tab_grp = SharedString::from(format!("stab-{}", idx));
-                            let tab_grp_x = tab_grp.clone();
-
-                            div()
-                                .id(("sheet-tab", idx))
-                                .group(tab_grp)
-                                .cursor_pointer()
-                                .relative()
-                                .h(px(24.0))
-                                .max_w(px(192.0))
-                                .px(px(8.5))
-                                .rounded(px(6.0))
-                                .when(is_active, |d| {
-                                    d.bg(pal.surface)
-                                        .border_1()
-                                        .border_color(pal.border_strong)
-                                        .text_color(pal.ink_primary)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .when(!is_active, |d| {
-                                    d.border_1()
-                                        .border_color(gpui_kit::transparent_black())
-                                        .text_color(pal.ink_muted)
-                                        .hover(|s| {
-                                            s.bg(pal.surface_hover)
-                                                .text_color(pal.ink_primary)
-                                        })
-                                })
-                                .tooltip(move |w, cx| {
-                                    Tooltip::new(full_tip.clone()).build(w, cx)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(5.5))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    if this.snapshot.focused_table.as_ref() != Some(&tref_open) {
-                                        this.open_table_from_folio(tref_open.clone(), win, cx);
-                                    }
-                                }))
-                                .when(is_active, |d| {
-                                    d.child(
-                                        div()
-                                            .size(px(5.5))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(if is_view { pal.pulse } else { pal.accent }),
-                                    )
-                                })
-                                .when(!is_active, |d| {
-                                    d.child(vec_icon(
-                                        if is_view {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::Table2
-                                        },
-                                        11.0,
-                                        pal.ink_faint,
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(ts.micro)
-                                        .child(tref.name),
-                                )
-                                .when(tab_count > 1, |d| {
-                                    d.child(
-                                        div()
-                                            .id(("sheet-tab-close", idx))
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .size(px(15.0))
-                                            .rounded(px(4.0))
-                                            .when(!is_active, |el| {
-                                                el.opacity(0.0)
-                                                    .group_hover(tab_grp_x, |s| s.opacity(1.0))
-                                            })
-                                            .hover(|s| s.bg(pal.surface_subtle))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, win, cx| {
-                                                cx.stop_propagation();
-                                                this.close_sheet_tab(tref_close.clone(), win, cx);
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(vec_icon(IconName::X, 9.5, pal.ink_muted)),
-                                    )
-                                })
-                        })),
-                )
-                // 右端双表对账 + 瞬时拼音切表胶囊按钮组
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .id("sheet-open-diff-btn")
-                                .cursor_pointer()
-                                .h(px(22.0))
-                                .px(px(7.5))
-                                .rounded(px(6.0))
-                                .bg(pal.surface)
-                                .border_1()
-                                .border_color(pal.border)
-                                .hover(|s| {
-                                    s.bg(pal.accent_soft)
-                                        .border_color(pal.accent_border)
-                                        .text_color(pal.accent)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("将当前表与库中另一张表按主键极速对账")
-                                        .build(w, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_table_diff_modal(None, None, cx);
-                                }))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.ink_secondary)
-                                .child(vec_icon(
-                                    IconName::GitCompareArrows,
-                                    10.5,
-                                    pal.accent,
-                                ))
-                                .child("对账"),
-                        )
-                        .child(
-                            div()
-                                .id("sheet-quick-switcher-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(if switcher_open {
-                            pal.accent_soft
-                        } else {
-                            pal.surface
-                        })
-                        .border_1()
-                        .border_color(if switcher_open {
-                            pal.accent_border
-                        } else {
-                            pal.border
-                        })
-                        .hover(|s| {
-                            s.bg(pal.accent_soft)
-                                .border_color(pal.accent_border)
-                                .text_color(pal.accent)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .tooltip(|w, cx| {
-                            Tooltip::new("不离开数据表，按表名/列名/拼音瞬时切表").build(w, cx)
-                        })
-                        .on_click(cx.listener(|this, _, win, cx| {
-                            this.folio.quick_switcher_open = !this.folio.quick_switcher_open;
-                            if this.folio.quick_switcher_open {
-                                this.folio.quick_switcher_input.update(cx, |s, cx| {
-                                    s.set_value("", win, cx);
-                                    s.focus(win, cx);
-                                });
-                            }
-                            cx.notify();
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if switcher_open {
-                            pal.accent
-                        } else {
-                            pal.ink_secondary
-                        })
-                        .child(vec_icon(
-                            IconName::Plus,
-                            10.5,
-                            if switcher_open {
-                                pal.accent
-                            } else {
-                                pal.ink_muted
-                            },
-                        ))
-                        .child("切表")
-                        .child(
-                            div()
-                                .font_features(tabular_nums())
-                                .text_size(px(9.5))
-                                .text_color(pal.ink_faint)
-                                .child(format!("{}", total_tables)),
-                        ),
-                ),
-            ),
-        )
-    }
-
-    /// 瞬时拼音切表浮层（支持搜表名、分区名、业务备注与全量列名，置顶表自动靠前）
-    pub(crate) fn render_sheet_quick_switcher_popover(
+    /// 标题栏表名点击展开的零占空瞬时切表浮窗（支持表名、分区名与全量列名拼音检索）
+    pub(crate) fn render_sheet_titlebar_switcher_popover(
         &self,
         pal: InkPalette,
         ts: TypeScale,
@@ -500,14 +201,14 @@ impl AurryWorkspace {
     ) -> Stateful<Div> {
         let q = self
             .folio
-            .quick_switcher_input
+            .sheet_switcher_input
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
         let focused = self.snapshot.focused_table.as_ref();
 
-        let mut cards: Vec<FolioTableCard> = self
+        let cards: Vec<FolioTableCard> = self
             .snapshot
             .folio_cards
             .iter()
@@ -515,14 +216,10 @@ impl AurryWorkspace {
                 q.is_empty()
                     || matches_pinyin_text(&c.table_ref.name, &q)
                     || matches_pinyin_text(&c.table_ref.schema, &q)
-                    || c.user_note
-                        .as_deref()
-                        .is_some_and(|n| matches_pinyin_text(n, &q))
                     || c.columns.iter().any(|col| matches_pinyin_text(&col.name, &q))
             })
             .cloned()
             .collect();
-        cards.sort_by(|a, b| b.is_pinned.cmp(&a.is_pinned));
         let match_cnt = cards.len();
         let total_cnt = self.snapshot.folio_cards.len();
 
@@ -533,7 +230,7 @@ impl AurryWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.folio.quick_switcher_open = false;
+                    this.folio.sheet_switcher_open = false;
                     cx.notify();
                 }),
             )
@@ -542,12 +239,12 @@ impl AurryWorkspace {
                     .id("sheet-qs-panel")
                     .occlude()
                     .absolute()
-                    .top(px(34.0))
-                    .right(px(12.0))
-                    .w(px(372.0))
-                    .max_h(px(430.0))
+                    .top(px(6.0))
+                    .left(px(148.0))
+                    .w(px(368.0))
+                    .max_h(px(420.0))
                     .p(px(10.0))
-                    .rounded(px(12.0))
+                    .rounded(px(14.0))
                     .bg(pal.glass_hud)
                     .border_1()
                     .border_color(pal.border_strong)
@@ -558,7 +255,7 @@ impl AurryWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(render_precision_search_box(
                         "sheet-qs-search",
-                        &self.folio.quick_switcher_input,
+                        &self.folio.sheet_switcher_input,
                         pal.accent,
                         if q.is_empty() {
                             Some(format!("{} 张表", total_cnt))
@@ -573,7 +270,7 @@ impl AurryWorkspace {
                         div()
                             .flex_1()
                             .min_h(px(64.0))
-                            .max_h(px(340.0))
+                            .max_h(px(336.0))
                             .flex()
                             .flex_col()
                             .child(
@@ -599,8 +296,6 @@ impl AurryWorkspace {
                                     })
                                     .children(cards.into_iter().enumerate().map(|(i, card)| {
                                         let is_cur = focused == Some(&card.table_ref);
-                                        let is_open =
-                                            self.folio.open_sheet_tabs.contains(&card.table_ref);
                                         let tref = card.table_ref.clone();
                                         let col_hit = first_matching_column_name(&card, &q);
                                         let tip = format_full_table_tooltip(&card);
@@ -625,7 +320,7 @@ impl AurryWorkspace {
                                             .justify_between()
                                             .gap(px(8.0))
                                             .on_click(cx.listener(move |this, _, win, cx| {
-                                                this.folio.quick_switcher_open = false;
+                                                this.folio.sheet_switcher_open = false;
                                                 this.open_table_from_folio(tref.clone(), win, cx);
                                             }))
                                             .child(
@@ -650,13 +345,6 @@ impl AurryWorkspace {
                                                             pal.ink_muted
                                                         },
                                                     ))
-                                                    .when(card.is_pinned, |d| {
-                                                        d.child(vec_icon(
-                                                            IconName::Pin,
-                                                            10.5,
-                                                            pal.amber_warn,
-                                                        ))
-                                                    })
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -696,15 +384,7 @@ impl AurryWorkspace {
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
-                                                    .when(is_open && !is_cur, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .size(px(5.0))
-                                                                .rounded_full()
-                                                                .bg(pal.jade_ok),
-                                                        )
-                                                    })
+                                                    .gap(px(5.0))
                                                     .child(
                                                         div()
                                                             .font_features(tabular_nums())
@@ -718,7 +398,14 @@ impl AurryWorkspace {
                                                                 ),
                                                                 card.column_count
                                                             )),
-                                                    ),
+                                                    )
+                                                    .when(is_cur, |d| {
+                                                        d.child(vec_icon(
+                                                            IconName::Check,
+                                                            11.0,
+                                                            pal.accent,
+                                                        ))
+                                                    }),
                                             )
                                     })),
                             ),
@@ -1176,50 +863,6 @@ impl AurryWorkspace {
             )
     }
 
-    /// 表格导出浮窗直连「导出工作台」精调桥接行（预选当前表，一键进入三区导出工作台）
-    pub(crate) fn render_sheet_export_studio_bridge_row(
-        &self,
-        table: TableRef,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(pal.hairline))
-            .child(
-                div()
-                    .id("exp-sheet-open-studio")
-                    .cursor_pointer()
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(8.0))
-                    .hover(|s| s.bg(pal.accent_soft))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.io.export_popover_open = false;
-                        this.io.folio_export_selected.clear();
-                        this.io.folio_export_selected.insert(table.clone());
-                        this.io.export_inspected_table = Some(table.clone());
-                        this.open_export_staging_stage(win, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .text_size(ts.micro)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.accent)
-                            .child(vec_icon(IconName::ArrowUpFromLine, 12.0, pal.accent))
-                            .child("在导出工作台精调导出"),
-                    )
-                    .child(vec_icon(IconName::ChevronRight, 11.5, pal.accent)),
-            )
-    }
 }
 
 #[cfg(test)]

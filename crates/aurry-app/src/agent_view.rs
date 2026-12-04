@@ -3,7 +3,6 @@ use std::time::Duration;
 use aurry_proto::{
     AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, InlineTweakSpan,
     ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel, WorkbenchAction,
-    format_token_count_short,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -254,12 +253,6 @@ impl AurryWorkspace {
             SpatialStage::Sheet => "返回数据表",
             _ => "返回工作台",
         };
-        let llm_cfg = &self.snapshot.settings.llm_config;
-        let effort = llm_cfg.reasoning_effort;
-        let effort_col = reasoning_effort_color(effort, pal);
-        let ctx_tag = format_token_count_short(llm_cfg.effective_context_window());
-        let model_badge = format!("{} · {} · {}", llm_cfg.active_display_name(), llm_cfg.model, ctx_tag);
-        let is_streaming = self.is_active_session_running();
         let bg_running = self.background_running_count();
         let bg_pending_action = self.background_pending_interaction_count();
         let right_open = self.agent.agent_right_pane_open;
@@ -443,167 +436,7 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    // 思考深度实时切档胶囊
-                    .child(
-                        div()
-                            .id("agent-reasoning-pill")
-                            .cursor_pointer()
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded_full()
-                            .bg(if effort == ReasoningEffort::Off {
-                                pal.surface_subtle
-                            } else {
-                                effort_col.opacity(0.14)
-                            })
-                            .border_1()
-                            .border_color(if effort == ReasoningEffort::Off {
-                                pal.border_strong
-                            } else {
-                                effort_col.opacity(0.45)
-                            })
-                            .hover(|s| s.border_color(effort_col))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(ts.micro)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(effort_col)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "当前思考深度：{} · 点击快捷切档（关闭 → 轻量 → 均衡 → 深度）",
-                                    effort.label_cn()
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let mut cfg = this.snapshot.settings.llm_config.clone();
-                                let next = cfg.reasoning_effort.cycle_next();
-                                cfg.reasoning_effort = next;
-                                this.apply_action(
-                                    WorkbenchAction::UpdateLlmConfig {
-                                        config: cfg,
-                                        api_key: None,
-                                    },
-                                    "用户",
-                                    window,
-                                    cx,
-                                );
-                                this.show_ephemeral_toast(
-                                    format!("思考深度已切换为「{}」", next.label_cn()),
-                                    cx,
-                                );
-                            }))
-                            .child(vec_icon(IconName::Sparkles, 11.5, effort_col))
-                            .child(format!("思考·{}", effort.label_cn())),
-                    )
-                    // 当前活跃模型引擎快捷徽标
-                    .child(
-                        div()
-                            .id("agent-model-pill")
-                            .cursor_pointer()
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded_full()
-                            .bg(pal.surface_subtle)
-                            .border_1()
-                            .border_color(if is_streaming {
-                                pal.pulse_border
-                            } else {
-                                pal.border_strong
-                            })
-                            .hover(|s| s.border_color(pal.accent_border))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(ts.micro)
-                            .text_color(pal.ink_secondary)
-                            .tooltip(|window, cx| {
-                                Tooltip::new("快捷切换大模型引擎 / 探测模型清单").build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent.agent_model_menu_open = !this.agent.agent_model_menu_open;
-                                this.agent.agent_session_menu_open = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .size(px(5.5))
-                                    .rounded_full()
-                                    .bg(if is_streaming { pal.pulse } else { pal.jade_ok }),
-                            )
-                            .child(model_badge)
-                            .child(vec_icon(IconName::ChevronDown, 10.5, pal.ink_faint)),
-                    )
-                    // 对话正文字号即时微调胶囊（A- / 当前字号 / A+，与设置项双向持久化同步）
-                    .child({
-                        let chat_sz = self.snapshot.settings.chat_font_size;
-                        div()
-                            .h(px(26.0))
-                            .px(px(4.0))
-                            .rounded_full()
-                            .bg(pal.surface_subtle)
-                            .border_1()
-                            .border_color(pal.border_strong)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("agent-chat-font-dec")
-                                    .cursor_pointer()
-                                    .h(px(20.0))
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.ink_muted)
-                                    .tooltip(|window, cx| Tooltip::new("减小对话与 Markdown 字号").build(window, cx))
-                                    .on_click(cx.listener(move |this, _, win, cx| {
-                                        let next = (this.snapshot.settings.chat_font_size - 0.5).clamp(12.0, 20.0);
-                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
-                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
-                                    }))
-                                    .child("A-"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(3.5))
-                                    .font_family(mono_font_family())
-                                    .font_features(tabular_nums())
-                                    .text_size(px(10.0))
-                                    .text_color(pal.ink_secondary)
-                                    .child(format!("{:.1}", chat_sz)),
-                            )
-                            .child(
-                                div()
-                                    .id("agent-chat-font-inc")
-                                    .cursor_pointer()
-                                    .h(px(20.0))
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.ink_muted)
-                                    .tooltip(|window, cx| Tooltip::new("增大对话与 Markdown 字号").build(window, cx))
-                                    .on_click(cx.listener(move |this, _, win, cx| {
-                                        let next = (this.snapshot.settings.chat_font_size + 0.5).clamp(12.0, 20.0);
-                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
-                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
-                                    }))
-                                    .child("A+"),
-                            )
-                    })
-                    // 右侧全息视界舱开关
+                    // 右侧全息视界舱开关（模型与思考深度已收敛至底部双层架构输入框，顶栏零拥挤）
                     .child(
                         div()
                             .id("agent-toggle-right-pane")
@@ -693,7 +526,7 @@ impl AurryWorkspace {
                     el.child(
                         div()
                             .absolute()
-                            .bottom(px(114.0))
+                            .bottom(px(140.0))
                             .left_0()
                             .right_0()
                             .flex()
@@ -840,7 +673,7 @@ impl AurryWorkspace {
                     .pl(px(58.0))
                     .pr(px(36.0))
                     .pt(px(28.0))
-                    .pb(px(196.0))
+                    .pb(px(220.0))
                     .flex()
                     .flex_col()
                     .gap(px(34.0))
@@ -857,6 +690,7 @@ impl AurryWorkspace {
                         let think_open = self.agent.agent_thinking_expanded.contains(&turn_id)
                             || (turn.is_streaming && turn.response.trim().is_empty());
                         let prompt_copy = turn.prompt.clone();
+                        let prompt_edit = turn.prompt.clone();
                         let prompt_rerun = turn.prompt.clone();
                         let thinking_copy = turn.thinking.clone();
                         let response_copy = turn.response.clone();
@@ -1005,6 +839,41 @@ impl AurryWorkspace {
                                                                         pal.ink_faint,
                                                                     ))
                                                                     .child("复制"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("turn-edit-prompt", turn_id))
+                                                                    .cursor_pointer()
+                                                                    .px(px(5.5))
+                                                                    .py(px(1.0))
+                                                                    .rounded_full()
+                                                                    .hover(|s| {
+                                                                        s.bg(pal.glass_pill)
+                                                                            .text_color(pal.ink_primary)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| cx.stop_propagation(),
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, win, cx| {
+                                                                            let txt = prompt_edit.clone();
+                                                                            this.omni_input.update(cx, |st, cx| {
+                                                                                st.set_value(txt, win, cx);
+                                                                                st.focus(win, cx);
+                                                                            });
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(vec_icon(
+                                                                        IconName::FilePenLine,
+                                                                        9.5,
+                                                                        pal.ink_faint,
+                                                                    ))
+                                                                    .child("编辑重问"),
                                                             ),
                                                     ),
                                             ),

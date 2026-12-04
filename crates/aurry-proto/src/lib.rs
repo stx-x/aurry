@@ -1139,63 +1139,6 @@ pub struct ProceduralSkill {
     pub created_ts: i64,
 }
 
-/// SQL / Python 双引擎代码舱持久化执行历史条目（支持一键载入、立即复跑与星标收藏）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CodeRunHistoryItem {
-    pub id: i64,
-    /// `"sql"` 或 `"python"`
-    pub mode: String,
-    pub code: String,
-    pub summary: String,
-    pub elapsed_ms: u64,
-    pub ok: bool,
-    pub pinned: bool,
-    pub created_ts: i64,
-}
-
-/// 双表极速对账 · 单行差异状态
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TableDiffStatus {
-    Added,
-    Removed,
-    Modified,
-}
-
-/// 双表极速对账 · 单个对比列单元格新旧对照
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TableDiffCell {
-    pub old_val: Option<String>,
-    pub new_val: Option<String>,
-    pub changed: bool,
-}
-
-/// 双表极速对账 · 单条差异行样本
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TableDiffRow {
-    pub status: TableDiffStatus,
-    pub key_values: Vec<Option<String>>,
-    pub cells: Vec<TableDiffCell>,
-}
-
-/// 双表极速对账 · 完整对账汇总与样本报告（基于 DuckDB 单遍 FULL OUTER JOIN，无笛卡尔爆炸）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TableDiffReport {
-    pub left_table: TableRef,
-    pub right_table: TableRef,
-    pub key_columns: Vec<String>,
-    pub compare_columns: Vec<String>,
-    pub left_total_rows: u64,
-    pub right_total_rows: u64,
-    pub added_count: u64,
-    pub removed_count: u64,
-    pub modified_count: u64,
-    pub unchanged_count: u64,
-    pub sample_rows: Vec<TableDiffRow>,
-    pub sample_limit: usize,
-    pub materialize_sql: String,
-    pub elapsed_ms: u64,
-}
-
 /// 第四道铁闸：出境报文实时透视与 SHA-256 防篡改链记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AirlockAuditRecord {

@@ -1035,19 +1035,6 @@ impl DuckReadConnections {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
-
-    /// 独立只读通道执行双表极速对账（不阻塞写队列，支持 `interrupt_ui` 抢占）
-    pub fn run_table_diff(
-        &self,
-        left: &TableRef,
-        right: &TableRef,
-        keys: &[String],
-        compare_cols: &[String],
-        sample_limit: usize,
-    ) -> Result<aurry_proto::TableDiffReport> {
-        let conn = self.ui_conn.lock();
-        crate::duck_diff::run_table_diff(&conn, left, right, keys, compare_cols, sample_limit)
-    }
 }
 
 

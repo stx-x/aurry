@@ -11,9 +11,8 @@ use std::time::Instant;
 
 use aurry_agent::{AgentRuntime, AgentSessionState};
 use aurry_proto::{
-    AirlockDiffReport, AssetClassificationItem, ColumnProfile, ContextualChip, ExportColumnPlan,
-    ExportFormat, ExportOptions, LlmProbeReport, SchemaCompletionItem, SheetPage, SpatialStage,
-    TableRef, TemporalGranularity,
+    AirlockDiffReport, AssetClassificationItem, ColumnProfile, ContextualChip, ExportFormat,
+    LlmProbeReport, SchemaCompletionItem, SheetPage, SpatialStage, TableRef, TemporalGranularity,
 };
 use gpui_kit::component::input::{EditorState, InputState, TextareaState};
 use gpui_kit::component::resizable::ResizableState;
@@ -27,7 +26,6 @@ use crate::agent_view::{AgentRightTab, AgentSessionRecord, AgentTurnRecord, Arti
 use crate::control_view::SecuritySubTab;
 use crate::latest_task::LatestTask;
 use crate::workspace::{ActiveHeavyOp, CodeChamberMode, ControlSection, LiveGlobalFilterState, PythonEditorRunResult};
-use crate::workspace_io_studio::{ExportCenterTab, ImportCenterTab, ImportQueueFilter};
 
 /// 表格工作台领域状态：64 位双轴虚拟视口、2D 瓦片缓存、筛选/画像、Spotlight 与 SQL/Python 代码舱
 pub(crate) struct SheetDomainState {
@@ -42,7 +40,6 @@ pub(crate) struct SheetDomainState {
     pub(crate) python_started_at: Option<Instant>,
     pub(crate) python_cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) completion_items_shared: Arc<Mutex<Vec<SchemaCompletionItem>>>,
-    pub(crate) chamber: crate::chamber_workbench::ChamberWorkbenchState,
 
     pub(crate) open_filter_column: Option<(String, f32)>,
     pub(crate) column_filter_input: Entity<InputState>,
@@ -128,6 +125,10 @@ pub(crate) struct AgentDomainState {
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
     pub(crate) agent_model_menu_open: bool,
+    pub(crate) omni_popup_selected: usize,
+    pub(crate) prompt_history: Vec<String>,
+    pub(crate) prompt_history_idx: Option<usize>,
+    pub(crate) prompt_history_draft: String,
 }
 
 /// 设置中心、涉密护栏治理台与大模型连接控制面领域状态
@@ -174,16 +175,10 @@ pub(crate) struct IoTransferState {
     pub(crate) import_merged_name_input: Entity<InputState>,
     pub(crate) import_new_schema_input: Entity<InputState>,
     pub(crate) import_schema_popover_open: bool,
-    pub(crate) import_password_pool_input: Entity<TextareaState>,
+    pub(crate) import_password_input: Entity<InputState>,
     pub(crate) import_remember_password: bool,
-    pub(crate) import_search_input: Entity<InputState>,
-    pub(crate) import_queue_filter: ImportQueueFilter,
-    pub(crate) import_center_tab: ImportCenterTab,
-    pub(crate) import_queue_scroll_handle: UniformListScrollHandle,
     pub(crate) import_inspect_scroll_handle: UniformListScrollHandle,
     pub(crate) import_inspect_h_scroll_handle: ScrollHandle,
-    pub(crate) import_editing_col_source: Option<String>,
-    pub(crate) import_col_rename_input: Entity<InputState>,
     pub(crate) export_popover_open: bool,
     pub(crate) export_mask_secret: bool,
     pub(crate) sheet_export_full_table: bool,
@@ -198,15 +193,6 @@ pub(crate) struct IoTransferState {
     pub(crate) export_inspect_scroll_handle: UniformListScrollHandle,
     pub(crate) export_inspect_h_scroll_handle: ScrollHandle,
     pub(crate) export_schema_filter: Option<(String, String)>,
-    pub(crate) export_split_column: Option<String>,
-    pub(crate) export_split_per_file: bool,
-    pub(crate) export_split_search_input: Entity<InputState>,
-    pub(crate) export_center_tab: ExportCenterTab,
-    pub(crate) export_options: ExportOptions,
-    pub(crate) export_table_column_plans: HashMap<TableRef, Vec<ExportColumnPlan>>,
-    pub(crate) export_hide_excluded_in_preview: bool,
-    pub(crate) export_editing_col_source: Option<String>,
-    pub(crate) export_col_alias_input: Entity<InputState>,
 }
 
 /// 统一结构化异步任务槽容器（全部瞬态 GPUI 后台任务均收口至此，Drop 即取消）

@@ -1614,6 +1614,11 @@ impl AurryWorkspace {
         let reply: String;
 
         // 1. 10ms 零延迟本地快路（确定性高频指令，不浪费云端往返）
+        if lower == "/new" {
+            self.start_new_agent_session(cx);
+            self.show_ephemeral_toast("已开启全新星轨对话", cx);
+            return;
+        }
         if input == "载入示例" || input == "载入示例数据" || lower == "/demo" {
             self.apply_action(
                 WorkbenchAction::SeedSampleAuditWorkspace,

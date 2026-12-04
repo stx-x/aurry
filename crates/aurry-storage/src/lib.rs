@@ -1,5 +1,4 @@
 pub mod cn_format;
-pub mod duck_diff;
 pub mod duck_filters;
 pub mod duck_format;
 pub mod duck_profile;

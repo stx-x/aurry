@@ -3456,32 +3456,6 @@ impl WorkbenchKernel {
         self.meta.delete_agent_conversation(session_id)
     }
 
-    pub fn record_code_run(
-        &self,
-        mode: &str,
-        code: &str,
-        summary: &str,
-        elapsed_ms: u64,
-        ok: bool,
-    ) -> Result<i64> {
-        let key = self.duck.db_key();
-        self.meta
-            .record_code_run(&key, mode, code, summary, elapsed_ms, ok)
-    }
-
-    pub fn list_code_run_history(&self, limit: usize) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
-        let key = self.duck.db_key();
-        self.meta.list_code_run_history(&key, limit)
-    }
-
-    pub fn toggle_pin_code_run(&self, id: i64) -> Result<bool> {
-        self.meta.toggle_pin_code_run(id)
-    }
-
-    pub fn delete_code_run(&self, id: i64) -> Result<()> {
-        self.meta.delete_code_run(id)
-    }
-
     fn refresh_import_inspect_page(&mut self) -> Result<()> {
         let Some(ref session) = self.import_session else {
             self.import_inspect_page = None;
