@@ -7,6 +7,7 @@ extern crate gpui_kit as gpui;
 
 mod agent_inspector;
 mod agent_view;
+mod airlock_diff_view;
 mod ascii_pond;
 mod control_assistant;
 mod control_security;

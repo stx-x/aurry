@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent_view::render_airlock_diff_view;
+use crate::airlock_diff_view::render_airlock_diff_view;
 use crate::control_view::SecuritySubTab;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{mono_font_family, render_precision_search_box, tabular_nums, vec_icon};
@@ -1127,24 +1127,41 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sample_text = self.airlock_sim_input.read(cx).value().to_string();
-        let mut entities = self.airlock_sim_entities.clone();
-        for (cat, val) in [
-            ("人名", "王建国"),
-            ("人名", "李明华"),
-            ("人名", "张伟"),
-            ("单位", "星海精密研究院"),
-        ] {
-            if !entities.iter().any(|(_, v)| v == val) {
-                entities.push((cat.to_string(), val.to_string()));
-            }
-        }
         let custom_terms = &self.snapshot.settings.custom_secret_terms;
-        let (report, roundtrip_ok) = simulate_airlock_mask(
-            &sample_text,
-            SecurityPosture::PublicAirlock,
-            &entities,
-            custom_terms,
+        let sim_key = format!(
+            "{}\x1f{}\x1f{}",
+            sample_text,
+            self.airlock_sim_entities.len(),
+            custom_terms.join("\x1e")
         );
+        let (report, roundtrip_ok) = {
+            let mut cache = self.airlock_sim_cache.lock();
+            if let Some((cached_key, cached_rep, cached_ok)) = cache.as_ref()
+                && cached_key == &sim_key
+            {
+                (cached_rep.clone(), *cached_ok)
+            } else {
+                let mut entities = self.airlock_sim_entities.clone();
+                for (cat, val) in [
+                    ("人名", "王建国"),
+                    ("人名", "李明华"),
+                    ("人名", "张伟"),
+                    ("单位", "星海精密研究院"),
+                ] {
+                    if !entities.iter().any(|(_, v)| v == val) {
+                        entities.push((cat.to_string(), val.to_string()));
+                    }
+                }
+                let (rep, ok) = simulate_airlock_mask(
+                    &sample_text,
+                    SecurityPosture::PublicAirlock,
+                    &entities,
+                    custom_terms,
+                );
+                *cache = Some((sim_key, rep.clone(), ok));
+                (rep, ok)
+            }
+        };
 
         div()
             .w_full()

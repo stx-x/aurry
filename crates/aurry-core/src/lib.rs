@@ -953,6 +953,33 @@ impl WorkbenchKernel {
                 }
 
                 let focused_ctx = self.focused_table.clone();
+                let all_overrides = self.all_column_sensitivity_overrides();
+                let sql_lower = sql.to_ascii_lowercase();
+                // 识别 SQL 中显式引用的表，确保未打开该表（或当前聚焦他表）时人工标密绝不丢失
+                let mut matched_tables: Vec<(String, String)> = Vec::new();
+                for (sc, tb, _) in all_overrides.keys() {
+                    let tb_lower = tb.to_ascii_lowercase();
+                    if !tb_lower.is_empty()
+                        && sql_lower.contains(&tb_lower)
+                        && !matched_tables.iter().any(|(s, t)| s == sc && t == tb)
+                    {
+                        matched_tables.push((sc.clone(), tb.clone()));
+                    }
+                }
+                let mut col_highest_sens: HashMap<String, SensitivityLevel> = HashMap::new();
+                for ((_, _, col_name), &level) in &all_overrides {
+                    col_highest_sens
+                        .entry(col_name.clone())
+                        .and_modify(|cur| {
+                            if matches!(level, SensitivityLevel::Secret)
+                                || (matches!(level, SensitivityLevel::Sensitive)
+                                    && matches!(cur, SensitivityLevel::Public))
+                            {
+                                *cur = level;
+                            }
+                        })
+                        .or_insert(level);
+                }
                 let page = match self.duck.query_sheet_page(
                     &sql,
                     summary_tag.clone(),
@@ -961,9 +988,34 @@ impl WorkbenchKernel {
                     Vec::new(),
                     Vec::new(),
                     |col| {
-                        let t = focused_ctx.as_ref()?;
-                        self.meta
-                            .get_column_sensitivity(&db_key, &t.schema, &t.name, col)
+                        if !matched_tables.is_empty() {
+                            let mut best: Option<SensitivityLevel> = None;
+                            for (sc, tb) in &matched_tables {
+                                if let Some(&lvl) =
+                                    all_overrides.get(&(sc.clone(), tb.clone(), col.to_string()))
+                                {
+                                    best = Some(match best {
+                                        Some(SensitivityLevel::Secret) => SensitivityLevel::Secret,
+                                        Some(SensitivityLevel::Sensitive)
+                                            if lvl == SensitivityLevel::Public =>
+                                        {
+                                            SensitivityLevel::Sensitive
+                                        }
+                                        _ => lvl,
+                                    });
+                                }
+                            }
+                            if best.is_some() {
+                                return best;
+                            }
+                        }
+                        if let Some(ref t) = focused_ctx
+                            && let Some(&lvl) = all_overrides
+                                .get(&(t.schema.clone(), t.name.clone(), col.to_string()))
+                        {
+                            return Some(lvl);
+                        }
+                        col_highest_sens.get(col).copied()
                     },
                 ) {
                     Ok(p) => p,
@@ -1225,7 +1277,7 @@ impl WorkbenchKernel {
             WorkbenchAction::StageImportFiles { paths } => {
                 let expanded = expand_import_paths(&paths);
                 if expanded.is_empty() {
-                    bail!("未找到可导入的数据文件（支持 Excel / CSV / TSV / Parquet / JSON / ZIP）");
+                    bail!("未找到可导入的数据文件（支持 Excel / WPS .et / CSV / TSV / Parquet / JSON / ZIP）");
                 }
                 let vault_secrets = self
                     .meta

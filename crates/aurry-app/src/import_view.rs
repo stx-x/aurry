@@ -195,13 +195,40 @@ impl AurryWorkspace {
                             .items_center()
                             .justify_center()
                             .tooltip(|window, cx| {
-                                Tooltip::new("继续添加文件或文件夹").build(window, cx)
+                                Tooltip::new("继续添加表格文件").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, win, cx| {
                                 this.pick_and_import_files(win, cx);
                             }))
                             .child(vec_icon(IconName::Plus, 13.0, pal.ink_primary)),
                     )
+                    .when(!cx.can_select_mixed_files_and_dirs(), |el| {
+                        el.child(
+                            div()
+                                .id("imp-add-more-folders")
+                                .cursor_pointer()
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded_full()
+                                .bg(pal.surface_subtle)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .hover(|s| {
+                                    s.border_color(pal.accent_border).bg(pal.surface_hover)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("导入整个文件夹").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.pick_and_import_folders(win, cx);
+                                }))
+                                .child(vec_icon(IconName::FolderOpen, 13.0, pal.ink_primary)),
+                        )
+                    })
                     .when(selected_count > 0, |el| {
                         el.child(
                             div()

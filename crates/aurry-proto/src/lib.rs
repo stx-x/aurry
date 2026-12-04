@@ -1162,12 +1162,28 @@ pub struct FocusContext {
 }
 
 /// 单条双向涉密代号映射（仅存活于本机内存会话，供并排 Diff 与沙盘对照）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockTokenMapping {
     pub category: String,
     pub original: String,
     pub masked: String,
     pub method: String,
+}
+
+/// 单段对齐的脱敏前后对比片段（高亮字节区间在构造报告时一次性预计算，UI 渲染 0ms 零 diff 抖动）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AirlockDiffSegment {
+    pub source_tag: String,
+    pub before_text: String,
+    pub after_text: String,
+    /// `before_text` 中的 UTF-8 字节高亮区间 `(start, end)`
+    #[serde(default)]
+    pub before_spans: Vec<(usize, usize)>,
+    /// `after_text` 中的 UTF-8 字节高亮区间 `(start, end)`
+    #[serde(default)]
+    pub after_spans: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub hit_count: usize,
 }
 
 /// 单次出境前后可视差异报告（驱动沉浸页「脱敏对照」与治理中心「出境审计 Diff」）
@@ -1179,6 +1195,9 @@ pub struct AirlockDiffReport {
     pub entity_count: usize,
     pub mappings: Vec<AirlockTokenMapping>,
     pub posture: SecurityPosture,
+    /// 按消息/工具片段对齐的高亮对照卡（预计算区间，前端直接渲染）
+    #[serde(default)]
+    pub segments: Vec<AirlockDiffSegment>,
 }
 
 /// 实时「AI 视界」快照（透明展示智能助手此轮究竟看到了哪些表、列、记忆与 Token 预算）

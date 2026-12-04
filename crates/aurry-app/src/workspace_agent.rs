@@ -1230,7 +1230,10 @@ impl AurryWorkspace {
                                     if let Ok(mut snap) = k_snap.snapshot().await {
                                         let _ = this.update_in(cx, |this, window, cx| {
                                             let cur_stage = this.snapshot.stage.clone();
-                                            if snap.pending_mutation.is_none() {
+                                            let entering_import = snap.stage
+                                                == SpatialStage::ImportStaging
+                                                && snap.import_session.is_some();
+                                            if snap.pending_mutation.is_none() && !entering_import {
                                                 snap.stage = cur_stage;
                                             }
                                             if matches!(
@@ -1255,6 +1258,9 @@ impl AurryWorkspace {
                                                 });
                                             }
                                             this.snapshot = snap;
+                                            if entering_import {
+                                                this.sync_import_inputs_from_snapshot(window, cx);
+                                            }
                                             cx.notify();
                                         });
                                     }

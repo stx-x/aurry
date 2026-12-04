@@ -346,6 +346,52 @@ impl KernelHandle {
         col_highest_sens
     }
 
+    /// 无锁聚合全库已知涉密列名集合（人工标记为 Secret 的全部列 + 目录/当前页已检出的涉密列），
+    /// 以及被人工显式降级为非涉密的列名集合，供 SQL AST 污点传播防别名绕过。
+    pub fn known_secret_and_public_override_columns(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut secrets = std::collections::HashSet::new();
+        let mut explicit_non_secrets = std::collections::HashSet::new();
+        let sens_map = self.sens_overrides.load();
+        for ((_, _, col_name), &level) in sens_map.iter() {
+            let key = col_name.to_ascii_lowercase();
+            if level == SensitivityLevel::Secret {
+                secrets.insert(key);
+            } else {
+                explicit_non_secrets.insert(key);
+            }
+        }
+        // 只要存在任一表将该列人工标记为涉密，则不再将其视作全局公开覆盖
+        explicit_non_secrets.retain(|k| !secrets.contains(k));
+
+        let snap = self.latest_snapshot.load();
+        for card in &snap.folio_cards {
+            for (h, &is_sec) in card.preview_headers.iter().zip(card.preview_secret.iter()) {
+                if is_sec {
+                    let key = h.to_ascii_lowercase();
+                    if !explicit_non_secrets.contains(&key) {
+                        secrets.insert(key);
+                    }
+                }
+            }
+        }
+        if let Some(ref page) = snap.sheet_page {
+            for col in &page.columns {
+                if col.sensitivity == SensitivityLevel::Secret {
+                    let key = col.name.to_ascii_lowercase();
+                    if !explicit_non_secrets.contains(&key) {
+                        secrets.insert(key);
+                    }
+                }
+            }
+        }
+        (secrets, explicit_non_secrets)
+    }
+
     /// 无锁判断内存工作台是否存在未落盘表（关窗拦截回调 0 阻塞，彻底根除关窗假死）
     pub fn needs_memory_close_prompt(&self) -> bool {
         self.needs_memory_close_prompt.load(Ordering::Acquire)

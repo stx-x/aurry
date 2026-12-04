@@ -1,5 +1,10 @@
-use aurry_proto::ToolRiskLevel;
-use sqlparser::ast::Statement;
+use std::collections::HashSet;
+
+use aurry_proto::{SensitivityLevel, SheetColumn, ToolRiskLevel};
+use aurry_storage::cn_format::classify_column_sensitivity;
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, Statement,
+};
 use sqlparser::dialect::DuckDbDialect;
 use sqlparser::parser::Parser;
 
@@ -238,6 +243,392 @@ fn classify_single_statement(stmt: &Statement) -> (ToolRiskLevel, Vec<String>, S
     }
 }
 
+/// 基于 DuckDB SQL AST 的涉密列污点传播器：
+/// 彻底封堵 `SELECT "涉密列" AS x`、`SUBSTR("涉密列", 1, 4)`、`CAST("实发工资" AS VARCHAR)`、
+/// `WITH cte AS (SELECT "涉密列" AS a ...) SELECT a FROM cte` 等别名/函数变形绕过。
+pub fn propagate_secret_taint_to_columns(
+    raw_sql: &str,
+    known_secret_cols: &HashSet<String>,
+    explicit_non_secret_cols: &HashSet<String>,
+    columns: &mut [SheetColumn],
+) {
+    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || columns.is_empty() {
+        return;
+    }
+
+    let mut tainted: HashSet<String> = known_secret_cols
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for c in columns.iter() {
+        if c.sensitivity == SensitivityLevel::Secret {
+            tainted.insert(c.name.to_ascii_lowercase());
+        }
+    }
+
+    let dialect = DuckDbDialect {};
+    let Ok(stmts) = Parser::parse_sql(&dialect, trimmed) else {
+        return;
+    };
+    let Some(last_stmt) = stmts.last() else {
+        return;
+    };
+    let query = match last_stmt {
+        Statement::Query(q) => q.as_ref(),
+        Statement::CreateTable(ct) => match ct.query.as_deref() {
+            Some(q) => q,
+            None => return,
+        },
+        Statement::CreateView(cv) => cv.query.as_ref(),
+        _ => return,
+    };
+
+    taint_from_query(query, &mut tainted, explicit_non_secret_cols, columns);
+}
+
+fn taint_from_query(
+    query: &Query,
+    tainted: &mut HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+    columns: &mut [SheetColumn],
+) {
+    // 1. 先追踪 WITH CTE 中被重命名的涉密列别名，向下游外层查询传递污点
+    if let Some(ref with) = query.with {
+        for cte in &with.cte_tables {
+            let mut cte_aliases = Vec::new();
+            collect_tainted_aliases_in_set_expr(
+                cte.query.body.as_ref(),
+                tainted,
+                explicit_non_secrets,
+                &mut cte_aliases,
+            );
+            for a in cte_aliases {
+                tainted.insert(a);
+            }
+            if !cte.alias.columns.is_empty()
+                && let SetExpr::Select(sel) = cte.query.body.as_ref()
+            {
+                for (idx, col_def) in cte.alias.columns.iter().enumerate() {
+                    if let Some(item) = sel.projection.get(idx)
+                        && select_item_is_secret(item, tainted, explicit_non_secrets)
+                    {
+                        tainted.insert(col_def.name.value.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 将最外层 SELECT / UNION 各分支的表达式污点映射到输出列
+    apply_set_expr_taint(query.body.as_ref(), tainted, explicit_non_secrets, columns);
+}
+
+fn collect_tainted_aliases_in_set_expr(
+    body: &SetExpr,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+    out_aliases: &mut Vec<String>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            for item in &sel.projection {
+                if let SelectItem::ExprWithAlias { expr, alias } = item
+                    && expr_references_secret(expr, tainted, explicit_non_secrets)
+                {
+                    out_aliases.push(alias.value.to_ascii_lowercase());
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_tainted_aliases_in_set_expr(left, tainted, explicit_non_secrets, out_aliases);
+            collect_tainted_aliases_in_set_expr(right, tainted, explicit_non_secrets, out_aliases);
+        }
+        SetExpr::Query(sub) => {
+            collect_tainted_aliases_in_set_expr(
+                sub.body.as_ref(),
+                tainted,
+                explicit_non_secrets,
+                out_aliases,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn apply_set_expr_taint(
+    body: &SetExpr,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+    columns: &mut [SheetColumn],
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            let has_wildcard = sel.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                )
+            });
+            if !has_wildcard && sel.projection.len() == columns.len() {
+                for (item, col) in sel.projection.iter().zip(columns.iter_mut()) {
+                    if select_item_is_secret(item, tainted, explicit_non_secrets) {
+                        col.sensitivity = SensitivityLevel::Secret;
+                    }
+                }
+                return;
+            }
+            // 混合 `SELECT *, expr AS alias` 场景：按显式别名 + 首尾定位双向对齐
+            for item in &sel.projection {
+                if let SelectItem::ExprWithAlias { expr, alias } = item
+                    && expr_references_secret(expr, tainted, explicit_non_secrets)
+                {
+                    let alias_lower = alias.value.to_ascii_lowercase();
+                    for col in columns.iter_mut() {
+                        if col.name.to_ascii_lowercase() == alias_lower {
+                            col.sensitivity = SensitivityLevel::Secret;
+                        }
+                    }
+                }
+            }
+            for (idx, item) in sel.projection.iter().enumerate() {
+                if matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                ) {
+                    break;
+                }
+                if idx < columns.len()
+                    && select_item_is_secret(item, tainted, explicit_non_secrets)
+                {
+                    columns[idx].sensitivity = SensitivityLevel::Secret;
+                }
+            }
+            let total_cols = columns.len();
+            for (rev_i, item) in sel.projection.iter().rev().enumerate() {
+                if matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+                ) {
+                    break;
+                }
+                if rev_i < total_cols
+                    && select_item_is_secret(item, tainted, explicit_non_secrets)
+                {
+                    columns[total_cols - 1 - rev_i].sensitivity = SensitivityLevel::Secret;
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            apply_set_expr_taint(left, tainted, explicit_non_secrets, columns);
+            apply_set_expr_taint(right, tainted, explicit_non_secrets, columns);
+        }
+        SetExpr::Query(sub) => {
+            apply_set_expr_taint(sub.body.as_ref(), tainted, explicit_non_secrets, columns);
+        }
+        _ => {}
+    }
+}
+
+fn select_item_is_secret(
+    item: &SelectItem,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+) -> bool {
+    match item {
+        SelectItem::UnnamedExpr(expr)
+        | SelectItem::ExprWithAlias { expr, .. }
+        | SelectItem::ExprWithAliases { expr, .. } => {
+            expr_references_secret(expr, tainted, explicit_non_secrets)
+        }
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => false,
+    }
+}
+
+fn is_pure_cardinality_count(expr: &Expr) -> bool {
+    let inner = match expr {
+        Expr::Nested(e) => e.as_ref(),
+        other => other,
+    };
+    let Expr::Function(func) = inner else {
+        return false;
+    };
+    let fname = func
+        .name
+        .0
+        .last()
+        .map(|p| p.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname != "count" || func.filter.is_some() {
+        return false;
+    }
+    match &func.args {
+        FunctionArguments::None => true,
+        FunctionArguments::List(arg_list) => arg_list.args.iter().all(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
+            | FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_)) => true,
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => matches!(
+                e,
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)
+            ),
+            _ => false,
+        }),
+        FunctionArguments::Subquery(_) => false,
+    }
+}
+
+fn is_secret_identifier(
+    ident: &str,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+) -> bool {
+    let clean = ident.trim_matches(['"', '`', '[', ']']).trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if tainted.contains(&lower) {
+        return true;
+    }
+    if explicit_non_secrets.contains(&lower) {
+        return false;
+    }
+    classify_column_sensitivity(clean, &[]) == SensitivityLevel::Secret
+}
+
+fn expr_references_secret(
+    expr: &Expr,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+) -> bool {
+    if is_pure_cardinality_count(expr) {
+        return false;
+    }
+    match expr {
+        Expr::Identifier(id) => is_secret_identifier(&id.value, tainted, explicit_non_secrets),
+        Expr::CompoundIdentifier(ids) => ids
+            .last()
+            .is_some_and(|id| is_secret_identifier(&id.value, tainted, explicit_non_secrets)),
+        Expr::Value(_) => false,
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::Cast { expr: inner, .. } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_references_secret(left, tainted, explicit_non_secrets)
+                || expr_references_secret(right, tainted, explicit_non_secrets)
+        }
+        Expr::Function(func) => {
+            let filter_hit = func
+                .filter
+                .as_deref()
+                .is_some_and(|f| expr_references_secret(f, tainted, explicit_non_secrets));
+            if filter_hit {
+                return true;
+            }
+            match &func.args {
+                FunctionArguments::None => false,
+                FunctionArguments::Subquery(q) => {
+                    sql_text_mentions_secret(&q.to_string(), tainted, explicit_non_secrets)
+                }
+                FunctionArguments::List(arg_list) => arg_list.args.iter().any(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    }
+                    | FunctionArg::ExprNamed {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } => expr_references_secret(e, tainted, explicit_non_secrets),
+                    _ => false,
+                }),
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_secret(e, tainted, explicit_non_secrets))
+                || conditions.iter().any(|cw| {
+                    expr_references_secret(&cw.condition, tainted, explicit_non_secrets)
+                        || expr_references_secret(&cw.result, tainted, explicit_non_secrets)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| expr_references_secret(e, tainted, explicit_non_secrets))
+        }
+        Expr::Substring {
+            expr: inner,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+                || substring_from
+                    .as_deref()
+                    .is_some_and(|e| expr_references_secret(e, tainted, explicit_non_secrets))
+                || substring_for
+                    .as_deref()
+                    .is_some_and(|e| expr_references_secret(e, tainted, explicit_non_secrets))
+        }
+        Expr::Trim {
+            expr: inner,
+            trim_what,
+            ..
+        } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+                || trim_what
+                    .as_deref()
+                    .is_some_and(|e| expr_references_secret(e, tainted, explicit_non_secrets))
+        }
+        Expr::Extract { expr: inner, .. } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+        }
+        Expr::Tuple(elems) => elems
+            .iter()
+            .any(|e| expr_references_secret(e, tainted, explicit_non_secrets)),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+                || expr_references_secret(low, tainted, explicit_non_secrets)
+                || expr_references_secret(high, tainted, explicit_non_secrets)
+        }
+        Expr::Like { expr: inner, pattern, .. } | Expr::ILike { expr: inner, pattern, .. } => {
+            expr_references_secret(inner, tainted, explicit_non_secrets)
+                || expr_references_secret(pattern, tainted, explicit_non_secrets)
+        }
+        other => sql_text_mentions_secret(&other.to_string(), tainted, explicit_non_secrets),
+    }
+}
+
+fn sql_text_mentions_secret(
+    text: &str,
+    tainted: &HashSet<String>,
+    explicit_non_secrets: &HashSet<String>,
+) -> bool {
+    // 按 SQL 标识符边界切片（支持引号包裹中文列名与常规标识符），确保冷门 DuckDB 扩展语法也不漏网
+    for part in text.split(|c: char| {
+        !(c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))
+    }) {
+        if !part.is_empty() && is_secret_identifier(part, tainted, explicit_non_secrets) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +652,48 @@ mod tests {
 
         let drp = classify_sql_ast("DROP TABLE 补贴发放明细");
         assert_eq!(drp.risk, ToolRiskLevel::L2Destructive);
+    }
+
+    #[test]
+    fn ast_taint_blocks_alias_substr_cast_and_cte_secret_bypasses() {
+        let mut secrets = HashSet::new();
+        secrets.insert("实发工资".to_string());
+        secrets.insert("机密备注".to_string());
+        let non_secrets = HashSet::new();
+
+        let make_col = |name: &str| SheetColumn {
+            name: name.to_string(),
+            data_type: "VARCHAR".to_string(),
+            is_numeric: false,
+            sensitivity: SensitivityLevel::Public,
+        };
+
+        let sql = r#"
+            WITH cte AS (
+                SELECT "部门", "实发工资" AS pay_raw, "机密备注" AS memo_raw FROM "员工表"
+            )
+            SELECT
+                "部门" AS dept,
+                pay_raw + 0 AS x1,
+                SUBSTR(memo_raw, 1, 6) AS x2,
+                COUNT("姓名") AS people_cnt,
+                "身份证号" AS doc_id
+            FROM cte
+            GROUP BY 1, 2, 3, 5
+        "#;
+        let mut cols = vec![
+            make_col("dept"),
+            make_col("x1"),
+            make_col("x2"),
+            make_col("people_cnt"),
+            make_col("doc_id"),
+        ];
+        propagate_secret_taint_to_columns(sql, &secrets, &non_secrets, &mut cols);
+
+        assert_eq!(cols[0].sensitivity, SensitivityLevel::Public, "公开列不应被误标");
+        assert_eq!(cols[1].sensitivity, SensitivityLevel::Secret, "CTE+算术别名必须继承涉密污点");
+        assert_eq!(cols[2].sensitivity, SensitivityLevel::Secret, "SUBSTR 切片别名必须继承涉密污点");
+        assert_eq!(cols[3].sensitivity, SensitivityLevel::Public, "纯 COUNT 计数不暴露涉密真值");
+        assert_eq!(cols[4].sensitivity, SensitivityLevel::Secret, "自动涉密列改别名也必须继承污点");
     }
 }

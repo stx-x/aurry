@@ -162,14 +162,28 @@ impl InferredColType {
     }
 }
 
-/// 判断扩展名是否为 M3 支持的纯 Rust 离线数据文件
+/// 判断扩展名是否为 M3 支持的纯 Rust 离线数据文件（含 WPS 表格 .et/.ett 及 .xlsm）
 pub fn is_supported_tabular_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "xlsx" | "xls" | "xlsb" | "ods" | "csv" | "tsv" | "txt" | "parquet" | "json" | "jsonl" | "ndjson" | "zip"
+        "xlsx"
+            | "xlsm"
+            | "xls"
+            | "xlsb"
+            | "ods"
+            | "et"
+            | "ett"
+            | "csv"
+            | "tsv"
+            | "txt"
+            | "parquet"
+            | "json"
+            | "jsonl"
+            | "ndjson"
+            | "zip"
     )
 }
 
@@ -239,8 +253,38 @@ pub fn discover_file_sources_with_temp_dir(
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "xlsx" | "xls" | "xlsb" | "ods" => {
-            // 磁盘 Excel 文件默认走流式直灌引擎（零整文件 clone、零全表 RawCell 矩阵内存膨胀）
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" | "et" | "ett" => {
+            // 先读取前 512 字节嗅探魔数：
+            // - ZIP (PK) 或 OLE2 (D0 CF 11 E0) -> 走流式 Excel/WPS 直灌引擎（支持新版 OOXML .et / 兼容 BIFF8 .et / 加密 .et）
+            // - 政企/OA/银行导出的伪装 HTML 表格或文本 .xls/.et -> 自动无感切入 HTML 表格或分隔文本解析器
+            let mut head = [0u8; 512];
+            let head_len = fs::File::open(path)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            let probe = &head[..head_len];
+            if head_len > 0 && !is_zip_header(probe) && !is_ole_compound_header(probe) {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("读取表格文件失败：{}", path.display()))?;
+                if looks_like_html_table(&bytes) {
+                    let sheet = parse_html_table_bytes(
+                        Some(path.to_path_buf()),
+                        &file_name,
+                        &stem,
+                        &ext,
+                        &bytes,
+                    )?;
+                    return Ok(vec![DiscoveredImportSource::ParsedGrid(sheet)]);
+                }
+                if let Ok(sheet) = parse_delimited_bytes(
+                    Some(path.to_path_buf()),
+                    &file_name,
+                    &stem,
+                    &ext,
+                    &bytes,
+                ) {
+                    return Ok(vec![DiscoveredImportSource::ParsedGrid(sheet)]);
+                }
+            }
             Ok(vec![DiscoveredImportSource::StreamedExcelFile(
                 PendingExcelFile {
                     source_path: path.to_path_buf(),
@@ -624,8 +668,18 @@ fn discover_zip_sources(
         }
 
         match ext.as_str() {
-            "xlsx" | "xls" | "xlsb" | "ods" => {
-                if let Ok(mut items) = parse_excel_bytes(
+            "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" | "et" | "ett" => {
+                if !is_zip_header(&buf) && !is_ole_compound_header(&buf) && looks_like_html_table(&buf) {
+                    if let Ok(sheet) = parse_html_table_bytes(
+                        None,
+                        &format!("{} / {}", zip_name, base_name),
+                        &stem,
+                        &ext,
+                        &buf,
+                    ) {
+                        out.push(DiscoveredImportSource::ParsedGrid(sheet));
+                    }
+                } else if let Ok(mut items) = parse_excel_bytes(
                     None,
                     &format!("{} / {}", zip_name, base_name),
                     &stem,
@@ -657,8 +711,156 @@ fn discover_zip_sources(
     Ok(out)
 }
 
+fn is_zip_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0x50
+        && bytes[1] == 0x4B
+        && matches!(bytes[2], 0x03 | 0x05 | 0x07)
+        && matches!(bytes[3], 0x04 | 0x06 | 0x08)
+}
+
 fn is_ole_compound_header(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[0..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+}
+
+/// 检查 OLE2/CFB 复合文档字节流中是否包含指定名称的 UTF-16LE 目录流（如 `EncryptionInfo` / `ETWorkbook` / `Workbook`）
+fn ole_bytes_contain_utf16le_name(bytes: &[u8], ascii_name: &str) -> bool {
+    if !is_ole_compound_header(bytes) || ascii_name.is_empty() {
+        return false;
+    }
+    let mut needle = Vec::with_capacity(ascii_name.len() * 2 + 2);
+    for b in ascii_name.bytes() {
+        needle.push(b);
+        needle.push(0);
+    }
+    needle.push(0);
+    needle.push(0);
+    bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+/// 区分「真正需要口令解密的加密工作簿」与「金山旧版私有二进制 .et」：避免把未加密旧版 .et 误报成密码锁定文件
+fn diagnose_failed_ole_spreadsheet(ext: &str, file_name: &str, raw_bytes: &[u8], open_err: &str) -> Result<bool> {
+    let err_lower = open_err.to_ascii_lowercase();
+    let has_office_crypto = ole_bytes_contain_utf16le_name(raw_bytes, "EncryptionInfo")
+        || ole_bytes_contain_utf16le_name(raw_bytes, "EncryptedPackage")
+        || err_lower.contains("encrypt")
+        || err_lower.contains("password");
+    if has_office_crypto {
+        return Ok(true);
+    }
+    if matches!(ext, "et" | "ett") && is_ole_compound_header(raw_bytes) {
+        let has_std_workbook = ole_bytes_contain_utf16le_name(raw_bytes, "Workbook")
+            || ole_bytes_contain_utf16le_name(raw_bytes, "Book");
+        let has_wps_proprietary = ole_bytes_contain_utf16le_name(raw_bytes, "ETWorkbook")
+            || ole_bytes_contain_utf16le_name(raw_bytes, "ETExtData");
+        if has_wps_proprietary || !has_std_workbook {
+            bail!(
+                "「{}」为金山旧版私有二进制 .et 格式（不含标准 OOXML/BIFF8 工作簿流）。请用 WPS 表格打开后「另存为 .xlsx」再导入（新版 WPS OOXML/BIFF8 兼容 .et 与加密 .et 已支持直接离线导入）。",
+                file_name
+            );
+        }
+    }
+    Ok(is_ole_compound_header(raw_bytes))
+}
+
+fn looks_like_html_table(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(4096);
+    let (decoded, _) = decode_chinese_friendly_bytes(&bytes[..sample_len]);
+    let lower = decoded.to_ascii_lowercase();
+    (lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<table"))
+        && lower.contains("<tr")
+}
+
+fn decode_html_entities(s: &str) -> String {
+    let mut out = s
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    // 解码常见十进制字符引用 &#12345;
+    while let Some(pos) = out.find("&#") {
+        let rest = &out[pos + 2..];
+        let Some(semi) = rest.find(';') else {
+            break;
+        };
+        let code_str = &rest[..semi];
+        let parsed = if let Some(hex) = code_str.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else {
+            code_str.parse::<u32>().ok().and_then(char::from_u32)
+        };
+        if let Some(ch) = parsed {
+            let mut replacement = String::new();
+            replacement.push(ch);
+            out.replace_range(pos..pos + 2 + semi + 1, &replacement);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_html_tags(fragment: &str) -> String {
+    let mut text = String::with_capacity(fragment.len());
+    let mut in_tag = false;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 解析国内 OA / ERP / 财务系统常导出为 `.xls` / `.et` 后缀的 HTML `<table>` 伪装表格
+fn parse_html_table_bytes(
+    source_path: Option<PathBuf>,
+    file_name: &str,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<ParsedRawSheet> {
+    static RE_TR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").unwrap());
+    static RE_CELL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>").unwrap());
+
+    let (decoded, enc_note) = decode_chinese_friendly_bytes(bytes);
+    let mut rows: Vec<Vec<RawCell>> = Vec::new();
+    for tr in RE_TR.captures_iter(&decoded) {
+        let body = tr.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut cells = Vec::new();
+        for cell in RE_CELL.captures_iter(body) {
+            let clean = strip_html_tags(cell.get(1).map(|m| m.as_str()).unwrap_or(""));
+            if clean.is_empty() {
+                cells.push(RawCell::Empty);
+            } else {
+                cells.push(RawCell::Text(clean));
+            }
+        }
+        if !cells.is_empty() && !cells.iter().all(RawCell::is_empty) {
+            rows.push(cells);
+        }
+    }
+    if rows.is_empty() {
+        bail!("文件「{}」未解析出有效 HTML 表格行", file_name);
+    }
+    Ok(ParsedRawSheet {
+        source_path,
+        source_file_name: file_name.to_string(),
+        source_format: format!("{} (HTML表)", ext.to_ascii_uppercase()),
+        sheet_name: None,
+        encoding_note: format!("HTML 伪装表格自动识别 · {}", enc_note),
+        rows,
+        suggested_table_name: sanitize_table_name(stem),
+    })
 }
 
 fn parse_excel_bytes(
@@ -670,20 +872,22 @@ fn parse_excel_bytes(
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
 ) -> Result<Vec<DiscoveredImportSource>> {
-    let mut encoding_note = format!("纯 Rust 解析 {}", ext.to_ascii_uppercase());
+    let mut encoding_note = if matches!(ext, "et" | "ett") {
+        "WPS 表格 (.et) · 纯 Rust 直读".to_string()
+    } else {
+        format!("纯 Rust 解析 {}", ext.to_ascii_uppercase())
+    };
 
     let workbook_res =
         open_workbook_auto_from_rs(Cursor::new(std::borrow::Cow::Borrowed(raw_bytes.as_slice())));
     let mut workbook = match workbook_res {
         Ok(wb) => wb,
         Err(open_err) => {
-            // 若直接打开失败，尝试纯内存解密（加密 .xlsx / .xls 均为 OLE 复合文档头）
-            let looks_encrypted = is_ole_compound_header(&raw_bytes)
-                || format!("{}", open_err).to_ascii_lowercase().contains("encrypt")
-                || format!("{}", open_err).to_ascii_lowercase().contains("password");
+            let err_str = format!("{}", open_err);
+            let looks_encrypted = diagnose_failed_ole_spreadsheet(ext, file_name, &raw_bytes, &err_str)?;
 
             if !looks_encrypted {
-                return Err(anyhow!("解析 Excel「{}」失败：{}", file_name, open_err));
+                return Err(anyhow!("解析表格「{}」失败：{}", file_name, open_err));
             }
 
             let mut candidate_pwds: Vec<(&str, bool)> = Vec::new();
@@ -1226,7 +1430,11 @@ pub fn stage_streamed_excel_file_into_duck(
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
 ) -> Result<(Vec<(StagedImportTable, StreamedExcelDescriptor)>, Option<LockedImportFile>)> {
-    let mut encoding_note = format!("流式直灌 {}", pending.ext.to_ascii_uppercase());
+    let mut encoding_note = if matches!(pending.ext.as_str(), "et" | "ett") {
+        "WPS 表格 (.et) · 流式直灌".to_string()
+    } else {
+        format!("流式直灌 {}", pending.ext.to_ascii_uppercase())
+    };
     let mut used_password: Option<String> = None;
 
     // 路径 1：直接文件句柄打开（0 全文件字节拷贝）
@@ -1277,15 +1485,19 @@ pub fn stage_streamed_excel_file_into_duck(
             return Ok((staged_pairs, None));
         }
         Err(open_err) => {
-            // 路径 2：检查是否为加密 OLE 复合文档，按需读取并走纯内存解密
+            // 路径 2：区分加密工作簿与旧版金山私有二进制 .et，避免误弹密码框
             let raw_bytes = fs::read(&pending.source_path)
                 .with_context(|| format!("读取表格文件失败：{}", pending.source_path.display()))?;
-            let looks_encrypted = is_ole_compound_header(&raw_bytes)
-                || format!("{}", open_err).to_ascii_lowercase().contains("encrypt")
-                || format!("{}", open_err).to_ascii_lowercase().contains("password");
+            let err_str = format!("{}", open_err);
+            let looks_encrypted = diagnose_failed_ole_spreadsheet(
+                &pending.ext,
+                &pending.source_file_name,
+                &raw_bytes,
+                &err_str,
+            )?;
             if !looks_encrypted {
                 return Err(anyhow!(
-                    "解析 Excel「{}」失败：{}",
+                    "解析表格「{}」失败：{}",
                     pending.source_file_name,
                     open_err
                 ));
@@ -2259,5 +2471,76 @@ mod tests {
         assert_eq!(staged.columns[3].data_type, "DOUBLE");
         assert_eq!(staged.columns[4].data_type, "DATE");
         assert!(staged.has_secret_columns);
+    }
+
+    #[test]
+    fn wps_et_ooxml_html_disguised_and_legacy_ole_diagnostics() {
+        assert!(is_supported_tabular_path(Path::new("季度台账.et")));
+        assert!(is_supported_tabular_path(Path::new("模板.ett")));
+        assert!(is_supported_tabular_path(Path::new("宏表.xlsm")));
+
+        // 1. 新版 WPS OOXML 容器 .et：用 rust_xlsxwriter 生成真实 OOXML 工作簿并命名为 .et，验证原生流式直读
+        let tmp_dir = std::env::temp_dir().join(format!("aurry_et_test_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let et_path = tmp_dir.join("政务补贴台账.et");
+        {
+            let mut wb = rust_xlsxwriter::Workbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("补贴明细").unwrap();
+            ws.write_string(0, 0, "姓名").unwrap();
+            ws.write_string(0, 1, "实发金额").unwrap();
+            ws.write_string(1, 0, "王建国").unwrap();
+            ws.write_number(1, 1, 8600.5).unwrap();
+            wb.save(&et_path).unwrap();
+        }
+        let sources = discover_file_sources(&et_path, &[], None).unwrap();
+        assert_eq!(sources.len(), 1);
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        match &sources[0] {
+            DiscoveredImportSource::StreamedExcelFile(pending) => {
+                let (pairs, locked) =
+                    stage_streamed_excel_file_into_duck(&conn, pending, &[], None).unwrap();
+                assert!(locked.is_none());
+                assert_eq!(pairs.len(), 1);
+                assert_eq!(pairs[0].0.row_count, 1);
+                assert_eq!(pairs[0].0.columns[0].name, "姓名");
+                assert!(pairs[0].0.encoding_note.contains("WPS 表格 (.et)"));
+            }
+            _ => panic!("OOXML .et 应进入流式 Excel/WPS 解析路径"),
+        }
+
+        // 2. 国内 OA/ERP 常见伪装 HTML 表格 .et（GB18030 编码）自动识别导入
+        let html_et = tmp_dir.join("财务导出.et");
+        let html_str = "<html><body><table><tr><th>部门</th><th>报销金额</th></tr><tr><td>财务处</td><td>12500.00</td></tr></table></body></html>";
+        let (gbk_html, _, _) = encoding_rs::GB18030.encode(html_str);
+        fs::write(&html_et, &gbk_html).unwrap();
+        let html_sources = discover_file_sources(&html_et, &[], None).unwrap();
+        assert_eq!(html_sources.len(), 1);
+        match &html_sources[0] {
+            DiscoveredImportSource::ParsedGrid(sheet) => {
+                assert_eq!(sheet.rows.len(), 2);
+                assert_eq!(sheet.rows[1][0].as_display_string(), "财务处");
+                assert_eq!(sheet.rows[1][1].as_display_string(), "12500.00");
+            }
+            _ => panic!("HTML 伪装 .et 应自动解析为 ParsedGrid"),
+        }
+
+        // 3. 金山旧版私有二进制 OLE2 .et（含 ETWorkbook 流且无 EncryptionInfo）应给出明确中文指引而非误判加密
+        let mut fake_legacy_et = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        fake_legacy_et.extend_from_slice(&[0u8; 64]);
+        for b in b"ETWorkbook" {
+            fake_legacy_et.push(*b);
+            fake_legacy_et.push(0);
+        }
+        fake_legacy_et.extend_from_slice(&[0u8; 16]);
+        let diag = diagnose_failed_ole_spreadsheet("et", "旧版表格.et", &fake_legacy_et, "not a xls");
+        let err_msg = format!("{}", diag.unwrap_err());
+        assert!(
+            err_msg.contains("金山旧版私有二进制 .et") && err_msg.contains("另存为 .xlsx"),
+            "旧版私有 .et 诊断文案应清晰准确: {}",
+            err_msg
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

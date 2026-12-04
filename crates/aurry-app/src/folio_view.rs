@@ -1983,7 +1983,7 @@ impl AurryWorkspace {
                                         "entry-import-files",
                                         IconName::ArrowDownToLine,
                                         "导入表格",
-                                        "Excel / CSV / Parquet",
+                                        "Excel / WPS .et / CSV",
                                         true,
                                         pal,
                                         ts,

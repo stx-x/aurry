@@ -16,8 +16,9 @@ use gpui_kit::*;
 
 use crate::agent_view::{
     AgentArtifact, AgentExecutionStep, AgentRightTab, AgentTurnRecord, ArtifactChartMode,
-    build_turn_repro_script, format_table_tsv, render_airlock_diff_view, render_editorial_markdown,
+    build_turn_repro_script, format_table_tsv, render_editorial_markdown,
 };
+use crate::airlock_diff_view::render_airlock_diff_view;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{
     mono_font_family, render_precision_search_box, resolve_editor_font_family,

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::python_sandbox::SANDBOX_SAFE_STDLIB_SHIMS_PY;
-use crate::sql_guard::classify_sql_ast;
+use crate::sql_guard::{classify_sql_ast, propagate_secret_taint_to_columns};
 
 /// 由内嵌 RustPython 附带的 Ruff Python 3.13 解析器产出的实时语法诊断条目（零额外依赖，亚毫秒执行）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,11 +184,36 @@ impl BridgeRuntimeState {
         });
     }
 
-    /// 统一并发宪章：完全无锁取得只读连接池与敏感度表，直走独立 `agent_conn`（0 阻塞 UI 与 Actor）
+    /// 统一并发宪章：完全无锁取得只读连接池与敏感度表，直走独立 `agent_conn`（0 阻塞 UI 与 Actor），
+    /// 并经 SQL AST 污点传播防止别名/切片/算术表达式绕过涉密标记。
     fn query_readonly_lockfree(&self, sql: &str, max_rows: u64) -> Result<aurry_proto::SheetPage> {
         let read_pool = self.kernel.read_pool();
         let col_sens = self.kernel.column_highest_sensitivities();
-        read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_sens)
+        let mut page = read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_sens)?;
+        let (known_secrets, explicit_non_secrets) =
+            self.kernel.known_secret_and_public_override_columns();
+        propagate_secret_taint_to_columns(
+            sql,
+            &known_secrets,
+            &explicit_non_secrets,
+            &mut page.columns,
+        );
+        Ok(page)
+    }
+
+    fn record_tainted_value(&mut self, col_name: &str, raw: &str) {
+        if self.discovered_entities.len() >= 4_000 {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL") || trimmed == "—" {
+            return;
+        }
+        let clipped: String = trimmed.chars().take(256).collect();
+        if self.discovered_seen.insert(clipped.clone()) {
+            self.discovered_entities
+                .push((col_name.to_string(), clipped));
+        }
     }
 
     fn absorb_secret_page(&mut self, page: &aurry_proto::SheetPage) {
@@ -196,30 +221,57 @@ impl BridgeRuntimeState {
         for (ci, col) in page.columns.iter().enumerate() {
             if col.sensitivity == SensitivityLevel::Secret {
                 self.tainted_secret_cols.insert(col.name.clone());
-                secret_indices.push((ci, infer_secret_category(&col.name)));
+                secret_indices.push((ci, col.name.clone()));
             }
         }
-        if secret_indices.is_empty() || self.cfg.posture != SecurityPosture::PublicAirlock {
+        if self.cfg.posture != SecurityPosture::PublicAirlock {
             return;
         }
-        // 在本地数据面运行期间，将本次读出的去重涉密实体登记到出境词典（上限 480 条防内存膨胀）
-        for row in page.rows.iter().take(400) {
-            if self.discovered_entities.len() >= 480 {
-                break;
-            }
-            for &(ci, cat) in &secret_indices {
-                if let Some(Some(raw)) = row.get(ci) {
-                    let trimmed = raw.trim();
-                    if trimmed.chars().count() >= 2
-                        && !trimmed
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || b == b'X' || b == b'x')
-                    {
-                        let clipped: String = trimmed.chars().take(48).collect();
-                        if self.discovered_seen.insert(clipped.clone()) {
-                            self.discovered_entities.push((cat.to_string(), clipped));
+        // 识别 DuckDB `SUMMARIZE` 结果行：若某行描述涉密列，捕获其 min/max/avg/q25/q50/q75 防止泄露
+        if page
+            .columns
+            .first()
+            .is_some_and(|c| c.name.eq_ignore_ascii_case("column_name"))
+            && page
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("min"))
+        {
+            let (known_secrets, explicit_non_secrets) =
+                self.kernel.known_secret_and_public_override_columns();
+            for row in &page.rows {
+                if let Some(Some(col_nm)) = row.first() {
+                    let lower = col_nm.trim().to_ascii_lowercase();
+                    let is_sec = known_secrets.contains(&lower)
+                        || (!explicit_non_secrets.contains(&lower)
+                            && aurry_storage::cn_format::classify_column_sensitivity(col_nm, &[])
+                                == SensitivityLevel::Secret);
+                    if is_sec {
+                        self.tainted_secret_cols.insert(col_nm.trim().to_string());
+                        for (ci, col) in page.columns.iter().enumerate() {
+                            if matches!(
+                                col.name.to_ascii_lowercase().as_str(),
+                                "min" | "max" | "avg" | "std" | "q25" | "q50" | "q75"
+                            ) && let Some(Some(val)) = row.get(ci)
+                            {
+                                self.record_tainted_value(col_nm, val);
+                            }
                         }
                     }
+                }
+            }
+        }
+        if secret_indices.is_empty() {
+            return;
+        }
+        // 捕获本次读出的全部涉密单元真值（含数字、短码、邮箱、长文本，供 Python 出口空气锁全量清洗）
+        for row in &page.rows {
+            if self.discovered_entities.len() >= 4_000 {
+                break;
+            }
+            for (ci, col_nm) in &secret_indices {
+                if let Some(Some(raw)) = row.get(*ci) {
+                    self.record_tainted_value(col_nm, raw);
                 }
             }
         }
@@ -441,7 +493,15 @@ impl BridgeRuntimeState {
                             verdict.summary_cn.clone(),
                             true,
                         );
-                        if let Some(page) = page_opt {
+                        if let Some(mut page) = page_opt {
+                            let (known_secrets, explicit_non_secrets) =
+                                self.kernel.known_secret_and_public_override_columns();
+                            propagate_secret_taint_to_columns(
+                                query,
+                                &known_secrets,
+                                &explicit_non_secrets,
+                                &mut page.columns,
+                            );
                             self.absorb_secret_page(&page);
                             return Ok(page_to_bridge_json(&page, limit));
                         }
@@ -515,33 +575,23 @@ impl BridgeRuntimeState {
                     }
                 }
                 let total_rows = rows.len() as u64;
-                // 若存在污点列且处于公网模式，按列采集实体进出境词典
+                // 若存在污点列且处于公网模式，全量捕获涉密列真值供 Python 出口空气锁清洗
                 if self.cfg.posture == SecurityPosture::PublicAirlock
                     && !self.tainted_secret_cols.is_empty()
                 {
-                    let sec_cols: Vec<(usize, &'static str)> = headers
+                    let sec_cols: Vec<(usize, String)> = headers
                         .iter()
                         .enumerate()
                         .filter(|(_, h)| self.tainted_secret_cols.contains(h.as_str()))
-                        .map(|(i, h)| (i, infer_secret_category(h)))
+                        .map(|(i, h)| (i, h.clone()))
                         .collect();
-                    for r in rows.iter().take(400) {
-                        if self.discovered_entities.len() >= 480 {
+                    for r in &rows {
+                        if self.discovered_entities.len() >= 4_000 {
                             break;
                         }
-                        for &(ci, cat) in &sec_cols {
-                            if let Some(raw) = r.get(ci) {
-                                let t = raw.trim();
-                                if t.chars().count() >= 2
-                                    && !t
-                                        .bytes()
-                                        .all(|b| b.is_ascii_digit() || b == b'X' || b == b'x')
-                                {
-                                    let clipped: String = t.chars().take(48).collect();
-                                    if self.discovered_seen.insert(clipped.clone()) {
-                                        self.discovered_entities.push((cat.to_string(), clipped));
-                                    }
-                                }
+                        for (ci, col_nm) in &sec_cols {
+                            if let Some(raw) = r.get(*ci) {
+                                self.record_tainted_value(col_nm, raw);
                             }
                         }
                     }
@@ -614,19 +664,20 @@ impl BridgeRuntimeState {
                 if prof.sensitivity == SensitivityLevel::Secret {
                     self.tainted_secret_cols.insert(prof.column_name.clone());
                     if self.cfg.posture == SecurityPosture::PublicAirlock {
-                        let cat = infer_secret_category(&prof.column_name);
+                        let col_nm = prof.column_name.clone();
                         for b in &prof.buckets {
-                            let t = b.label.trim();
-                            if t.chars().count() >= 2
-                                && !t
-                                    .bytes()
-                                    .all(|c| c.is_ascii_digit() || c == b'X' || c == b'x')
-                            {
-                                let clipped: String = t.chars().take(48).collect();
-                                if self.discovered_seen.insert(clipped.clone()) {
-                                    self.discovered_entities.push((cat.to_string(), clipped));
-                                }
+                            self.record_tainted_value(&col_nm, &b.label);
+                        }
+                        if let Some(ref num) = prof.numeric {
+                            for v in [num.min, num.p25, num.median, num.mean, num.p75, num.max, num.sum] {
+                                self.record_tainted_value(&col_nm, &format!("{:.2}", v));
+                                self.record_tainted_value(&col_nm, &format!("{}", v));
                             }
+                        }
+                        if let Some(ref tp) = prof.temporal {
+                            self.record_tainted_value(&col_nm, &tp.min_val);
+                            self.record_tainted_value(&col_nm, &tp.max_val);
+                            self.record_tainted_value(&col_nm, &tp.peak_label);
                         }
                     }
                 }
@@ -2158,26 +2209,6 @@ fn page_to_bridge_json(page: &aurry_proto::SheetPage, limit: u64) -> Value {
         "columns": cols,
         "has_secret": has_secret,
     })
-}
-
-fn infer_secret_category(col_name: &str) -> &'static str {
-    let lower = col_name.to_ascii_lowercase();
-    if col_name.contains("姓名")
-        || col_name.contains("联系人")
-        || col_name.contains("法人")
-        || col_name.contains("户主")
-        || col_name.contains("收款人")
-        || lower.contains("name")
-    {
-        "人名"
-    } else if col_name.contains("地址") || col_name.contains("住址") || lower.contains("addr") {
-        "住址"
-    } else if col_name.contains("单位") || col_name.contains("公司") || col_name.contains("企业")
-    {
-        "单位"
-    } else {
-        "涉密"
-    }
 }
 
 fn format_py_err(vm: &vm::VirtualMachine, exc: vm::builtins::PyBaseExceptionRef) -> anyhow::Error {

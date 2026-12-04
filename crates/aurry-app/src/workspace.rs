@@ -206,6 +206,7 @@ pub struct AurryWorkspace {
     pub(crate) asset_radar_search_input: Entity<InputState>,
     pub(crate) airlock_sim_input: Entity<TextareaState>,
     pub(crate) airlock_sim_entities: Vec<(String, String)>,
+    pub(crate) airlock_sim_cache: Mutex<Option<(String, AirlockDiffReport, bool)>>,
     pub(crate) selected_audit_log_id: Option<i64>,
     pub(crate) session_airlock_diffs: Vec<(String, AirlockDiffReport)>,
     pub(crate) ui_font_slider: Entity<SliderState>,
@@ -283,6 +284,7 @@ pub struct AurryWorkspace {
 
     /// 统一并发宪章 · 结构化 GPUI Task 槽位（全部瞬态异步任务均收口至 `LatestTask`，零孤儿任务泄露）
     pub(crate) action_slot: LatestTask,
+    pub(crate) import_slot: LatestTask,
     pub(crate) view_accel_slot: LatestTask,
     pub(crate) sheet_tile_slot: LatestTask,
     pub(crate) profile_slot: LatestTask,
@@ -1145,6 +1147,7 @@ impl AurryWorkspace {
             asset_radar_search_input,
             airlock_sim_input,
             airlock_sim_entities: Vec::new(),
+            airlock_sim_cache: Mutex::new(None),
             selected_audit_log_id: None,
             session_airlock_diffs: Vec::new(),
             ui_font_slider,
@@ -1209,6 +1212,7 @@ impl AurryWorkspace {
             status_toast,
             toast_slot: LatestTask::new(),
             action_slot: LatestTask::new(),
+            import_slot: LatestTask::new(),
             view_accel_slot: LatestTask::new(),
             sheet_tile_slot: LatestTask::new(),
             profile_slot: LatestTask::new(),
@@ -1307,6 +1311,7 @@ impl AurryWorkspace {
                     self.kernel.interrupt_agent();
                     self.kernel.interrupt_ui();
                     self.action_slot.cancel();
+                    self.import_slot.cancel();
                 }
                 HeavyOpKind::Python => {
                     if let Some(ref flag) = self.python_cancel_flag {
@@ -1442,13 +1447,24 @@ impl AurryWorkspace {
         msg: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.show_toast_for(msg, Duration::from_millis(2400), cx);
+    }
+
+    pub(crate) fn show_error_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.show_toast_for(msg, Duration::from_millis(4800), cx);
+    }
+
+    fn show_toast_for(
+        &mut self,
+        msg: impl Into<String>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
         let gen_id = self.toast_slot.begin().generation;
         self.status_toast = Some(msg.into());
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2400))
-                .await;
+            cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |this, cx| {
                 if this.toast_slot.is_current(gen_id) {
                     this.toast_slot.finish(gen_id);
@@ -2738,7 +2754,7 @@ impl AurryWorkspace {
                         div()
                             .text_size(ts.caption)
                             .text_color(pal.accent)
-                            .child("支持 Excel (.xlsx/.xls) · CSV/TSV · Parquet · JSON · ZIP · .duckdb 或整文件夹"),
+                            .child("支持 Excel (.xlsx/.xls/.xlsm) · WPS (.et) · CSV/TSV · Parquet · JSON · ZIP · .duckdb 或整文件夹"),
                     ),
             )
     }

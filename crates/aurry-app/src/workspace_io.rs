@@ -185,22 +185,58 @@ impl AurryWorkspace {
         }));
     }
 
-    /// M3：唤起系统原生异步文件/目录选择器导入表格文件（零 rfd 崩溃风险）
+    /// M3：唤起系统原生异步文件选择器导入表格文件（Windows 严禁同时置 `directories=true` 触发 FOS_PICKFOLDERS 隐藏全部文件）
     pub(crate) fn pick_and_import_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let allow_mixed_dirs = cx.can_select_mixed_files_and_dirs();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: true,
+            directories: allow_mixed_dirs,
             multiple: true,
-            prompt: Some("选择要导入的 Excel / CSV / Parquet / JSON / ZIP 或文件夹".into()),
+            prompt: Some(
+                if allow_mixed_dirs {
+                    "选择要导入的 Excel / WPS (.et) / CSV / Parquet / JSON / ZIP 或文件夹"
+                } else {
+                    "选择要导入的 Excel / WPS (.et) / CSV / Parquet / JSON / ZIP 文件"
+                }
+                .into(),
+            ),
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && !paths.is_empty()
-            {
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) if !paths.is_empty() => {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.stage_selected_import_paths(paths, window, cx);
                 });
             }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.show_error_toast(format!("打开文件选择器失败：{}", err), cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// Windows 专用整文件夹批量导入选择器（补充 Windows 无法同时混选文件与目录的系统限制）
+    pub(crate) fn pick_and_import_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("选择包含表格数据的文件夹（自动递归扫描导入）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.stage_selected_import_paths(paths, window, cx);
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.show_error_toast(format!("打开文件夹选择器失败：{}", err), cx);
+                });
+            }
+            _ => {}
         })
         .detach();
     }
@@ -226,7 +262,7 @@ impl AurryWorkspace {
         );
     }
 
-    /// M3：异步后台解析暂存用户选定或拖入的文件列表（百万级表格不卡 UI）
+    /// M3：异步后台解析暂存用户选定或拖入的文件列表（独立 `import_slot` 保护，绝不被其他 UI 动作误取消导致无法进入导入页）
     pub(crate) fn stage_selected_import_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -236,13 +272,18 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("正在解析表格文件并做智能体检…", cx);
         let op_id = self.begin_heavy_op("正在解析导入文件…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        let gen_id = self.import_slot.begin().generation;
+        let task = cx.spawn_in(window, async move |this, cx| {
             let res = kernel
                 .dispatch_and_snapshot(WorkbenchAction::StageImportFiles { paths }, "用户")
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
                 this.end_heavy_op(op_id, cx);
+                if !this.import_slot.is_current(gen_id) {
+                    return;
+                }
+                this.import_slot.finish(gen_id);
                 match res {
                     Ok((snap, _pool)) => {
                         let table_cnt = snap
@@ -266,6 +307,10 @@ impl AurryWorkspace {
                         this.export_popover_open = false;
                         this.folio_export_popover_open = false;
                         this.import_schema_popover_open = false;
+                        this.agent_floating_bubble_open = false;
+                        this.sheet_search_open = false;
+                        this.column_spotlight_open = false;
+                        this.close_confirm_open = false;
                         this.sync_import_inputs_from_snapshot(window, cx);
                         if locked_cnt > 0 && table_cnt == 0 {
                             this.show_ephemeral_toast(
@@ -273,7 +318,7 @@ impl AurryWorkspace {
                                 cx,
                             );
                         } else if table_cnt == 1 && locked_cnt == 0 {
-                            this.show_ephemeral_toast("解析完成，可直接核对表名并点击「确认入库」", cx);
+                            this.show_ephemeral_toast("解析完成，可直接核对表名并点击「确认导入」", cx);
                         } else {
                             this.show_ephemeral_toast(
                                 format!("已识别 {} 张待入库数据表", table_cnt),
@@ -283,11 +328,12 @@ impl AurryWorkspace {
                         cx.notify();
                     }
                     Err(err) => {
-                        this.show_ephemeral_toast(format!("导入解析受阻：{}", err), cx);
+                        this.show_error_toast(format!("导入解析受阻：{}", err), cx);
                     }
                 }
             });
-        }));
+        });
+        self.import_slot.attach(gen_id, task);
     }
 
     /// M3：唤起系统原生保存框，通过独立零写锁 `export_conn` 单遍流式导出当前查询/单表结果
@@ -608,8 +654,8 @@ impl AurryWorkspace {
             .filter(|p| p.is_dir() || is_supported_tabular_path(p))
             .collect();
         if importable.is_empty() {
-            self.show_ephemeral_toast(
-                "未识别到支持的格式（支持 Excel / CSV / Parquet / JSON / ZIP / .duckdb）",
+            self.show_error_toast(
+                "未识别到支持的格式（支持 Excel / WPS .et / CSV / Parquet / JSON / ZIP / .duckdb）",
                 cx,
             );
             return;

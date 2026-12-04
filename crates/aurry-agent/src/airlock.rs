@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 use aes::Aes128;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{Result, bail};
-use aurry_proto::{AirlockDiffReport, AirlockTokenMapping, SecurityPosture};
+use aurry_proto::{
+    AirlockDiffReport, AirlockDiffSegment, AirlockTokenMapping, SecurityPosture,
+};
 use aurry_storage::cn_format::{
     cn_id_card_check_char, is_bank_card_luhn, is_cn_id_card, is_cn_phone, is_cn_uscc,
 };
@@ -112,22 +114,88 @@ pub struct AirlockMaskStats {
     pub entity_count: usize,
 }
 
-/// 第二 & 第三道铁闸：零真值出境双向可逆空气锁（NIST FF1 格式保持加密 + Aho-Corasick 实体代号化）
+/// 第二 & 第三道铁闸：零真值出境双向可逆空气锁（NIST FF1 格式保持加密 + 单元边界代号化 + Aho-Corasick 自由文本扫盲）
 pub struct AirlockSession {
     enabled: bool,
     /// 会话临时 128 位 AES 密钥（析构时由 `zeroize` 自动物理覆写清零，绝不落盘）
     key: Zeroizing<[u8; 16]>,
-    /// 实体正向映射：真实敏感文本 -> `⟨人名_01⟩` / `⟨密词_01⟩`
+    /// 全局自由文本正向映射（仅收录安全非短纯数词，供 Aho-Corasick 扫盲）
     entity_fwd: HashMap<String, String>,
-    /// 实体逆向映射：`⟨人名_01⟩` -> 真实敏感文本
+    /// 全量涉密单元正向映射（含数字、单字、长备注、邮箱等任意涉密列真值 -> `⟨密数_01⟩` / `⟨密值_01⟩`）
+    cell_secret_fwd: HashMap<String, String>,
+    /// 全量实体/单元逆向映射：`⟨人名_01⟩` / `⟨密数_01⟩` -> 真实敏感文本（100% 无损还原）
     entity_rev: HashMap<String, String>,
-    /// 实体正向多模式自动机（线性时间扫描）
+    /// 各类别单调递增编号计数器（杜绝跨轮重排与撞号）
+    category_counters: HashMap<String, usize>,
+    /// 实体正向多模式自动机（惰性编译，避免批量注册时 O(N²) 重复建表）
     entity_ac_fwd: Option<AhoCorasick>,
     /// 实体正向对应替换表
     entity_ac_repl: Vec<String>,
-    /// FF1 密文 -> 原文精确反查表（确保含非标准校验位或跨表关联 100% 精确无损还原）
+    /// Aho-Corasick 是否需在下次 `mask_outbound` 前重建
+    ac_dirty: bool,
+    /// FF1 原文 -> 密文映射
     fpe_fwd: HashMap<String, String>,
+    /// FF1 密文 -> 原文精确反查表（兼作幂等防二次加密守卫）
     fpe_rev: HashMap<String, String>,
+}
+
+/// 涉密列值的语义类别推断（供单元边界代号化与 Python 出口清洗复用）
+pub fn infer_secret_category_for_cell(col_name: &str, raw_val: &str) -> &'static str {
+    let lower = col_name.to_ascii_lowercase();
+    if col_name.contains("姓名")
+        || col_name.contains("名字")
+        || col_name.contains("联系人")
+        || col_name.contains("法人")
+        || col_name.contains("户主")
+        || col_name.contains("收款人")
+        || col_name.contains("户名")
+        || lower.contains("name")
+    {
+        "人名"
+    } else if col_name.contains("单位")
+        || col_name.contains("公司")
+        || col_name.contains("企业")
+        || col_name.contains("机构")
+        || col_name.contains("部门")
+    {
+        "单位"
+    } else if col_name.contains("地址") || col_name.contains("住址") || lower.contains("addr") {
+        "住址"
+    } else if raw_val.contains('@') || col_name.contains("邮箱") || lower.contains("mail") {
+        "邮箱"
+    } else if is_numeric_like_cell(raw_val) {
+        "密数"
+    } else {
+        "密值"
+    }
+}
+
+fn is_numeric_like_cell(val: &str) -> bool {
+    let clean = val
+        .trim()
+        .replace([',', '¥', '$', '￥', '%', ' ', '_'], "");
+    if clean.is_empty() {
+        return false;
+    }
+    let body = clean.strip_prefix('-').or_else(|| clean.strip_prefix('+')).unwrap_or(&clean);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// 判断一个涉密值是否适合纳入全局自由文本 Aho-Corasick（防止把 `"1"` / `"100"` 等短纯数误伤普通行数/年份）
+fn is_safe_for_global_ac(clean: &str) -> bool {
+    let chars = clean.chars().count();
+    if chars < 2 || clean.starts_with('⟨') {
+        return false;
+    }
+    // 纯 ASCII 数字或短小数：6 位以下跳过全局自由文本扫盲（但仍由单元边界精确代号化 + Python 词边界清洗 100% 保护）
+    if clean
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-' || b == b',')
+    {
+        let digit_count = clean.bytes().filter(|b| b.is_ascii_digit()).count();
+        return digit_count >= 6;
+    }
+    true
 }
 
 impl AirlockSession {
@@ -143,9 +211,12 @@ impl AirlockSession {
             enabled,
             key,
             entity_fwd: HashMap::new(),
+            cell_secret_fwd: HashMap::new(),
             entity_rev: HashMap::new(),
+            category_counters: HashMap::new(),
             entity_ac_fwd: None,
             entity_ac_repl: Vec::new(),
+            ac_dirty: false,
             fpe_fwd: HashMap::new(),
             fpe_rev: HashMap::new(),
         };
@@ -153,10 +224,6 @@ impl AirlockSession {
         if !enabled {
             return session;
         }
-
-        let mut counters: HashMap<String, usize> = HashMap::new();
-        let mut patterns: Vec<String> = Vec::new();
-        let mut replacements: Vec<String> = Vec::new();
 
         // 1. 优先注册用户显式维护的自定义涉密词（长词优先，防子串抢先命中）
         let mut sorted_terms: Vec<String> = custom_secret_terms
@@ -166,49 +233,85 @@ impl AirlockSession {
             .collect();
         sorted_terms.sort_by_key(|s| std::cmp::Reverse(s.len()));
         for term in sorted_terms {
-            if session.entity_fwd.contains_key(&term) {
-                continue;
-            }
-            let c = counters.entry("密词".to_string()).or_insert(0);
-            *c += 1;
-            let token = format!("⟨密词_{:02}⟩", *c);
-            session.entity_fwd.insert(term.clone(), token.clone());
-            session.entity_rev.insert(token.clone(), term.clone());
-            patterns.push(term);
-            replacements.push(token);
+            session.alloc_entity_token("密词", &term, true);
         }
 
-        // 2. 注册当前库涉密列采样出的去重中文实体（人名 / 单位 / 住址）
+        // 2. 注册当前库涉密列采样出的去重实体
         let mut sorted_entities: Vec<(String, String)> = secret_entities
             .iter()
-            .filter(|(_, v)| v.trim().chars().count() >= 2)
+            .filter(|(_, v)| is_safe_for_global_ac(v.trim()))
             .cloned()
             .collect();
         sorted_entities.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
         for (cat, val) in sorted_entities {
             let clean = val.trim().to_string();
-            if session.entity_fwd.contains_key(&clean) {
+            if is_cn_id_card(&clean)
+                || is_cn_uscc(&clean)
+                || is_cn_phone(&clean)
+                || is_bank_card_luhn(&clean)
+            {
                 continue;
             }
-            let c = counters.entry(cat.clone()).or_insert(0);
-            *c += 1;
-            let token = format!("⟨{}_{:02}⟩", cat, *c);
-            session.entity_fwd.insert(clean.clone(), token.clone());
-            session.entity_rev.insert(token.clone(), clean.clone());
-            patterns.push(clean);
-            replacements.push(token);
+            session.alloc_entity_token(&cat, &clean, true);
         }
 
-        if !patterns.is_empty()
-            && let Ok(ac) = AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&patterns)
-        {
-            session.entity_ac_fwd = Some(ac);
-            session.entity_ac_repl = replacements;
-        }
-
+        session.rebuild_ac_if_dirty();
         session
+    }
+
+    fn alloc_entity_token(&mut self, category: &str, clean: &str, register_in_global_ac: bool) -> String {
+        if let Some(existing) = self.cell_secret_fwd.get(clean) {
+            if register_in_global_ac && !self.entity_fwd.contains_key(clean) {
+                self.entity_fwd.insert(clean.to_string(), existing.clone());
+                self.ac_dirty = true;
+            }
+            return existing.clone();
+        }
+        if let Some(existing) = self.entity_fwd.get(clean) {
+            self.cell_secret_fwd
+                .insert(clean.to_string(), existing.clone());
+            return existing.clone();
+        }
+        let c = self
+            .category_counters
+            .entry(category.to_string())
+            .or_insert(0);
+        *c += 1;
+        let token = format!("⟨{}_{:02}⟩", category, *c);
+        self.cell_secret_fwd.insert(clean.to_string(), token.clone());
+        self.entity_rev.insert(token.clone(), clean.to_string());
+        if register_in_global_ac {
+            self.entity_fwd.insert(clean.to_string(), token.clone());
+            self.ac_dirty = true;
+        }
+        token
+    }
+
+    fn rebuild_ac_if_dirty(&mut self) {
+        if !self.ac_dirty {
+            return;
+        }
+        self.ac_dirty = false;
+        if self.entity_fwd.is_empty() {
+            self.entity_ac_fwd = None;
+            self.entity_ac_repl.clear();
+            return;
+        }
+        let mut pairs: Vec<(String, String)> = self
+            .entity_fwd
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+        let patterns: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+        let replacements: Vec<String> = pairs.into_iter().map(|(_, v)| v).collect();
+        if let Ok(ac) = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)
+        {
+            self.entity_ac_fwd = Some(ac);
+            self.entity_ac_repl = replacements;
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -225,38 +328,25 @@ impl AirlockSession {
         if !self.enabled || custom_secret_terms.is_empty() {
             return;
         }
-        let pairs: Vec<(String, String)> = custom_secret_terms
+        let mut terms: Vec<String> = custom_secret_terms
             .iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(|s| ("密词".to_string(), s))
             .collect();
-        self.register_entities(&pairs);
+        terms.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for t in terms {
+            self.alloc_entity_token("密词", &t, true);
+        }
     }
 
-    /// 运行期动态追加涉密实体（例如 SQL/画像工具新查询出的涉密列真值），自动重建 Aho-Corasick 自动机，确保零真值漏网
+    /// 运行期动态追加涉密实体（例如 SQL/画像工具新查询出的涉密列真值），确保零真值漏网
     pub fn register_entities(&mut self, entities: &[(String, String)]) {
         if !self.enabled || entities.is_empty() {
             return;
         }
-        let mut added = false;
-        let mut counters: HashMap<String, usize> = HashMap::new();
-        for tok in self.entity_fwd.values() {
-            let cat = tok
-                .trim_start_matches('⟨')
-                .split('_')
-                .next()
-                .unwrap_or("涉密")
-                .to_string();
-            *counters.entry(cat).or_insert(0) += 1;
-        }
-
         let mut sorted: Vec<(String, String)> = entities
             .iter()
-            .filter(|(_, v)| {
-                let t = v.trim();
-                t.chars().count() >= 2 && !t.starts_with('⟨')
-            })
+            .filter(|(_, v)| is_safe_for_global_ac(v.trim()))
             .cloned()
             .collect();
         sorted.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
@@ -264,40 +354,100 @@ impl AirlockSession {
         for (cat, val) in sorted {
             let clean = val.trim().to_string();
             // 结构化证件/手机/卡号优先交由 NIST FF1 加密处理，不重复走代号表
-            if is_cn_id_card(&clean) || is_cn_uscc(&clean) || is_cn_phone(&clean) {
-                continue;
-            }
-            if self.entity_fwd.contains_key(&clean) {
-                continue;
-            }
-            let c = counters.entry(cat.clone()).or_insert(0);
-            *c += 1;
-            let token = format!("⟨{}_{:02}⟩", cat, *c);
-            self.entity_fwd.insert(clean.clone(), token.clone());
-            self.entity_rev.insert(token, clean);
-            added = true;
-        }
-
-        if added {
-            let mut pairs: Vec<(String, String)> = self
-                .entity_fwd
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-            let patterns: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
-            let replacements: Vec<String> = pairs.into_iter().map(|(_, v)| v).collect();
-            if let Ok(ac) = AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&patterns)
+            if is_cn_id_card(&clean)
+                || is_cn_uscc(&clean)
+                || is_cn_phone(&clean)
+                || is_bank_card_luhn(&clean)
             {
-                self.entity_ac_fwd = Some(ac);
-                self.entity_ac_repl = replacements;
+                continue;
             }
+            self.alloc_entity_token(&cat, &clean, true);
         }
     }
 
-    /// 导出当前空气锁生效的双向映射对照表（仅内存存活，供沉浸页脱敏对照与沙盘实测展示）
+    /// 单元边界铁闸：对任意标记为 `Secret` 的单元格（无论文本/数字/小数/单字/邮箱/超长备注/证件号）
+    /// 直接在进入 LLM 上下文之前替换为可逆会话代号或 FF1 密文，彻底消除长度截断与数值漏网。
+    pub fn mask_secret_cell(&mut self, col_name: &str, raw_value: &str) -> String {
+        if !self.enabled {
+            return raw_value.to_string();
+        }
+        let clean = raw_value.trim();
+        if clean.is_empty()
+            || clean.eq_ignore_ascii_case("NULL")
+            || clean == "—"
+            || clean.starts_with('⟨')
+        {
+            return raw_value.to_string();
+        }
+        if let Some(masked) = self.try_fpe_encrypt_structured(clean) {
+            return masked;
+        }
+        if self.fpe_rev.contains_key(clean) {
+            return clean.to_string();
+        }
+        let cat = infer_secret_category_for_cell(col_name, clean);
+        let safe_for_ac = is_safe_for_global_ac(clean);
+        self.alloc_entity_token(cat, clean, safe_for_ac)
+    }
+
+    /// Python 本地数据面出口清洗：对触及过涉密列的 `stdout` / `summary_markdown` 做全量脱敏，
+    /// 同时覆盖自由文本实体、结构化证件与词边界精确匹配的涉密数值/短代码。
+    pub fn mask_tainted_python_text(
+        &mut self,
+        text: &str,
+        tainted_values: &[(String, String)],
+    ) -> String {
+        if !self.enabled || text.is_empty() {
+            return text.to_string();
+        }
+        // 先为全部污点值分配确定性会话代号（非短纯数同步入全局 AC）
+        let mut boundary_only: Vec<(String, String)> = Vec::new();
+        for (col_name, raw_val) in tainted_values {
+            let clean = raw_val.trim();
+            if clean.is_empty() || clean.eq_ignore_ascii_case("NULL") || clean == "—" {
+                continue;
+            }
+            let tok = self.mask_secret_cell(col_name, clean);
+            if tok != clean && !self.entity_fwd.contains_key(clean) && !self.fpe_fwd.contains_key(clean) {
+                // 跳过单字符纯数字/标点以免破坏 Markdown 序号（如 `1.`），2 字符及以上的短码/数字一律按词边界替换
+                if clean.chars().count() >= 2 {
+                    boundary_only.push((clean.to_string(), tok));
+                }
+            }
+        }
+        let mut stats = AirlockMaskStats::default();
+        let mut out = self.mask_outbound(text, &mut stats);
+
+        if !boundary_only.is_empty() {
+            boundary_only.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+            boundary_only.dedup_by(|a, b| a.0 == b.0);
+            for (needle, tok) in &boundary_only {
+                out = replace_with_token_boundary(&out, needle, tok);
+            }
+        }
+        out
+    }
+
+    /// 精确清点一段出境文本中实际携带的 FF1 密文与实体代号次数（兼容单元边界预脱敏与流式出境脱敏）
+    pub fn count_masked_tokens_in_text(&self, masked_text: &str) -> AirlockMaskStats {
+        let mut stats = AirlockMaskStats::default();
+        if !self.enabled || masked_text.is_empty() {
+            return stats;
+        }
+        for ct in self.fpe_rev.keys() {
+            let c = masked_text.matches(ct.as_str()).count();
+            stats.fpe_count += c;
+        }
+        if masked_text.contains('⟨') {
+            for tok in self.entity_rev.keys() {
+                let c = masked_text.matches(tok.as_str()).count();
+                stats.entity_count += c;
+            }
+        }
+        stats
+    }
+
+    /// 导出当前空气锁生效的双向映射对照表（含全部 FF1 + 全局实体 + 单元边界涉密数值/短码）
     pub fn snapshot_mappings(&self) -> Vec<AirlockTokenMapping> {
         let mut out = Vec::new();
         for (orig, masked) in &self.fpe_fwd {
@@ -314,32 +464,38 @@ impl AirlockSession {
                 category: category.to_string(),
                 original: orig.clone(),
                 masked: masked.clone(),
-                method: "NIST FF1 格式保持加密".to_string(),
+                method: "NIST FF1".to_string(),
             });
         }
-        for (orig, token) in &self.entity_fwd {
+        for (orig, token) in &self.cell_secret_fwd {
             let category = token
                 .trim_start_matches('⟨')
                 .split('_')
                 .next()
-                .unwrap_or("密词")
+                .unwrap_or("密值")
                 .to_string();
+            let method = if self.entity_fwd.contains_key(orig) {
+                "双向代号".to_string()
+            } else {
+                "单元隔离".to_string()
+            };
             out.push(AirlockTokenMapping {
                 category,
                 original: orig.clone(),
                 masked: token.clone(),
-                method: "Aho-Corasick 代号化".to_string(),
+                method,
             });
         }
         out.sort_by(|a, b| a.category.cmp(&b.category).then(a.masked.cmp(&b.masked)));
         out
     }
 
-    /// 出境加密脱敏：先对结构化证件/手机/卡号做 FF1 格式保持加密，再经 Aho-Corasick 代号化涉密实体
+    /// 出境加密脱敏（幂等）：先对结构化证件/手机/卡号做 FF1 格式保持加密，再经 Aho-Corasick 代号化涉密实体
     pub fn mask_outbound(&mut self, text: &str, stats: &mut AirlockMaskStats) -> String {
         if !self.enabled || text.is_empty() {
             return text.to_string();
         }
+        self.rebuild_ac_if_dirty();
 
         // 阶段一：FF1 结构化敏感码可逆格式保持加密
         let mut after_fpe = String::with_capacity(text.len());
@@ -372,14 +528,14 @@ impl AirlockSession {
         }
     }
 
-    /// 入境精准还原：将大模型返回的 SQL、工具参数或回答中的 FF1 密文与 `⟨人名_01⟩` 代号无损还原为本地真值
+    /// 入境精准还原：将大模型返回的 SQL、工具参数或回答中的 FF1 密文与 `⟨人名_01⟩` / `⟨密数_01⟩` 代号无损还原为本地真值
     pub fn unmask_inbound(&self, text: &str) -> String {
         if !self.enabled || text.is_empty() {
             return text.to_string();
         }
         let mut out = text.to_string();
 
-        // 1. 还原实体代号 `⟨...⟩`
+        // 1. 还原实体/单元代号 `⟨...⟩`
         if !self.entity_rev.is_empty() && out.contains('⟨') {
             for (tok, orig) in &self.entity_rev {
                 if out.contains(tok) {
@@ -400,6 +556,10 @@ impl AirlockSession {
     }
 
     fn try_fpe_encrypt_structured(&mut self, raw: &str) -> Option<String> {
+        // 幂等保护：若已经是本会话 FF1 密文，绝不二次套娃加密
+        if self.fpe_rev.contains_key(raw) {
+            return None;
+        }
         if let Some(existing) = self.fpe_fwd.get(raw) {
             return Some(existing.clone());
         }
@@ -609,6 +769,97 @@ impl Default for StreamingAirlockDecoder {
     }
 }
 
+/// 词边界精确替换（不误伤更长数字/字母串内部子串，供 Python 涉密数值/短码出口清洗使用）
+fn replace_with_token_boundary(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !haystack.contains(needle) {
+        return haystack.to_string();
+    }
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let needle_bytes = needle.as_bytes();
+    let check_left = needle_bytes.first().copied().is_some_and(is_word_byte);
+    let check_right = needle_bytes.last().copied().is_some_and(is_word_byte);
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    let bytes = haystack.as_bytes();
+    while let Some(rel) = haystack[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        let left_ok = !check_left || start == 0 || !is_word_byte(bytes[start - 1]);
+        let right_ok = !check_right || end >= bytes.len() || !is_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            out.push_str(&haystack[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            out.push_str(&haystack[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+/// 线性时间 O(N) 计算文本中的高亮 UTF-8 字节区间（彻底取代每帧 O((N+M)·D) 字符级 Diff）
+pub fn find_highlight_spans(text: &str, needles: &[&str]) -> Vec<(usize, usize)> {
+    if text.is_empty() || needles.is_empty() {
+        return Vec::new();
+    }
+    let mut filtered: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty() && text.contains(s))
+        .collect();
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    filtered.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    filtered.dedup();
+    let Ok(ac) = AhoCorasickBuilder::new()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&filtered)
+    else {
+        return Vec::new();
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for mat in ac.find_iter(text) {
+        let s = mat.start();
+        let e = mat.end();
+        if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+            if let Some(last) = spans.last_mut()
+                && last.1 == s
+            {
+                last.1 = e;
+            } else {
+                spans.push((s, e));
+            }
+        }
+    }
+    spans
+}
+
+/// 为单段对齐的明文/密文生成预计算高亮对照卡（O(N) 一次算出，UI 渲染 0ms）
+pub fn build_diff_segment(
+    source_tag: impl Into<String>,
+    before_text: String,
+    after_text: String,
+    mappings: &[AirlockTokenMapping],
+) -> AirlockDiffSegment {
+    let orig_needles: Vec<&str> = mappings.iter().map(|m| m.original.as_str()).collect();
+    let mask_needles: Vec<&str> = mappings.iter().map(|m| m.masked.as_str()).collect();
+    let before_spans = find_highlight_spans(&before_text, &orig_needles);
+    let after_spans = find_highlight_spans(&after_text, &mask_needles);
+    let hit_count = after_spans.len().max(before_spans.len());
+    AirlockDiffSegment {
+        source_tag: source_tag.into(),
+        before_text,
+        after_text,
+        before_spans,
+        after_spans,
+        hit_count,
+    }
+}
+
 /// 涉密治理中心「实时脱敏沙盘实测引擎」：纯本机内存执行出境加密 + 逐字符流式无损还原验证
 pub fn simulate_airlock_mask(
     sample_text: &str,
@@ -635,6 +886,16 @@ pub fn simulate_airlock_mask(
         .into_iter()
         .filter(|m| sample_text.contains(&m.original) || masked.contains(&m.masked))
         .collect();
+    let segments = if sample_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![build_diff_segment(
+            "沙盘实测样本",
+            sample_text.to_string(),
+            masked.clone(),
+            &mappings,
+        )]
+    };
 
     (
         AirlockDiffReport {
@@ -644,6 +905,7 @@ pub fn simulate_airlock_mask(
             entity_count: stats.entity_count,
             mappings,
             posture,
+            segments,
         },
         roundtrip_ok,
     )

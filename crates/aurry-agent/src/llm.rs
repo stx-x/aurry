@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use aurry_core::{KernelEvent, KernelHandle};
-use aurry_proto::{AirlockDiffReport, LlmConfig, LlmWireFormat, SecurityPosture};
+use aurry_proto::{
+    AirlockDiffReport, AirlockDiffSegment, AirlockTokenMapping, LlmConfig, LlmWireFormat,
+    SecurityPosture,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +15,8 @@ use serde_json::Value;
 pub use crate::llm_probe::{probe_llm_endpoint_and_models, test_llm_connectivity};
 use crate::llm_wire::{build_human_readable_audit_preview, role_tag_cn};
 use crate::airlock::{
-    AirlockMaskStats, AirlockSession, StreamingAirlockDecoder, check_endpoint_network_gate,
+    AirlockMaskStats, AirlockSession, StreamingAirlockDecoder, build_diff_segment,
+    check_endpoint_network_gate,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,24 +158,24 @@ where
         );
     }
 
-    // ── 第二 & 三道铁闸：全量出境消息经 FF1 + Aho-Corasick 零真值加密代号化 ──
-    let mut stats = AirlockMaskStats::default();
+    // ── 第二 & 三道铁闸：全量出境消息经 FF1 + Aho-Corasick 零真值加密代号化（与单元边界预脱敏幂等衔接） ──
+    let mut outbound_stats = AirlockMaskStats::default();
     let masked_msgs: Vec<ChatMessage> = messages
         .iter()
         .map(|m| ChatMessage {
             role: m.role.clone(),
-            content: airlock.mask_outbound(&m.content, &mut stats),
+            content: airlock.mask_outbound(&m.content, &mut outbound_stats),
             reasoning_content: m
                 .reasoning_content
                 .as_ref()
-                .map(|r| airlock.mask_outbound(r, &mut stats)),
+                .map(|r| airlock.mask_outbound(r, &mut outbound_stats)),
             tool_calls: m
                 .tool_calls
                 .iter()
                 .map(|tc| ToolCallItem {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
-                    arguments: airlock.mask_outbound(&tc.arguments, &mut stats),
+                    arguments: airlock.mask_outbound(&tc.arguments, &mut outbound_stats),
                 })
                 .collect(),
             tool_call_id: m.tool_call_id.clone(),
@@ -179,21 +183,53 @@ where
         })
         .collect();
 
-    let (before_preview, after_preview) =
-        build_focused_airlock_diff_pair(messages, &masked_msgs);
-    let (body, _fallback_preview) = adapter.build_payload(config, &masked_msgs, tools);
-    let preview_str = after_preview.clone();
-    let diff_mappings = airlock
+    // 汇总本次实际出境载荷中受保护的全部 FF1 密文与实体代号次数（含单元边界预脱敏）
+    let mut wire_stats = AirlockMaskStats::default();
+    for m in &masked_msgs {
+        let c = airlock.count_masked_tokens_in_text(&m.content);
+        wire_stats.fpe_count += c.fpe_count;
+        wire_stats.entity_count += c.entity_count;
+        for tc in &m.tool_calls {
+            let ct = airlock.count_masked_tokens_in_text(&tc.arguments);
+            wire_stats.fpe_count += ct.fpe_count;
+            wire_stats.entity_count += ct.entity_count;
+        }
+    }
+    let stats = AirlockMaskStats {
+        fpe_count: outbound_stats.fpe_count.max(wire_stats.fpe_count),
+        entity_count: outbound_stats.entity_count.max(wire_stats.entity_count),
+    };
+
+    // 仅在内存中为「脱敏对照」重建本地明文视口（绝不发往网络，绝不写入磁盘审计表）
+    let local_plain_msgs: Vec<ChatMessage> = if airlock.is_enabled() {
+        masked_msgs
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role.clone(),
+                content: airlock.unmask_inbound(&m.content),
+                reasoning_content: None,
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| ToolCallItem {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: airlock.unmask_inbound(&tc.arguments),
+                    })
+                    .collect(),
+                tool_call_id: m.tool_call_id.clone(),
+                name: m.name.clone(),
+            })
+            .collect()
+    } else {
+        messages.to_vec()
+    };
+
+    let diff_mappings: Vec<AirlockTokenMapping> = airlock
         .snapshot_mappings()
         .into_iter()
         .filter(|m| {
-            messages.iter().any(|msg| {
-                msg.content.contains(&m.original)
-                    || msg
-                        .tool_calls
-                        .iter()
-                        .any(|tc| tc.arguments.contains(&m.original))
-            }) || masked_msgs.iter().any(|msg| {
+            masked_msgs.iter().any(|msg| {
                 msg.content.contains(&m.masked)
                     || msg
                         .tool_calls
@@ -202,6 +238,10 @@ where
             })
         })
         .collect();
+    let (before_preview, after_preview, segments) =
+        build_focused_airlock_diff_segments(&local_plain_msgs, &masked_msgs, &diff_mappings);
+    let (body, _fallback_preview) = adapter.build_payload(config, &masked_msgs, tools);
+    let preview_str = after_preview.clone();
     let diff_report = AirlockDiffReport {
         before_preview,
         after_preview,
@@ -209,6 +249,7 @@ where
         entity_count: stats.entity_count,
         mappings: diff_mappings,
         posture,
+        segments,
     };
 
     // ── 第四道铁闸：异步写入 SHA-256 防篡改出境审计链（不阻塞 LLM 请求热路径） ──
@@ -329,38 +370,86 @@ where
     Err(last_err.unwrap_or_else(|| anyhow!("连接模型接口失败")))
 }
 
-pub(crate) fn build_focused_airlock_diff_pair(
+pub(crate) fn build_focused_airlock_diff_segments(
     raw_msgs: &[ChatMessage],
     masked_msgs: &[ChatMessage],
-) -> (String, String) {
-    let mut before_parts = Vec::new();
-    let mut after_parts = Vec::new();
+    mappings: &[AirlockTokenMapping],
+) -> (String, String, Vec<AirlockDiffSegment>) {
+    const MAX_SEGMENTS: usize = 6;
+    const MSG_WINDOW_CHARS: usize = 380;
+    const ARGS_WINDOW_CHARS: usize = 240;
 
+    let mut raw_segments: Vec<(String, String, String)> = Vec::new();
     for (raw_m, mask_m) in raw_msgs.iter().zip(masked_msgs.iter()) {
-        let tag = role_tag_cn(&raw_m.role);
+        let base_tag = match (raw_m.role.as_str(), raw_m.name.as_deref()) {
+            ("tool", Some(tn)) => format!("工具回执 · {}", tn),
+            _ => role_tag_cn(&raw_m.role)
+                .trim_matches(['[', ']'])
+                .to_string(),
+        };
         if raw_m.content != mask_m.content {
-            let (b_win, a_win) = extract_diff_centered_window(&raw_m.content, &mask_m.content, 960);
-            before_parts.push(format!("{} {}", tag, b_win));
-            after_parts.push(format!("{} {}", tag, a_win));
+            let (b_win, a_win) =
+                extract_diff_centered_window(&raw_m.content, &mask_m.content, MSG_WINDOW_CHARS);
+            raw_segments.push((base_tag, b_win, a_win));
         }
         for (raw_tc, mask_tc) in raw_m.tool_calls.iter().zip(mask_m.tool_calls.iter()) {
             if raw_tc.arguments != mask_tc.arguments {
-                let (b_win, a_win) =
-                    extract_diff_centered_window(&raw_tc.arguments, &mask_tc.arguments, 480);
-                before_parts.push(format!("[工具参数·{}] {}", raw_tc.name, b_win));
-                after_parts.push(format!("[工具参数·{}] {}", mask_tc.name, a_win));
+                let (b_win, a_win) = extract_diff_centered_window(
+                    &raw_tc.arguments,
+                    &mask_tc.arguments,
+                    ARGS_WINDOW_CHARS,
+                );
+                raw_segments.push((format!("工具参数 · {}", raw_tc.name), b_win, a_win));
             }
         }
     }
 
-    if before_parts.is_empty() {
-        // 本次调用确实未命中任何涉密/敏感真值，展示最近用户与工具摘要
+    // 仅保留最新 6 段高价值变更窗口，彻底根除多轮长对话下脱敏对照膨胀与渲染卡顿
+    if raw_segments.len() > MAX_SEGMENTS {
+        let drop_n = raw_segments.len() - MAX_SEGMENTS;
+        raw_segments.drain(0..drop_n);
+    }
+
+    if raw_segments.is_empty() {
         let before = build_human_readable_audit_preview(raw_msgs);
         let after = build_human_readable_audit_preview(masked_msgs);
-        (before, after)
+        let segs = if before.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![build_diff_segment(
+                "最近出境摘要",
+                before.clone(),
+                after.clone(),
+                mappings,
+            )]
+        };
+        (before, after, segs)
     } else {
-        (before_parts.join("\n\n"), after_parts.join("\n\n"))
+        let before = raw_segments
+            .iter()
+            .map(|(tag, b, _)| format!("[{}] {}", tag, b))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let after = raw_segments
+            .iter()
+            .map(|(tag, _, a)| format!("[{}] {}", tag, a))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let segs = raw_segments
+            .into_iter()
+            .map(|(tag, b, a)| build_diff_segment(tag, b, a, mappings))
+            .collect();
+        (before, after, segs)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn build_focused_airlock_diff_pair(
+    raw_msgs: &[ChatMessage],
+    masked_msgs: &[ChatMessage],
+) -> (String, String) {
+    let (b, a, _) = build_focused_airlock_diff_segments(raw_msgs, masked_msgs, &[]);
+    (b, a)
 }
 
 fn extract_diff_centered_window(before: &str, after: &str, max_chars: usize) -> (String, String) {

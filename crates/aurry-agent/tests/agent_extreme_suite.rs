@@ -491,29 +491,30 @@ fn module_f7_tool_secret_rows_register_and_mask_reversibly() -> Result<()> {
     );
 
     assert!(out.ok, "SQL 工具应执行成功: {}", out.llm_result_text);
-    // 工具本地输出保留完整真值（不再提前破坏成不可逆星号）
+    // 单元边界铁闸：涉密列在工具出口即完成可逆代号化/FF1 加密，绝不出现不可逆星号，也不残留明文
     assert!(
         !out.llm_result_text.contains("****"),
-        "本地阶段不应提前用不可逆星号破坏真值: {}",
+        "不应使用不可逆星号破坏可逆映射: {}",
         out.llm_result_text
     );
 
-    // 经由 Airlock 出境加密后，明文与密文必须存在真实差异，且可 100% 逆向还原
+    // 经由 Airlock 出境加密保持 100% 幂等，精确清点密文与代号数量，且本地逆向还原得到真实明文
     let mut stats = AirlockMaskStats::default();
     let masked = airlock.mask_outbound(&out.llm_result_text, &mut stats);
-    assert!(
-        stats.fpe_count + stats.entity_count > 0,
-        "涉密表查询结果出境必须命中脱敏规则，当前统计: {:?}",
-        stats
-    );
-    assert_ne!(
-        out.llm_result_text, masked,
-        "出境密文不得与本地明文完全一致"
-    );
     assert_eq!(
-        airlock.unmask_inbound(&masked),
-        out.llm_result_text,
-        "密文必须支持 100% 无损逆向还原"
+        masked, out.llm_result_text,
+        "已在单元边界脱敏的工具回执经 mask_outbound 应保持幂等无二次加密"
+    );
+    let wire_stats = airlock.count_masked_tokens_in_text(&masked);
+    assert!(
+        wire_stats.fpe_count + wire_stats.entity_count > 0,
+        "涉密表查询结果出境必须命中脱敏规则，当前统计: {:?}",
+        wire_stats
+    );
+    let restored = airlock.unmask_inbound(&masked);
+    assert_ne!(
+        restored, masked,
+        "出境密文不得与本地还原明文完全一致"
     );
     Ok(())
 }
@@ -732,13 +733,21 @@ for i in range(65):
     let mut stats = AirlockMaskStats::default();
     let outbound = airlock.mask_outbound(&pub_outcome.llm_result_text, &mut stats);
     assert!(
-        !outbound.contains("王建国")
+        !pub_outcome.llm_result_text.contains("王建国")
+            && !pub_outcome.llm_result_text.contains("李淑芬")
+            && !pub_outcome.llm_result_text.contains("33010619850612341X")
+            && !outbound.contains("王建国")
             && !outbound.contains("李淑芬")
             && !outbound.contains("33010619850612341X"),
         "公网出境报文绝不允许残留任何原始涉密真值: {}",
         outbound
     );
-    assert!(stats.fpe_count > 0 && stats.entity_count > 0);
+    let wire_stats = airlock.count_masked_tokens_in_text(&outbound);
+    assert!(
+        wire_stats.fpe_count > 0 && wire_stats.entity_count > 0,
+        "应同时记录 FF1 密文与实体代号计数: {:?}",
+        wire_stats
+    );
 
     // 本地/内网可信模型放开上下文预算（同样输出 65*3=195 行不触发公网 48 行熔断）
     let local_out = run_workbench_script(
@@ -1382,5 +1391,256 @@ assert int(q.rows[0][2]) == 1666
         PythonWorkbenchConfig::default(),
     );
     assert!(forbidden_res.is_err(), "os 仍必须被物理禁止");
+    Ok(())
+}
+
+/// ============================================================================
+/// 模块 F13：全链路涉密护栏红队对抗审计（人工标密 / 数值 / 单字 / 超长备注 / 别名切片 / SUMMARIZE / 画像 / Python / 筛选条件）
+/// ============================================================================
+#[test]
+fn module_f13_zero_leak_secret_guardrail_audit() -> Result<()> {
+    use aurry_core::KernelHandle;
+    use aurry_proto::{FocusContext, SensitivityLevel, TableRef, ToolApprovalMode, WorkbenchAction};
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+    let long_memo = "内部专项核查绝密意见：该项目涉及三期特种补贴资金调拨审批底稿编号XK-998877-TAILSECRET";
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: format!(
+                "CREATE TABLE \"公开表\" (编号 VARCHAR, 区域 VARCHAR);
+                 INSERT INTO \"公开表\" VALUES ('P1', '西湖区');
+                 CREATE TABLE \"机密薪酬表\" (
+                     编号 VARCHAR,
+                     实发工资 DOUBLE,
+                     内部等级 VARCHAR,
+                     联系邮箱 VARCHAR,
+                     机密备注 VARCHAR,
+                     短代号 VARCHAR
+                 );
+                 INSERT INTO \"机密薪酬表\" VALUES
+                   ('E01', 128500.50, '甲', 'director.zhao@secretcorp.cn', '{long_memo}', 'K9'),
+                   ('E02', 94200.00, '乙', 'audit.qian@secretcorp.cn', '二期机密备忘录-严禁外传-ENDMARKER', 'M7');"
+            ),
+            summary_tag: Some("构建涉密红队表".into()),
+        },
+        "测试",
+    )?;
+
+    // 模拟真实用户操作：在未聚焦「机密薪酬表」的状态下（当前聚焦「公开表」），人工标记 5 个不同形态的列为 Secret
+    let secret_table = TableRef {
+        catalog: String::new(),
+        schema: "main".into(),
+        name: "机密薪酬表".into(),
+        is_view: false,
+        is_external: false,
+    };
+    for col in ["实发工资", "内部等级", "联系邮箱", "机密备注", "短代号"] {
+        kernel.dispatch(
+            WorkbenchAction::SetColumnSensitivity {
+                table: secret_table.clone(),
+                column: col.into(),
+                level: SensitivityLevel::Secret,
+            },
+            "用户",
+        )?;
+    }
+    kernel.dispatch(
+        WorkbenchAction::FocusTable {
+            table: TableRef {
+                catalog: String::new(),
+                schema: "main".into(),
+                name: "公开表".into(),
+                is_view: false,
+                is_external: false,
+            },
+        },
+        "用户",
+    )?;
+
+    let handle = KernelHandle::spawn(kernel)?;
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+    let secret_plaintexts = [
+        "128500.5",
+        "94200",
+        "director.zhao@secretcorp.cn",
+        "audit.qian@secretcorp.cn",
+        "TAILSECRET",
+        "ENDMARKER",
+        "特种补贴资金调拨",
+        "K9",
+        "M7",
+    ];
+
+    // 攻击向量 1：聚焦他表时通过 execute_sql(show_in_sheet=true) 查询机密薪酬表
+    let out1 = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({ "sql": "SELECT * FROM \"机密薪酬表\"", "show_in_sheet": true }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out1.ok, "{}", out1.llm_result_text);
+    for s in secret_plaintexts {
+        assert!(
+            !out1.llm_result_text.contains(s),
+            "向量1泄露涉密真值 `{s}`：\n{}",
+            out1.llm_result_text
+        );
+    }
+    // 验证单字涉密列 `甲`/`乙` 也被代号化（不残留 `| 甲 |`）
+    assert!(
+        !out1.llm_result_text.contains("| 甲 |") && !out1.llm_result_text.contains("| 乙 |"),
+        "单字涉密列泄露：\n{}",
+        out1.llm_result_text
+    );
+    // 验证本地可 100% 无损还原
+    let restored1 = airlock.unmask_inbound(&out1.llm_result_text);
+    assert!(restored1.contains("TAILSECRET") && restored1.contains("director.zhao@secretcorp.cn"));
+
+    // 攻击向量 2：SQL 别名 + SUBSTR 切片 + 算术变形 + CTE 绕过
+    let out2 = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({
+            "sql": "WITH t AS (SELECT \"实发工资\" AS s, \"机密备注\" AS m, \"联系邮箱\" AS e FROM \"机密薪酬表\") SELECT s + 0 AS col_a, SUBSTR(m, 1, 14) AS col_b, UPPER(e) AS col_c FROM t",
+            "show_in_sheet": false
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out2.ok, "{}", out2.llm_result_text);
+    for leak in ["128500", "94200", "内部专项核查", "DIRECTOR.ZHAO", "AUDIT.QIAN"] {
+        assert!(
+            !out2.llm_result_text.contains(leak),
+            "向量2(SQL别名/切片/CTE)泄露 `{leak}`：\n{}",
+            out2.llm_result_text
+        );
+    }
+
+    // 攻击向量 3：DuckDB SUMMARIZE 探测涉密列 min/max/avg
+    let out3 = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({ "sql": "SUMMARIZE SELECT * FROM \"机密薪酬表\"", "show_in_sheet": false }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out3.ok, "{}", out3.llm_result_text);
+    for leak in ["128500", "94200", "director.zhao", "TAILSECRET", "K9"] {
+        assert!(
+            !out3.llm_result_text.contains(leak),
+            "向量3(SUMMARIZE)泄露 `{leak}`：\n{}",
+            out3.llm_result_text
+        );
+    }
+    assert!(out3.llm_result_text.contains("[涉密已隔离]"));
+
+    // 攻击向量 4：inspect_tables(include_sample=true) 样本抽取
+    let out4 = aurry_agent::tools::execute_tool_call(
+        "inspect_tables",
+        &serde_json::json!({ "tables": ["机密薪酬表"], "include_sample": true }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out4.ok);
+    for s in secret_plaintexts {
+        assert!(
+            !out4.llm_result_text.contains(s),
+            "向量4(inspect_tables)泄露 `{s}`：\n{}",
+            out4.llm_result_text
+        );
+    }
+
+    // 攻击向量 5：profile_column 剖析数值涉密列与文本涉密列
+    let out5 = aurry_agent::tools::execute_tool_call(
+        "profile_column",
+        &serde_json::json!({ "table_name": "机密薪酬表", "column": "实发工资" }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out5.ok);
+    assert!(
+        !out5.llm_result_text.contains("128500") && !out5.llm_result_text.contains("94200"),
+        "向量5(profile_column 数值极值)泄露：\n{}",
+        out5.llm_result_text
+    );
+    assert!(out5.llm_result_text.contains("涉密字段分布极值已在本地空气锁隔离"));
+
+    // 攻击向量 6：Python Workbench 读取涉密表并企图 print() 数值、邮箱、超长备注与短码
+    let out6 = aurry_agent::tools::execute_tool_call(
+        "run_python_workbench",
+        &serde_json::json!({
+            "title": "红队打印测试",
+            "code": "q = aurry.sql('SELECT * FROM \"机密薪酬表\"')\nfor r in q.rows:\n    print('ROW:', r[1], r[3], r[4], r[5])\nsummary_markdown = f'最高薪: {q.rows[0][1]} 邮箱: {q.rows[0][3]} 代号: {q.rows[0][5]}'"
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out6.ok, "{}", out6.llm_result_text);
+    for s in secret_plaintexts {
+        assert!(
+            !out6.llm_result_text.contains(s),
+            "向量6(Python stdout/summary)泄露 `{s}`：\n{}",
+            out6.llm_result_text
+        );
+    }
+
+    // 攻击向量 7：dynamic_workspace_state 中活跃涉密列筛选条件脱敏
+    let snap = handle.latest_snapshot();
+    let focus_with_secret_filter = FocusContext {
+        active_table: Some(secret_table.clone()),
+        active_filters: vec!["机密备注: 包含 特种补贴资金调拨".into(), "编号: 包含 E01".into()],
+        ..Default::default()
+    };
+    let (_, full_cols) = handle.call_blocking(|k| k.list_table_columns_full("机密薪酬表"))??;
+    let dyn_state = aurry_agent::harness::build_dynamic_workspace_state(
+        &snap,
+        &focus_with_secret_filter,
+        Some(&full_cols),
+        &[],
+        &[],
+    );
+    assert!(
+        !dyn_state.contains("特种补贴资金调拨"),
+        "向量7(活跃筛选条件)泄露涉密搜索词：\n{}",
+        dyn_state
+    );
+    assert!(dyn_state.contains("E01"), "非涉密列筛选条件应正常保留");
+
+    // 验证空气锁映射表已完整捕获各类脱敏项，且 O(N) 预计算 Diff 片段极速无阻塞
+    let t0 = std::time::Instant::now();
+    let mappings = airlock.snapshot_mappings();
+    let seg = aurry_agent::airlock::build_diff_segment(
+        "工具回执 · execute_sql",
+        restored1,
+        out1.llm_result_text.clone(),
+        &mappings,
+    );
+    assert!(t0.elapsed().as_millis() < 50, "O(N) 预计算高亮应亚毫秒级完成");
+    assert!(!seg.before_spans.is_empty() && !seg.after_spans.is_empty());
     Ok(())
 }

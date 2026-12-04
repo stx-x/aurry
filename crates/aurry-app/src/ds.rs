@@ -147,6 +147,7 @@ mod guard {
     const VIEW_SOURCES: &[(&str, &str)] = &[
         ("agent_inspector.rs", include_str!("agent_inspector.rs")),
         ("agent_view.rs", include_str!("agent_view.rs")),
+        ("airlock_diff_view.rs", include_str!("airlock_diff_view.rs")),
         ("ascii_pond.rs", include_str!("ascii_pond.rs")),
         ("control_assistant.rs", include_str!("control_assistant.rs")),
         ("control_security.rs", include_str!("control_security.rs")),
@@ -169,7 +170,7 @@ mod guard {
     /// 视图文件行数上限（棘轮：只允许调低，不允许调高）
     const MAX_LINES: &[(&str, usize)] = &[
         ("sheet_view.rs", 4_100),
-        ("agent_view.rs", 3_750),
+        ("agent_view.rs", 3_300),
         ("workspace.rs", 3_100),
         ("control_assistant.rs", 2_250),
         ("workspace_agent.rs", 2_000),
@@ -177,6 +178,7 @@ mod guard {
         ("control_view.rs", 1_650),
         ("workspace_io.rs", 750),
         ("workspace_llm.rs", 650),
+        ("airlock_diff_view.rs", 520),
         ("workspace_editor.rs", 500),
     ];
 

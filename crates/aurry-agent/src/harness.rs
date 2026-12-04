@@ -487,7 +487,12 @@ async fn fetch_ai_suggestions(
         ChatMessage::user(ctx_lines.join("\n")),
     ];
 
-    let mut airlock = AirlockSession::new(posture, &[], &snap.settings.custom_secret_terms);
+    let cached_entities = if posture == SecurityPosture::PublicAirlock {
+        kernel.cached_secret_entities(240)
+    } else {
+        Vec::new()
+    };
+    let mut airlock = AirlockSession::new(posture, &cached_entities, &snap.settings.custom_secret_terms);
     let cancel = AtomicBool::new(false);
     let out = stream_llm_with_airlock(
         &cfg,
@@ -611,7 +616,7 @@ async fn run_agent_loop(
     let focus_active = focus.active_table.clone();
     let need_entities = snap.settings.security_posture == SecurityPosture::PublicAirlock;
     let cached_entities = if need_entities {
-        kernel.cached_secret_entities(240)
+        kernel.cached_secret_entities(480)
     } else {
         Vec::new()
     };
@@ -620,7 +625,7 @@ async fn run_agent_loop(
         snap.folio_cards
             .iter()
             .filter(|c| c.has_secret_columns)
-            .take(8)
+            .take(24)
             .cloned()
             .collect()
     } else {
@@ -714,9 +719,9 @@ async fn run_agent_loop(
 
     let cfg = snap.settings.llm_config.clone();
     let posture = snap.settings.security_posture;
-    // 本地 Ollama / 内网 vLLM / TrustedIntranet 下放开上下文配额，释放全量分析深度
-    let local_trusted_context =
-        posture == SecurityPosture::TrustedIntranet || cfg.is_active_local_or_intranet();
+    // 铁律：仅在用户显式启用「内网直连 (TrustedIntranet)」时放开直传；
+    // 处于「公网空气锁 (PublicAirlock)」时一律严格零真值隔离，绝不因自定义端点形态削弱护栏。
+    let local_trusted_context = posture == SecurityPosture::TrustedIntranet;
     // 按模型真实上下文窗口（实测/档案/手动）动态计算 70% 历史压缩阈值，彻底告别硬编码 22K/48K！
     let token_budget = cfg.effective_history_token_budget();
 
@@ -1411,8 +1416,7 @@ fn build_partner_system_prompt(snap: &WorkbenchSnapshot, focus: &FocusContext) -
 pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
     let cfg = &snap.settings.llm_config;
     let posture = snap.settings.security_posture;
-    let local_trusted =
-        posture == SecurityPosture::TrustedIntranet || cfg.provider.is_local_or_intranet();
+    let local_trusted = posture == SecurityPosture::TrustedIntranet;
 
     let mut lines = vec![
         "你是 Aurry（深空本地 AI 数据工作台）的统一智能调度大脑与数据分析搭档。用户只需表达目标，由你自主理解当前工作台状态并调度 SQL、Python、表格视图、影子草稿区、导入导出与资产管理能力替用户交付结果。".to_string(),
@@ -1429,9 +1433,9 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
         "6. 【零破坏与影子分区护栏】严禁无审批 DROP/TRUNCATE 或直接覆写原表。清洗加工请建新表或写影子草稿分区(`__aurry_stage`)，转正/清理影子草稿使用 `manage_assets`；确实需要原地改删原表行时走 `execute_sql` 或 `aurry.propose_mutation` 触发差异预演待人确认。".to_string(),
         "7. 【表达质感与上下文连贯】结论先行、数字说话、善用结构化 Markdown；你拥有本会话完整的多轮历史与工具执行记录，请充分承接前文的表名、口径与分析结论，不要重复问已确认的细节。".to_string(),
         if local_trusted {
-            "8. 【本机/内网可信态势】上下文与预览配额已全面放开，可充分结合完整表结构与数据细节深度推理。".to_string()
+            "8. 【内网直连可信态势】上下文与预览配额已全面放开，可充分结合完整表结构与数据细节深度推理。".to_string()
         } else {
-            "8. 【公网零真值隔离态势】Python 本地沙箱可在进程内存算真值，但严禁 `print()` 整张涉密明细表，请只输出聚合指标与精炼摘要；看到 NIST FF1 或 ⟨人名_01⟩ 占位符请原样引用，本机空气锁会在整场会话中保持一致代号并自动无损还原。".to_string()
+            "8. 【公网零真值空气锁态势】凡标记为涉密的列，其所有单元格真值（含文本、金额/数值、代码、邮箱及分布极值）均已在离开本机前被空气锁替换为不可逆推的会话代号（⟨人名_01⟩ / ⟨密数_01⟩ / ⟨密值_01⟩ 或 FF1 密文）；你无法看到涉密列原始明文，如需在回复或工具参数中引用请原样保留代号，本机界面会自动无损还原。Python 本地沙箱同样严禁 `print()` 整张涉密明细表，请只输出聚合指标与精炼摘要。".to_string()
         },
     ];
 
@@ -1455,8 +1459,7 @@ pub fn build_dynamic_workspace_state(
 ) -> String {
     let cfg = &snap.settings.llm_config;
     let posture = snap.settings.security_posture;
-    let local_trusted =
-        posture == SecurityPosture::TrustedIntranet || cfg.provider.is_local_or_intranet();
+    let local_trusted = posture == SecurityPosture::TrustedIntranet;
 
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1506,7 +1509,39 @@ pub fn build_dynamic_workspace_state(
         ));
     }
     if !focus.active_filters.is_empty() {
-        lines.push(format!("当前活跃筛选：{}", focus.active_filters.join("；")));
+        let safe_filters: Vec<String> = if posture == SecurityPosture::PublicAirlock {
+            let mut sec_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            if let Some(cols) = focused_full_cols {
+                for c in cols {
+                    if c.sensitivity == SensitivityLevel::Secret {
+                        sec_names.insert(c.name.as_str());
+                    }
+                }
+            }
+            if let Some(ref page) = snap.sheet_page {
+                for c in &page.columns {
+                    if c.sensitivity == SensitivityLevel::Secret {
+                        sec_names.insert(c.name.as_str());
+                    }
+                }
+            }
+            focus
+                .active_filters
+                .iter()
+                .map(|f| {
+                    let hits_secret = sec_names.iter().any(|cn| !cn.is_empty() && f.contains(cn));
+                    if hits_secret {
+                        let col_prefix = f.split([':', '：', ' ']).next().unwrap_or("涉密列");
+                        format!("{}: [涉密筛选条件已隐藏]", col_prefix)
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect()
+        } else {
+            focus.active_filters.clone()
+        };
+        lines.push(format!("当前活跃筛选：{}", safe_filters.join("；")));
     }
     if !focus.active_sorts.is_empty() {
         lines.push(format!("当前活跃排序：{}", focus.active_sorts.join("，")));
