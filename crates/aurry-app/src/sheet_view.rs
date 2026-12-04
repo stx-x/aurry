@@ -122,8 +122,8 @@ impl AurryWorkspace {
         self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
         self.sheet_fetch_cancel.cancel();
         self.sheet_fetch_cancel = CancellationToken::new();
-        self.view_accel_task = None;
-        self.sheet_tile_task = None;
+        self.view_accel_slot.cancel();
+        self.sheet_tile_slot.cancel();
         self.kernel.interrupt_ui();
         self.sheet_tile_cache.invalidate_all();
         self.sheet_fetch_in_flight = false;
@@ -146,7 +146,7 @@ impl AurryWorkspace {
                 let pool = self.kernel.read_pool();
                 let cancel = self.sheet_fetch_cancel.clone();
                 let kernel = self.kernel.clone();
-                self.view_accel_task = Some(cx.spawn(async move |this, cx| {
+                self.view_accel_slot.replace(cx.spawn(async move |this, cx| {
                     // 留 300ms 给首屏渲染和用户即时滚动，绝不抢占 UI 读通道首帧
                     cx.background_executor()
                         .timer(Duration::from_millis(300))
@@ -387,7 +387,7 @@ impl AurryWorkspace {
 
         self.sheet_fetch_in_flight = true;
         let epoch = self.sheet_epoch;
-        self.sheet_tile_task = Some(cx.spawn(async move |this, cx| {
+        self.sheet_tile_slot.replace(cx.spawn(async move |this, cx| {
             loop {
                 // 每次循环从 UI 取走当前最新可视区里第一块尚未缓存的瓦片
                 let next_job = this.update(cx, |this, _| {

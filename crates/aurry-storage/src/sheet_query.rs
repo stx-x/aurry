@@ -11,9 +11,10 @@ use aurry_proto::{ActiveColumnFilter, SortState};
 use duckdb::Connection;
 
 use crate::cn_format::{compare_zh_pinyin, has_cjk};
-use crate::duck_store::{
-    build_global_filter_predicate, compile_column_filter_predicate, is_select_like_sql,
-    is_text_duck_type, quote_ident, split_sql_statements, strip_leading_sql_comments,
+use crate::duck_filters::{build_global_filter_predicate, compile_column_filter_predicate};
+use crate::duck_format::{
+    is_select_like_sql, is_text_duck_type, quote_ident, split_sql_statements,
+    strip_leading_sql_comments,
 };
 
 /// 拼音排序映射表最多收录的去重值个数（超出部分按 NULLS LAST 排在末尾）

@@ -1286,6 +1286,9 @@ pub struct AppSettings {
     pub chat_font_size: f32,
     #[serde(default = "default_ambient_pond")]
     pub ambient_pond_enabled: bool,
+    /// 减弱动态效果（关闭背景池塘帧循环与浮层/首行弹性过渡，适合长时间分析或远程桌面）
+    #[serde(default)]
+    pub reduced_motion: bool,
     #[serde(default)]
     pub folio_view_mode: FolioViewMode,
     pub security_posture: SecurityPosture,
@@ -1307,6 +1310,7 @@ impl Default for AppSettings {
             editor_font_size: default_editor_font_size(),
             chat_font_size: default_chat_font_size(),
             ambient_pond_enabled: default_ambient_pond(),
+            reduced_motion: false,
             folio_view_mode: FolioViewMode::MatrixCard,
             security_posture: SecurityPosture::PublicAirlock,
             last_user_db: None,
@@ -1734,6 +1738,7 @@ pub enum WorkbenchAction {
     SetEditorFontSize(f32),
     SetChatFontSize(f32),
     SetAmbientPondEnabled(bool),
+    SetReducedMotion(bool),
     SetFolioViewMode(FolioViewMode),
     SetSecurityPosture(SecurityPosture),
 }

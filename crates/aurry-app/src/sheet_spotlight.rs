@@ -510,7 +510,11 @@ impl AurryWorkspace {
             })
             .with_animation(
                 ("sheet-spotlight-loupe-card", anim_epoch),
-                Animation::new(Duration::from_millis(260)).with_easing(loupe_spring),
+                Animation::new(crate::ds::motion::scaled_duration(
+                    Duration::from_millis(260),
+                    self.snapshot.settings.reduced_motion,
+                ))
+                .with_easing(loupe_spring),
                 move |card, delta| {
                     let clamped = delta.clamp(0.0, 1.0);
                     // 光学放大镜对称扩幅：436px -> 572px（带 2.8% 微幅聚焦回弹）
@@ -565,7 +569,10 @@ impl AurryWorkspace {
             .child(spotlight_card)
             .with_animation(
                 ("sheet-spotlight-veil", anim_epoch),
-                Animation::new(Duration::from_millis(180)),
+                Animation::new(crate::ds::motion::scaled_duration(
+                    Duration::from_millis(180),
+                    self.snapshot.settings.reduced_motion,
+                )),
                 move |veil, t| veil.bg(veil_base.opacity(t.clamp(0.0, 1.0))),
             )
     }
@@ -632,7 +639,7 @@ impl AurryWorkspace {
     /// 零闪烁无缝接管：流式筛选完成后把 `KernelActor` 采纳的页结果直接注入 2D 瓦片缓存，不跳滚动条
     pub(crate) fn adopt_live_filter_into_sheet_cache(&mut self, page: Option<&SheetPage>) {
         self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
-        self.sheet_tile_task = None;
+        self.sheet_tile_slot.cancel();
         self.sheet_tile_cache.invalidate_all();
         self.sheet_fetch_in_flight = false;
         self.sheet_desired_tiles.clear();
@@ -718,8 +725,8 @@ impl AurryWorkspace {
         let ticket = self.live_filter_slot.begin();
         let seq = ticket.generation;
         let cancel_for_worker = ticket.cancel.clone();
-        self.sheet_tile_task = None;
-        self.view_accel_task = None;
+        self.sheet_tile_slot.cancel();
+        self.view_accel_slot.cancel();
         self.kernel.interrupt_ui();
 
         self.sheet_viewport_top_row = 0;
@@ -824,7 +831,7 @@ impl AurryWorkspace {
                                         trigger_first_row_fx = true;
                                     }
                                 }
-                                if trigger_first_row_fx {
+                                if trigger_first_row_fx && !this.snapshot.settings.reduced_motion {
                                     // 首行抵达瞬间触发首行聚焦动效，860ms 后自动消隐
                                     let fx_gen = this.first_row_fx_slot.begin().generation;
                                     let fx_task = cx.spawn(async move |this, cx| {

@@ -1,4 +1,8 @@
 pub mod cn_format;
+pub mod duck_filters;
+pub mod duck_format;
+pub mod duck_profile;
+pub mod duck_read_pool;
 pub mod duck_store;
 pub mod io_export;
 pub mod io_import;

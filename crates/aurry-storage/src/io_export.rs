@@ -13,8 +13,9 @@ use duckdb::types::ValueRef;
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
 
 use crate::cn_format::{soften_secret_preview, visual_char_width};
-use crate::duck_store::{
+use crate::duck_format::{
     is_select_like_sql, quote_ident, split_sql_statements, strip_leading_sql_comments,
+    value_ref_to_string,
 };
 
 /// 将任意查询结果按指定格式无损导出为 `.xlsx` / `.csv` / `.parquet` / `.json`
@@ -682,6 +683,6 @@ fn value_ref_to_export_string(val: ValueRef<'_>) -> String {
     match val {
         ValueRef::Null => String::new(),
         ValueRef::Blob(b) => format!("<二进制 {} 字节>", b.len()),
-        other => crate::duck_store::value_ref_to_string(Some(other)).unwrap_or_default(),
+        other => value_ref_to_string(Some(other)).unwrap_or_default(),
     }
 }

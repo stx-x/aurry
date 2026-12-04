@@ -1,6 +1,8 @@
 pub mod airlock;
 pub mod harness;
 pub mod llm;
+pub mod llm_probe;
+pub mod llm_wire;
 pub mod python_bridge;
 pub mod python_sandbox;
 pub mod sql_guard;

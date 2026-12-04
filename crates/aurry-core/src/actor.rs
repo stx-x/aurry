@@ -102,6 +102,7 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         | WorkbenchAction::SetEditorFontSize(_)
         | WorkbenchAction::SetChatFontSize(_)
         | WorkbenchAction::SetAmbientPondEnabled(_)
+        | WorkbenchAction::SetReducedMotion(_)
         | WorkbenchAction::SetFolioViewMode(_)
         | WorkbenchAction::SetSecurityPosture(_) => KernelEvent::SettingsChanged,
     }

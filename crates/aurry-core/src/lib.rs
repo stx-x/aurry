@@ -2032,6 +2032,10 @@ impl WorkbenchKernel {
                 self.meta.patch_ambient_pond_enabled(enabled)?;
                 self.invalidate_meta_settings();
             }
+            WorkbenchAction::SetReducedMotion(enabled) => {
+                self.meta.patch_reduced_motion(enabled)?;
+                self.invalidate_meta_settings();
+            }
             WorkbenchAction::SetFolioViewMode(mode) => {
                 self.meta.patch_folio_view_mode(mode)?;
                 self.invalidate_meta_settings();
@@ -2282,6 +2286,13 @@ impl WorkbenchKernel {
     /// 零查询读取当前内存缓存的涉密实体词表（未预热时返回 `None`，绝不触发 DuckDB 扫描）
     pub fn cached_secret_entities_opt(&self) -> Option<Vec<(String, String)>> {
         self.secret_entities_cache.lock().clone()
+    }
+
+    /// 实时读取最近 `limit` 条空气锁出境审计记录并即时校验 SHA-256 防篡改链（不走元数据缓存）
+    pub fn recent_airlock_audit(&self, limit: usize) -> (Vec<AirlockAuditRecord>, bool) {
+        self.meta
+            .list_airlock_audit_logs(limit)
+            .unwrap_or_else(|_| (Vec::new(), true))
     }
 
     #[allow(clippy::too_many_arguments)]

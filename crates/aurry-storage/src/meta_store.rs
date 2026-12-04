@@ -281,6 +281,13 @@ impl MetaStore {
         Ok(s)
     }
 
+    pub fn patch_reduced_motion(&self, enabled: bool) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.reduced_motion = enabled;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
     pub fn patch_folio_view_mode(&self, mode: FolioViewMode) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
         s.folio_view_mode = mode;

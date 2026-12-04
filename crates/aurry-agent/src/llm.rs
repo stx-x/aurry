@@ -1,18 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use aurry_core::KernelHandle;
-use aurry_proto::{
-    AirlockDiffReport, LlmConfig, LlmProbeReport, LlmProviderPreset, LlmWireFormat,
-    ProbedModelInfo, ReasoningEffort, SecurityPosture, format_token_count_short,
-    infer_model_capabilities,
-};
+use aurry_core::{KernelEvent, KernelHandle};
+use aurry_proto::{AirlockDiffReport, LlmConfig, LlmWireFormat, SecurityPosture};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+pub use crate::llm_probe::{probe_llm_endpoint_and_models, test_llm_connectivity};
+use crate::llm_wire::{build_human_readable_audit_preview, role_tag_cn};
 use crate::airlock::{
     AirlockMaskStats, AirlockSession, StreamingAirlockDecoder, check_endpoint_network_gate,
 };
@@ -117,14 +115,8 @@ pub async fn stream_llm_with_airlock<F>(
 where
     F: FnMut(bool, String),
 {
-    let base = config.base_url.trim().trim_end_matches('/');
-    let endpoint = match config.effective_wire_format() {
-        LlmWireFormat::OpenAiCompat => format!("{}/chat/completions", base),
-        LlmWireFormat::Anthropic => format!("{}/messages", base),
-        LlmWireFormat::Gemini => {
-            format!("{}/models/{}:streamGenerateContent?alt=sse", base, config.model.trim())
-        }
-    };
+    let adapter = crate::llm_wire::wire_adapter_for(config.effective_wire_format());
+    let endpoint = adapter.stream_endpoint(config);
 
     // ── 第一道铁闸：双域网络物理隔离与内网 CIDR 白名单硬核校验 ──
     if let Err(err) = check_endpoint_network_gate(&endpoint, posture, &config.intranet_cidr_whitelist)
@@ -134,6 +126,7 @@ where
         let model_owned = config.model.clone();
         let endpoint_owned = endpoint.clone();
         let reason_owned = reason.clone();
+        let kernel_evt = kernel.clone();
         kernel.fire_and_forget(
             move |k| {
                 let _ = k.record_airlock_audit(
@@ -147,16 +140,17 @@ where
                     0,
                     "已在建立网络连接前物理阻断，0 字节出境",
                 );
+                kernel_evt.emit_event(KernelEvent::AuditAppended);
             },
             false,
         );
         return Err(err);
     }
 
-    if config.provider.requires_api_key() && api_key.is_none_or(|k| k.trim().is_empty()) {
+    if config.active_requires_api_key() && api_key.is_none_or(|k| k.trim().is_empty()) {
         bail!(
             "尚未配置「{}」的 API Key，请先在右上角偏好设置中填写密钥后重试",
-            config.provider.label_cn()
+            config.active_display_name()
         );
     }
 
@@ -187,11 +181,7 @@ where
 
     let (before_preview, after_preview) =
         build_focused_airlock_diff_pair(messages, &masked_msgs);
-    let (body, _fallback_preview) = match config.effective_wire_format() {
-        LlmWireFormat::OpenAiCompat => build_openai_payload(config, &masked_msgs, tools),
-        LlmWireFormat::Anthropic => build_anthropic_payload(config, &masked_msgs, tools),
-        LlmWireFormat::Gemini => build_gemini_payload(config, &masked_msgs, tools),
-    };
+    let (body, _fallback_preview) = adapter.build_payload(config, &masked_msgs, tools);
     let preview_str = after_preview.clone();
     let diff_mappings = airlock
         .snapshot_mappings()
@@ -229,6 +219,7 @@ where
         let preview_owned = preview_str.clone();
         let fpe_n = stats.fpe_count;
         let ent_n = stats.entity_count;
+        let kernel_evt = kernel.clone();
         kernel.fire_and_forget(
             move |k| {
                 let _ = k.record_airlock_audit(
@@ -242,6 +233,7 @@ where
                     ent_n,
                     &preview_owned,
                 );
+                kernel_evt.emit_event(KernelEvent::AuditAppended);
             },
             false,
         );
@@ -266,49 +258,7 @@ where
             .build()
             .map_err(|e| anyhow!("初始化 HTTP 客户端失败：{}", e))?;
 
-        let mut req = match config.effective_wire_format() {
-            LlmWireFormat::OpenAiCompat => {
-                let mut r = client
-                    .post(&endpoint)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache");
-                if let Some(k) = api_key
-                    && !k.trim().is_empty()
-                {
-                    r = r.bearer_auth(k.trim());
-                }
-                r
-            }
-            LlmWireFormat::Anthropic => {
-                let mut r = client
-                    .post(&endpoint)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache")
-                    .header("anthropic-version", "2023-06-01");
-                if let Some(k) = api_key
-                    && !k.trim().is_empty()
-                {
-                    r = r.header("x-api-key", k.trim());
-                }
-                r
-            }
-            LlmWireFormat::Gemini => {
-                let full_url = if let Some(k) = api_key
-                    && !k.trim().is_empty()
-                {
-                    format!("{}&key={}", endpoint, k.trim())
-                } else {
-                    endpoint.clone()
-                };
-                client
-                    .post(full_url)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache")
-            }
-        };
+        let mut req = adapter.prepare_request(&client, &endpoint, api_key);
 
         req = req.json(&body);
         let resp = match req.send().await {
@@ -379,699 +329,6 @@ where
     Err(last_err.unwrap_or_else(|| anyhow!("连接模型接口失败")))
 }
 
-/// 偏好设置页「一键连通测试」（完整经过第一道网络铁闸与第四道出境记录，返回毫秒耗时）
-pub async fn test_llm_connectivity(
-    config: &LlmConfig,
-    api_key: Option<&str>,
-    posture: SecurityPosture,
-    kernel: &KernelHandle,
-) -> Result<(String, u64)> {
-    let started = Instant::now();
-    let cancel = AtomicBool::new(false);
-    let mut airlock = AirlockSession::new(posture, &[], &[]);
-    let msgs = vec![ChatMessage::user("请仅回复：连通正常")];
-    let out = stream_llm_with_airlock(
-        config,
-        api_key,
-        posture,
-        &msgs,
-        &[],
-        &mut airlock,
-        kernel,
-        &cancel,
-        |_, _| {},
-    )
-    .await?;
-    let ms = started.elapsed().as_millis() as u64;
-    let reply = out.content.trim();
-    let summary = if reply.is_empty() {
-        format!("{} ({}) 连通成功", config.provider.label_cn(), config.model)
-    } else {
-        let brief: String = reply.chars().take(28).collect();
-        format!("连通成功（{}）：{}", config.model, brief)
-    };
-    Ok((summary, ms))
-}
-
-/// 偏好设置页「一键探测模型与能力」：
-/// 1. 严格经过第一道网络铁闸（绝不绕过离线熔断/内网白名单）；
-/// 2. 按协议真实探测可用模型清单与上下文窗口元数据（Ollama `/api/tags`+`/api/show`、Gemini `/v1beta/models`、OpenAI/Anthropic `/models`）；
-/// 3. 同步执行轻量流式握手测延迟；即便当前手填模型名有误，只要拉到模型清单仍会返回供用户一键点选。
-pub async fn probe_llm_endpoint_and_models(
-    config: &LlmConfig,
-    api_key: Option<&str>,
-    posture: SecurityPosture,
-    kernel: &KernelHandle,
-) -> Result<LlmProbeReport> {
-    let base = config.base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        bail!("请先填写接口地址 (Base URL)");
-    }
-    check_endpoint_network_gate(base, posture, &config.intranet_cidr_whitelist)?;
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| anyhow!("初始化探测 HTTP 客户端失败：{}", e))?;
-
-    let probe_started = Instant::now();
-    let discovered = discover_models_by_protocol(&client, config, api_key).await;
-
-    // 若用户已填模型名，同时测真实对话流式连通与首字延迟；若拉到模型清单但当前模型名报错，保留清单并提示用户点选
-    let conn_res = test_llm_connectivity(config, api_key, posture, kernel).await;
-    let latency_ms = match &conn_res {
-        Ok((_, ms)) => *ms,
-        Err(_) => probe_started.elapsed().as_millis() as u64,
-    };
-
-    let mut available_models = discovered.unwrap_or_default();
-    let active_id = config.model.trim().to_string();
-
-    // 找到或构造当前激活模型的能力画像
-    let mut active_model = available_models
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(&active_id))
-        .cloned()
-        .unwrap_or_else(|| infer_model_capabilities(&active_id, config.provider));
-
-    // 若为 Ollama，额外调 `/api/show` 获取当前模型精确 `context_length` 与原生能力
-    if is_ollama_endpoint(config) && !active_id.is_empty() {
-        if let Some(ol_info) = probe_ollama_model_detail(&client, base, &active_id, config.provider).await {
-            active_model = ol_info.clone();
-            if let Some(slot) = available_models
-                .iter_mut()
-                .find(|m| m.id.eq_ignore_ascii_case(&active_id))
-            {
-                *slot = ol_info;
-            }
-        }
-    }
-
-    // 排序：当前模型置顶，其余按字母序去重
-    available_models.sort_by(|a, b| {
-        let a_cur = a.id.eq_ignore_ascii_case(&active_id);
-        let b_cur = b.id.eq_ignore_ascii_case(&active_id);
-        b_cur.cmp(&a_cur).then_with(|| a.id.cmp(&b.id))
-    });
-    available_models.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
-
-    match conn_res {
-        Ok(_) => {
-            let ctx_lbl = format_token_count_short(
-                active_model.context_window.unwrap_or(128_000) as usize,
-            );
-            let list_note = if available_models.is_empty() {
-                String::new()
-            } else {
-                format!(" · 发现 {} 个可用模型", available_models.len())
-            };
-            let summary = format!(
-                "连通成功（{} · 上下文 {} [{}]{}）",
-                active_model.id, ctx_lbl, active_model.source, list_note
-            );
-            Ok(LlmProbeReport {
-                latency_ms,
-                summary,
-                active_model,
-                available_models,
-            })
-        }
-        Err(conn_err) => {
-            if !available_models.is_empty() {
-                let summary = format!(
-                    "已拉取 {} 个可用模型（当前模型「{}」握手未通过，请从下方列表直接点选正确模型）",
-                    available_models.len(),
-                    active_id
-                );
-                Ok(LlmProbeReport {
-                    latency_ms,
-                    summary,
-                    active_model,
-                    available_models,
-                })
-            } else {
-                Err(conn_err)
-            }
-        }
-    }
-}
-
-fn is_ollama_endpoint(config: &LlmConfig) -> bool {
-    config.provider == LlmProviderPreset::Ollama
-        || config.base_url.contains(":11434")
-        || config.base_url.to_ascii_lowercase().contains("ollama")
-}
-
-fn ollama_root_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix("/v1")
-        .or_else(|| trimmed.strip_suffix("/api"))
-        .unwrap_or(trimmed)
-        .to_string()
-}
-
-async fn discover_models_by_protocol(
-    client: &reqwest::Client,
-    config: &LlmConfig,
-    api_key: Option<&str>,
-) -> Option<Vec<ProbedModelInfo>> {
-    let base = config.base_url.trim().trim_end_matches('/');
-    if is_ollama_endpoint(config) {
-        let tags_url = format!("{}/api/tags", ollama_root_url(base));
-        if let Ok(resp) = client.get(&tags_url).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-        {
-            let list = parse_ollama_tags_json(&val, config.provider);
-            if !list.is_empty() {
-                return Some(list);
-            }
-        }
-    }
-
-    match config.effective_wire_format() {
-        LlmWireFormat::OpenAiCompat => {
-            let url = if base.ends_with("/models") {
-                base.to_string()
-            } else {
-                format!("{}/models", base)
-            };
-            let mut req = client.get(&url);
-            if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                req = req.bearer_auth(k.trim());
-            }
-            let resp = req.send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let val = resp.json::<Value>().await.ok()?;
-            Some(parse_openai_models_json(&val, config.provider))
-        }
-        LlmWireFormat::Anthropic => {
-            let url = if base.ends_with("/models") {
-                base.to_string()
-            } else {
-                format!("{}/models", base)
-            };
-            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
-            if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                req = req.header("x-api-key", k.trim());
-            }
-            let resp = req.send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let val = resp.json::<Value>().await.ok()?;
-            Some(parse_openai_models_json(&val, config.provider))
-        }
-        LlmWireFormat::Gemini => {
-            let url = if let Some(k) = api_key
-                && !k.trim().is_empty()
-            {
-                format!("{}/models?key={}", base, k.trim())
-            } else {
-                format!("{}/models", base)
-            };
-            let resp = client.get(&url).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let val = resp.json::<Value>().await.ok()?;
-            Some(parse_gemini_models_json(&val, config.provider))
-        }
-    }
-}
-
-async fn probe_ollama_model_detail(
-    client: &reqwest::Client,
-    base_url: &str,
-    model_id: &str,
-    provider: LlmProviderPreset,
-) -> Option<ProbedModelInfo> {
-    let url = format!("{}/api/show", ollama_root_url(base_url));
-    let resp = client
-        .post(&url)
-        .json(&json!({ "name": model_id }))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val = resp.json::<Value>().await.ok()?;
-    Some(parse_ollama_show_json(model_id, &val, provider))
-}
-
-pub(crate) fn parse_openai_models_json(
-    val: &Value,
-    provider: LlmProviderPreset,
-) -> Vec<ProbedModelInfo> {
-    let Some(arr) = val.get("data").and_then(|d| d.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr.iter().take(200) {
-        let Some(id) = item.get("id").and_then(|s| s.as_str()).map(str::trim) else {
-            continue;
-        };
-        if id.is_empty() {
-            continue;
-        }
-        let mut info = infer_model_capabilities(id, provider);
-        // 支持 vLLM / OpenRouter / LiteLLM / 新网关在 `/models` 返回的真实上下文窗口字段
-        let api_ctx = item
-            .get("context_length")
-            .or_else(|| item.get("max_model_len"))
-            .or_else(|| item.get("context_window"))
-            .or_else(|| item.get("input_token_limit"))
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 1024 && n <= 4_000_000)
-            .map(|n| n as u32);
-        let api_out = item
-            .get("max_completion_tokens")
-            .or_else(|| item.get("max_output_tokens"))
-            .or_else(|| {
-                item.get("top_provider")
-                    .and_then(|tp| tp.get("max_completion_tokens"))
-            })
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 256 && n <= 500_000)
-            .map(|n| n as u32);
-        if let Some(c) = api_ctx {
-            info.context_window = Some(c);
-            info.source = "API 实测".to_string();
-        }
-        if let Some(o) = api_out {
-            info.max_output_tokens = Some(o);
-        }
-        out.push(info);
-    }
-    out
-}
-
-pub(crate) fn parse_ollama_tags_json(
-    val: &Value,
-    provider: LlmProviderPreset,
-) -> Vec<ProbedModelInfo> {
-    let Some(arr) = val.get("models").and_then(|d| d.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let name = item
-                .get("name")
-                .or_else(|| item.get("model"))
-                .and_then(|s| s.as_str())
-                .map(str::trim)?;
-            if name.is_empty() {
-                return None;
-            }
-            let mut info = infer_model_capabilities(name, provider);
-            info.source = "Ollama 列表".to_string();
-            Some(info)
-        })
-        .collect()
-}
-
-pub(crate) fn parse_ollama_show_json(
-    model_id: &str,
-    val: &Value,
-    provider: LlmProviderPreset,
-) -> ProbedModelInfo {
-    let mut info = infer_model_capabilities(model_id, provider);
-    if let Some(mi) = val.get("model_info").and_then(|m| m.as_object()) {
-        for (k, v) in mi {
-            if k.ends_with(".context_length")
-                && let Some(n) = v.as_u64()
-                && (1024..=4_000_000).contains(&n)
-            {
-                info.context_window = Some(n as u32);
-                info.source = "Ollama 实测".to_string();
-                break;
-            }
-        }
-    }
-    if let Some(caps) = val.get("capabilities").and_then(|c| c.as_array()) {
-        let cap_strs: Vec<&str> = caps.iter().filter_map(|x| x.as_str()).collect();
-        if !cap_strs.is_empty() {
-            info.supports_tools = cap_strs.iter().any(|&c| c.eq_ignore_ascii_case("tools"));
-            info.supports_reasoning = cap_strs
-                .iter()
-                .any(|&c| c.eq_ignore_ascii_case("thinking"));
-        }
-    }
-    info
-}
-
-pub(crate) fn parse_gemini_models_json(
-    val: &Value,
-    provider: LlmProviderPreset,
-) -> Vec<ProbedModelInfo> {
-    let Some(arr) = val.get("models").and_then(|d| d.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr.iter().take(120) {
-        let Some(raw_name) = item.get("name").and_then(|s| s.as_str()) else {
-            continue;
-        };
-        // 仅保留支持 generateContent 的对话模型，跳过 embedding/imagen 等
-        let supports_gen = item
-            .get("supportedGenerationMethods")
-            .and_then(|m| m.as_array())
-            .map(|ms| {
-                ms.iter()
-                    .any(|x| x.as_str() == Some("generateContent"))
-            })
-            .unwrap_or(true);
-        if !supports_gen {
-            continue;
-        }
-        let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
-        if id.is_empty() {
-            continue;
-        }
-        let mut info = infer_model_capabilities(id, provider);
-        if let Some(in_lim) = item
-            .get("inputTokenLimit")
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 1024 && n <= 8_000_000)
-        {
-            info.context_window = Some(in_lim as u32);
-            info.source = "API 实测".to_string();
-        }
-        if let Some(out_lim) = item
-            .get("outputTokenLimit")
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 256 && n <= 500_000)
-        {
-            info.max_output_tokens = Some(out_lim as u32);
-        }
-        out.push(info);
-    }
-    out
-}
-
-fn build_openai_payload(
-    config: &LlmConfig,
-    msgs: &[ChatMessage],
-    tools: &[ToolDefinition],
-) -> (Value, String) {
-    let json_msgs: Vec<Value> = msgs
-        .iter()
-        .map(|m| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("role".into(), json!(m.role));
-            obj.insert("content".into(), json!(m.content));
-            if let Some(ref rc) = m.reasoning_content
-                && !rc.is_empty()
-            {
-                obj.insert("reasoning_content".into(), json!(rc));
-            }
-            if !m.tool_calls.is_empty() {
-                let tcs: Vec<Value> = m
-                    .tool_calls
-                    .iter()
-                    .map(|tc| {
-                        json!({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": tc.arguments,
-                            }
-                        })
-                    })
-                    .collect();
-                obj.insert("tool_calls".into(), Value::Array(tcs));
-            }
-            if let Some(ref tid) = m.tool_call_id {
-                obj.insert("tool_call_id".into(), json!(tid));
-            }
-            if let Some(ref nm) = m.name {
-                obj.insert("name".into(), json!(nm));
-            }
-            Value::Object(obj)
-        })
-        .collect();
-
-    let mut payload = json!({
-        "model": config.model.trim(),
-        "messages": json_msgs,
-        "stream": true,
-    });
-
-    let model_lower = config.model.to_ascii_lowercase();
-    let is_openai_reasoning_series = model_lower.starts_with("o1")
-        || model_lower.starts_with("o3")
-        || model_lower.starts_with("o4")
-        || model_lower.starts_with("gpt-5");
-    let is_deepseek_reasoner = model_lower.contains("reasoner");
-
-    // 显式下发输出上限（"不限"= 模型原生最大输出）；OpenAI 推理系列只接受 max_completion_tokens
-    let max_out = config.effective_max_output_tokens();
-    if is_openai_reasoning_series {
-        payload["max_completion_tokens"] = json!(max_out);
-    } else {
-        payload["max_tokens"] = json!(max_out);
-    }
-
-    // 思考深度透传：OpenAI 推理系列传 reasoning_effort；通义千问/硅基流动传 enable_thinking
-    if is_openai_reasoning_series {
-        if let Some(effort_str) = config.reasoning_effort.openai_str() {
-            payload["reasoning_effort"] = json!(effort_str);
-        }
-    } else if config.provider == LlmProviderPreset::Qwen
-        || config.base_url.to_ascii_lowercase().contains("siliconflow")
-    {
-        payload["enable_thinking"] = json!(config.reasoning_effort != ReasoningEffort::Off);
-    }
-
-    // 推理专用模型不传 temperature，其余模型精准透传用户设定温度
-    if !is_deepseek_reasoner && !is_openai_reasoning_series {
-        payload["temperature"] = json!(config.temperature.clamp(0.0, 2.0));
-    }
-
-    if !tools.is_empty() {
-        let tdefs: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                })
-            })
-            .collect();
-        payload["tools"] = Value::Array(tdefs);
-        payload["tool_choice"] = json!("auto");
-    }
-
-    let preview = build_human_readable_audit_preview(msgs);
-    (payload, preview)
-}
-
-fn build_anthropic_payload(
-    config: &LlmConfig,
-    msgs: &[ChatMessage],
-    tools: &[ToolDefinition],
-) -> (Value, String) {
-    let mut system_parts = Vec::new();
-    let mut anth_msgs = Vec::new();
-
-    for m in msgs {
-        if m.role == "system" {
-            system_parts.push(m.content.clone());
-        } else if m.role == "user" {
-            anth_msgs.push(json!({ "role": "user", "content": m.content }));
-        } else if m.role == "assistant" {
-            let mut blocks = Vec::new();
-            if !m.content.is_empty() {
-                blocks.push(json!({ "type": "text", "text": m.content }));
-            }
-            for tc in &m.tool_calls {
-                let input_val: Value =
-                    serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                blocks.push(json!({
-                    "type": "tool_use",
-                    "id": tc.id,
-                    "name": tc.name,
-                    "input": input_val,
-                }));
-            }
-            if !blocks.is_empty() {
-                anth_msgs.push(json!({ "role": "assistant", "content": blocks }));
-            }
-        } else if m.role == "tool" {
-            anth_msgs.push(json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": m.content,
-                }]
-            }));
-        }
-    }
-
-    // Anthropic 协议强制要求 max_tokens："不限"时取模型原生最大输出
-    let max_out = config.effective_max_output_tokens();
-    let mut payload = if let Some(budget) = config.reasoning_effort.anthropic_budget_tokens() {
-        json!({
-            "model": config.model.trim(),
-            "max_tokens": max_out.max(budget + 1024),
-            "temperature": 1.0,
-            "thinking": {
-                "type": "enabled",
-                "budget_tokens": budget,
-            },
-            "stream": true,
-            "messages": anth_msgs,
-        })
-    } else {
-        json!({
-            "model": config.model.trim(),
-            "max_tokens": max_out,
-            "temperature": config.temperature.clamp(0.0, 1.0),
-            "stream": true,
-            "messages": anth_msgs,
-        })
-    };
-    if !system_parts.is_empty() {
-        payload["system"] = json!(system_parts.join("\n\n"));
-    }
-    if !tools.is_empty() {
-        let tdefs: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters,
-                })
-            })
-            .collect();
-        payload["tools"] = Value::Array(tdefs);
-    }
-
-    let preview = build_human_readable_audit_preview(msgs);
-    (payload, preview)
-}
-
-fn build_gemini_payload(
-    config: &LlmConfig,
-    msgs: &[ChatMessage],
-    tools: &[ToolDefinition],
-) -> (Value, String) {
-    let mut sys_parts = Vec::new();
-    let mut contents = Vec::new();
-
-    for m in msgs {
-        if m.role == "system" {
-            sys_parts.push(m.content.clone());
-        } else if m.role == "user" {
-            contents.push(json!({
-                "role": "user",
-                "parts": [{ "text": m.content }]
-            }));
-        } else if m.role == "assistant" {
-            let mut parts = Vec::new();
-            if !m.content.is_empty() {
-                parts.push(json!({ "text": m.content }));
-            }
-            for tc in &m.tool_calls {
-                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                parts.push(json!({
-                    "functionCall": {
-                        "name": tc.name,
-                        "args": args,
-                    }
-                }));
-            }
-            if !parts.is_empty() {
-                contents.push(json!({ "role": "model", "parts": parts }));
-            }
-        } else if m.role == "tool" {
-            contents.push(json!({
-                "role": "user",
-                "parts": [{
-                    "functionResponse": {
-                        "name": m.name.clone().unwrap_or_else(|| "tool".into()),
-                        "response": { "result": m.content }
-                    }
-                }]
-            }));
-        }
-    }
-
-    let mut gen_cfg = json!({
-        "temperature": config.temperature.clamp(0.0, 2.0),
-        "maxOutputTokens": config.effective_max_output_tokens(),
-    });
-    let gemini_budget = config.reasoning_effort.gemini_budget_tokens();
-    if gemini_budget > 0 || config.model.to_ascii_lowercase().contains("2.5") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": gemini_budget });
-    }
-    let mut payload = json!({
-        "contents": contents,
-        "generationConfig": gen_cfg,
-    });
-    if !sys_parts.is_empty() {
-        payload["systemInstruction"] = json!({
-            "parts": [{ "text": sys_parts.join("\n\n") }]
-        });
-    }
-    if !tools.is_empty() {
-        let decls: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
-            })
-            .collect();
-        payload["tools"] = json!([{ "functionDeclarations": decls }]);
-    }
-
-    let preview = build_human_readable_audit_preview(msgs);
-    (payload, preview)
-}
-
-fn build_human_readable_audit_preview(msgs: &[ChatMessage]) -> String {
-    let mut lines = Vec::new();
-    for m in msgs.iter().rev().take(4).rev() {
-        if m.content.trim().is_empty() && m.tool_calls.is_empty() {
-            continue;
-        }
-        let tag = role_tag_cn(&m.role);
-        let snippet: String = m.content.chars().take(420).collect();
-        lines.push(format!("{} {}", tag, snippet));
-    }
-    lines.join("\n")
-}
-
-fn role_tag_cn(role: &str) -> &str {
-    match role {
-        "system" => "[系统上下文]",
-        "user" => "[用户]",
-        "assistant" => "[模型]",
-        "tool" => "[工具回执]",
-        other => other,
-    }
-}
-
-/// 精准聚焦实际发生脱敏替换的消息与文本窗口（绝不再因前 420 字符静态模板截断而造成前后相同）
 pub(crate) fn build_focused_airlock_diff_pair(
     raw_msgs: &[ChatMessage],
     masked_msgs: &[ChatMessage],
@@ -1600,7 +857,11 @@ where
 #[cfg(test)]
 mod airlock_diff_tests {
     use super::*;
+    use aurry_proto::LlmProviderPreset;
+    use serde_json::json;
     use crate::airlock::StreamingAirlockDecoder;
+    use crate::llm_probe::{parse_gemini_models_json, parse_ollama_show_json, parse_ollama_tags_json, parse_openai_models_json};
+    use crate::llm_wire::{build_anthropic_payload, build_gemini_payload, build_openai_payload, wire_adapter_for};
 
     #[test]
     fn focused_airlock_diff_captures_late_tool_secret_rows_and_never_matches_plaintext() {
@@ -1826,5 +1087,14 @@ mod airlock_diff_tests {
         cfg.model = "gemini-2.5-pro".into();
         let (p, _) = build_gemini_payload(&cfg, &[ChatMessage::user("hi")], &[]);
         assert_eq!(p["generationConfig"]["maxOutputTokens"], json!(65_536));
+
+        // Anthropic 显式下发原生上限 + 协议适配器端点路由校验
+        cfg.provider = LlmProviderPreset::Anthropic;
+        cfg.base_url = "https://api.anthropic.com/v1/".into();
+        cfg.model = "claude-sonnet-4-20250514".into();
+        let adapter = wire_adapter_for(LlmWireFormat::Anthropic);
+        assert_eq!(adapter.stream_endpoint(&cfg), "https://api.anthropic.com/v1/messages");
+        let (ap, _) = build_anthropic_payload(&cfg, &[ChatMessage::user("hi")], &[]);
+        assert!(ap["max_tokens"].as_u64().unwrap() >= 32_768);
     }
 }
