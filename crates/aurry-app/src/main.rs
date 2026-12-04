@@ -5,6 +5,7 @@
 
 extern crate gpui_kit as gpui;
 
+mod agent_cards;
 mod agent_inspector;
 mod agent_markdown;
 mod agent_popovers;
@@ -30,6 +31,7 @@ mod sql_lsp;
 mod ui_kit;
 mod workspace;
 mod workspace_agent;
+mod workspace_agent_sessions;
 mod workspace_editor;
 mod workspace_io;
 mod workspace_llm;

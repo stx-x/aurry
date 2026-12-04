@@ -505,6 +505,9 @@ impl AurryWorkspace {
                                 .children(archived.into_iter().rev().map(|sess| {
                                     let sid = sess.id;
                                     let del_id = sess.id;
+                                    let sess_running = self.is_session_running(&sess.session_uid);
+                                    let sess_pending =
+                                        Self::session_has_pending_interaction(&sess.turns);
                                     let art_n = sess
                                         .turns
                                         .iter()
@@ -533,13 +536,32 @@ impl AurryWorkspace {
                                                 .gap(px(2.0))
                                                 .child(
                                                     div()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_ellipsis()
-                                                        .text_size(ts.caption)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.ink_primary)
-                                                        .child(sess.title),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .when(sess_running || sess_pending, |r| {
+                                                            r.child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(if sess_pending { pal.amber_warn } else { pal.jade_ok }))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .text_size(ts.caption)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(pal.ink_primary)
+                                                                .child(sess.title),
+                                                        )
+                                                        .when(sess_pending || sess_running, |r| {
+                                                            let (bg, fg, lbl) = if sess_pending {
+                                                                (pal.amber_soft, pal.amber_warn, "待确认")
+                                                            } else {
+                                                                (pal.jade_soft, pal.jade_ok, "后台运行")
+                                                            };
+                                                            r.child(div().flex_shrink_0().px(px(5.5)).py(px(0.5)).rounded_full().bg(bg).text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(lbl))
+                                                        }),
                                                 )
                                                 .child(
                                                     div()

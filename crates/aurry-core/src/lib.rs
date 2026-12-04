@@ -1517,6 +1517,223 @@ impl WorkbenchKernel {
                     bail!("解密失败：密码不正确");
                 }
             }
+            WorkbenchAction::UnlockAllLockedImportFiles {
+                passwords,
+                remember_in_vault,
+            } => {
+                let Some(mut session) = self.import_session.take() else {
+                    bail!("当前没有等待解密的导入任务");
+                };
+                if session.locked_files.is_empty() {
+                    self.import_session = Some(session);
+                    return Ok(());
+                }
+
+                // 解析并去重多口令输入（兼容换行/逗号/中文逗号/分号/中文分号/制表符/空格，且保留含空格整行兜底）
+                let mut user_pwds: Vec<String> = Vec::new();
+                for raw in passwords {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let split_tokens: Vec<&str> = trimmed
+                        .split(['\n', '\r', ',', '，', ';', '；', '\t', ' '])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    for tok in &split_tokens {
+                        let s = (*tok).to_string();
+                        if !user_pwds.contains(&s) {
+                            user_pwds.push(s);
+                        }
+                    }
+                    // 若整行包含空格且未出现分隔符，保留整行作为兼容口令（支持带空格的密码）
+                    if split_tokens.len() > 1
+                        && !trimmed.contains([',', '，', ';', '；', '\n', '\r', '\t'])
+                        && !user_pwds.iter().any(|p| p == trimmed)
+                    {
+                        user_pwds.push(trimmed.to_string());
+                    }
+                }
+
+                let vault_secrets = self
+                    .meta
+                    .list_vault_password_secrets()
+                    .unwrap_or_default();
+                let mut all_secrets: Vec<EphemeralSecret> = user_pwds
+                    .iter()
+                    .map(|p| EphemeralSecret::new(p.clone()))
+                    .collect();
+                for vs in vault_secrets {
+                    if !all_secrets.iter().any(|e| e.expose() == vs.expose()) {
+                        all_secrets.push(vs);
+                    }
+                }
+                let tried_count = all_secrets.len();
+                let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
+
+                let mut unlocked_files_total = 0usize;
+                let mut added_tables_total = 0usize;
+                let mut successful_pwds: Vec<(String, String)> = Vec::new();
+
+                // 最多 3 轮不动点扫描，一次自动打通「加密 ZIP 内含加密 .xlsx/.et」嵌套加密包！
+                for _round in 0..3 {
+                    let pending = std::mem::take(&mut session.locked_files);
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let mut next_locked = Vec::new();
+                    let mut round_unlocked = 0usize;
+
+                    for mut target_locked in pending {
+                        let discovered = match discover_file_sources_with_temp_dir(
+                            &target_locked.path,
+                            &all_secrets,
+                            None,
+                            spill_dir.as_deref(),
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                target_locked.last_error = Some(format!("{}", e));
+                                next_locked.push(target_locked);
+                                continue;
+                            }
+                        };
+
+                        let mut this_unlocked = false;
+                        for src in discovered {
+                            match src {
+                                DiscoveredImportSource::ParsedGrid(raw_sheet) => {
+                                    let hdr = detect_header_row(&raw_sheet.rows);
+                                    if let Ok(staged) = self.duck.stage_parsed_sheet(
+                                        &raw_sheet, hdr, None, None, None, None, true,
+                                    ) {
+                                        self.import_raw_sheets
+                                            .insert(staged.id.clone(), raw_sheet);
+                                        session.tables.push(staged);
+                                        this_unlocked = true;
+                                        added_tables_total += 1;
+                                    }
+                                }
+                                DiscoveredImportSource::StreamedExcelFile(pending_xl) => {
+                                    if let Ok((pairs, still_locked)) = self
+                                        .duck
+                                        .stage_streamed_excel_file(&pending_xl, &all_secrets, None)
+                                    {
+                                        for (staged, desc) in pairs {
+                                            self.import_streamed_excel
+                                                .insert(staged.id.clone(), desc);
+                                            session.tables.push(staged);
+                                            this_unlocked = true;
+                                            added_tables_total += 1;
+                                        }
+                                        if let Some(lk) = still_locked {
+                                            next_locked.push(lk);
+                                        }
+                                    }
+                                }
+                                DiscoveredImportSource::DirectFile(direct) => {
+                                    if let Some(ref tmp) = direct.temp_transcoded_file {
+                                        self.import_temp_files.push(tmp.clone());
+                                    }
+                                    if let Ok(staged) = self.duck.stage_direct_file(&direct) {
+                                        session.tables.push(staged);
+                                        this_unlocked = true;
+                                        added_tables_total += 1;
+                                    }
+                                }
+                                DiscoveredImportSource::Locked(nested_lk) => {
+                                    if nested_lk.path != target_locked.path {
+                                        this_unlocked = true;
+                                        next_locked.push(nested_lk);
+                                    }
+                                }
+                            }
+                        }
+
+                        if this_unlocked {
+                            round_unlocked += 1;
+                            unlocked_files_total += 1;
+                            if remember_in_vault && !user_pwds.is_empty() {
+                                // 仅将实际命中的口令写入密码本，避免无效口令污染密码本
+                                if user_pwds.len() == 1 {
+                                    let p = user_pwds[0].clone();
+                                    if !successful_pwds.iter().any(|(_, x)| x == &p) {
+                                        successful_pwds.push((target_locked.file_name.clone(), p));
+                                    }
+                                } else {
+                                    for cand in &user_pwds {
+                                        if successful_pwds.iter().any(|(_, x)| x == cand) {
+                                            continue;
+                                        }
+                                        let probe = [EphemeralSecret::new(cand.clone())];
+                                        if let Ok(items) = discover_file_sources_with_temp_dir(
+                                            &target_locked.path,
+                                            &probe,
+                                            None,
+                                            spill_dir.as_deref(),
+                                        ) && items.iter().any(|s| {
+                                            !matches!(s, DiscoveredImportSource::Locked(l) if l.path == target_locked.path)
+                                        }) {
+                                            successful_pwds
+                                                .push((target_locked.file_name.clone(), cand.clone()));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            target_locked.last_error = Some(format!(
+                                "已尝试 {} 组口令，未匹配（可追加其他口令再试）",
+                                tried_count
+                            ));
+                            next_locked.push(target_locked);
+                        }
+                    }
+
+                    session.locked_files = next_locked;
+                    if round_unlocked == 0 {
+                        break;
+                    }
+                }
+
+                for (label, pwd) in successful_pwds {
+                    let _ = self.meta.add_vault_password(&label, &pwd);
+                }
+
+                if unlocked_files_total > 0 {
+                    if session.inspected_table_id.is_none()
+                        && let Some(first) = session.tables.first()
+                    {
+                        session.inspected_table_id = Some(first.id.clone());
+                    }
+                    if session.merged_table_name.is_empty()
+                        && let Some(first) = session.tables.first()
+                    {
+                        session.merged_table_name = format!("{}_合并", first.target_table_name);
+                    }
+                    self.import_session = Some(session);
+                    self.refresh_import_inspect_page()?;
+                    self.log_telemetry(
+                        AgentTelemetryKind::WorkspaceLifecycle,
+                        actor,
+                        &format!(
+                            "批量矩阵解锁 {} 个加密文件（新增 {} 张表）",
+                            unlocked_files_total, added_tables_total
+                        ),
+                        None,
+                        None,
+                        Some(added_tables_total as u64),
+                        None,
+                    );
+                } else {
+                    self.import_session = Some(session);
+                    bail!(
+                        "已对全部加密文件批量尝试 {} 组口令，均未匹配，请核对或补充口令",
+                        tried_count
+                    );
+                }
+            }
             WorkbenchAction::UpdateStagedImport {
                 id,
                 target_name,
@@ -2350,6 +2567,22 @@ impl WorkbenchKernel {
         self.meta
             .list_airlock_audit_logs(limit)
             .unwrap_or_else(|_| (Vec::new(), true))
+    }
+
+    /// 在后台静默执行智能助手的 DDL/可逆建表语句，刷新目录缓存而不覆盖用户当前正在浏览的表格视图与编辑器
+    pub fn execute_agent_ddl_sql(&mut self, sql: &str, actor: &str) -> Result<()> {
+        self.duck.execute_raw(sql)?;
+        self.invalidate_catalog_cache();
+        self.log_telemetry(
+            AgentTelemetryKind::SqlExecution,
+            actor,
+            "后台执行建表/视图 DDL（保持当前浏览表不变）",
+            Some(sql),
+            None,
+            None,
+            None,
+        );
+        Ok(())
     }
 
     /// 离线导出空气锁出境合规审计报告至指定目录（含实时 SHA-256 防篡改链校验结论，零涉密明文）

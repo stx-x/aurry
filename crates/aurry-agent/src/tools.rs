@@ -131,7 +131,7 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "sql": { "type": "string", "description": "合法的 DuckDB SQL 语句，含中文标识符请用双引号包裹" },
                     "summary_tag": { "type": "string", "description": "简短中文结果标签（4~12字）" },
-                    "show_in_sheet": { "type": "boolean", "description": "是否将该查询结果直接切出展示在用户全屏表格主画布中，默认 true" }
+                    "show_in_sheet": { "type": "boolean", "description": "是否将该查询结果切出展示在用户全屏表格主画布中（默认 false；仅当用户明确要求打开表格展示且偏好已允许时生效）" }
                 },
                 "required": ["sql"]
             }),
@@ -1061,10 +1061,16 @@ pub fn execute_tool_call_cancellable(
                 .get("summary_tag")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let show_in_sheet = args
-                .get("show_in_sheet")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let allow_sheet_projection = kernel
+                .latest_snapshot()
+                .settings
+                .llm_config
+                .auto_show_sql_in_sheet;
+            let show_in_sheet = allow_sheet_projection
+                && args
+                    .get("show_in_sheet")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
             if sql.is_empty() {
                 return fail_outcome(
@@ -1156,8 +1162,8 @@ pub fn execute_tool_call_cancellable(
                 };
             }
 
-            // L0 / L1 执行
-            if show_in_sheet || verdict.risk == ToolRiskLevel::L1Reversible {
+            // L0 / L1 执行（默认不打扰用户正在浏览的表格视图；仅显式开启自动投影时才切入主表格）
+            if show_in_sheet {
                 let sql_owned = sql.clone();
                 let tag_owned = summary_tag.clone();
                 let res_pair = kernel.call_blocking(move |guard| {
@@ -1250,6 +1256,28 @@ pub fn execute_tool_call_cancellable(
                         };
                     }
                     Err(e) => return fail_outcome(verdict.risk, "SQL 执行出错", e, ms),
+                }
+            } else if verdict.risk == ToolRiskLevel::L1Reversible {
+                let sql_owned = sql.clone();
+                let res_ddl = kernel.call_blocking(move |guard| {
+                    guard.execute_agent_ddl_sql(&sql_owned, "智能助手")
+                });
+                let ms = started.elapsed().as_millis() as u64;
+                match res_ddl.and_then(|r| r) {
+                    Ok(()) => ToolExecutionOutcome {
+                        risk: ToolRiskLevel::L1Reversible,
+                        ok: true,
+                        label_cn: "L1 后台建表/视图".into(),
+                        detail_cn: format!("{} · {} 毫秒", verdict.summary_cn, ms),
+                        llm_result_text: "SQL 建表/视图语句已在后台成功执行，库表目录已更新（未打断用户当前浏览表格）。".into(),
+                        elapsed_ms: ms,
+                        artifact: None,
+                        charts: Vec::new(),
+                        pending_l2_approval: None,
+                        tweaks: Vec::new(),
+                        snapshot_mutated: true,
+                    },
+                    Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "DDL 执行出错", e, ms),
                 }
             } else {
                 // 统一并发宪章：完全无锁取得只读连接池与敏感度映射，直接走独立 agent_conn（0 阻塞 Actor / UI）

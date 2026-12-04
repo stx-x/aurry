@@ -1022,12 +1022,147 @@ impl AurryWorkspace {
                     .flex_col()
                     .gap(px(7.0))
                     .when(!locked_items.is_empty(), |el| {
+                        let locked_total = session.locked_files.len();
+                        let remember = self.io.import_remember_password;
                         el.child(
                             div()
                                 .pb(px(4.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(7.0))
+                                // 统一批量多口令矩阵解锁舱（一次将所有候选密码全量尝试全部待解锁文件）
+                                .child(
+                                    div()
+                                        .p(px(11.0))
+                                        .rounded(px(10.0))
+                                        .bg(pal.amber_soft)
+                                        .border_1()
+                                        .border_color(pal.amber_warn.opacity(0.75))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(vec_icon(
+                                                            IconName::LockKeyhole,
+                                                            13.0,
+                                                            pal.amber_warn,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(ts.micro)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(pal.ink_primary)
+                                                                .child(format!(
+                                                                    "批量多口令解锁（{} 个加密文件）",
+                                                                    locked_total
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(30.0))
+                                                .px(px(8.5))
+                                                .rounded(px(7.0))
+                                                .bg(pal.surface)
+                                                .border_1()
+                                                .border_color(pal.border_strong)
+                                                .flex()
+                                                .items_center()
+                                                .text_color(pal.ink_primary)
+                                                .child(
+                                                    Input::new(&self.io.import_password_input)
+                                                        .appearance(false),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.ink_muted)
+                                                .child("支持一次填入多个密码（空格 / 逗号 / 分号分隔），将自动连同密码本对全部加密文件矩阵试探"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("rail-batch-rem-pwd")
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.5))
+                                                        .text_size(px(10.5))
+                                                        .text_color(pal.ink_secondary)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.io.import_remember_password =
+                                                                !this.io.import_remember_password;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(Self::render_micro_switch(
+                                                            remember,
+                                                            pal.amber_warn,
+                                                            pal,
+                                                        ))
+                                                        .child("记住命中口令"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("rail-batch-unlock-go")
+                                                        .cursor_pointer()
+                                                        .h(px(25.0))
+                                                        .px(px(12.0))
+                                                        .rounded_full()
+                                                        .bg(pal.amber_warn)
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.on_amber())
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            let raw = this
+                                                                .io
+                                                                .import_password_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let rem =
+                                                                this.io.import_remember_password;
+                                                            this.apply_action(
+                                                                WorkbenchAction::UnlockAllLockedImportFiles {
+                                                                    passwords: vec![raw],
+                                                                    remember_in_vault: rem,
+                                                                },
+                                                                "用户",
+                                                                win,
+                                                                cx,
+                                                            );
+                                                            this.io
+                                                                .import_password_input
+                                                                .update(cx, |s, cx| {
+                                                                    s.set_value("", win, cx)
+                                                                });
+                                                        }))
+                                                        .child(format!(
+                                                            "批量解锁全部 ({})",
+                                                            locked_total
+                                                        )),
+                                                ),
+                                        ),
+                                )
                                 .children(locked_items),
                         )
                     })
@@ -1037,7 +1172,9 @@ impl AurryWorkspace {
 
     fn format_badge_style(source_format: &str, pal: InkPalette) -> (&'static str, Hsla, Hsla) {
         let upper = source_format.to_ascii_uppercase();
-        if upper.contains("XLSX") || upper.contains("EXCEL") {
+        if upper.contains("WPS") || upper.contains(".ET") {
+            ("WPS", pal.jade_soft, pal.jade_ok)
+        } else if upper.contains("XLSX") || upper.contains("EXCEL") {
             ("XLSX", pal.jade_soft, pal.jade_ok)
         } else if upper.contains("XLS") {
             ("XLS", pal.jade_soft, pal.jade_ok)
@@ -1058,104 +1195,47 @@ impl AurryWorkspace {
         lf: &LockedImportFile,
         pal: InkPalette,
         ts: TypeScale,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let locked_id = lf.id.clone();
-        let remember = self.io.import_remember_password;
-
         div()
             .id(("imp-rail-locked", idx))
-            .p(px(11.0))
-            .rounded(px(10.0))
-            .bg(pal.amber_soft)
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(9.0))
+            .bg(pal.surface_subtle)
             .border_1()
-            .border_color(pal.amber_warn.opacity(0.65))
+            .border_color(pal.amber_warn.opacity(0.42))
             .flex()
             .flex_col()
-            .gap(px(8.5))
+            .gap(px(3.5))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.5))
-                    .child(vec_icon(IconName::LockKeyhole, 13.0, pal.amber_warn))
+                    .child(vec_icon(IconName::LockKeyhole, 12.0, pal.amber_warn))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(ts.micro)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
                             .child(lf.file_name.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(28.0))
-                    .px(px(8.5))
-                    .rounded(px(7.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border_strong)
-                    .flex()
-                    .items_center()
-                    .text_color(pal.ink_primary)
-                    .child(Input::new(&self.io.import_password_input).appearance(false)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id(("rail-rem-pwd", idx))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.5))
-                            .text_size(px(10.5))
-                            .text_color(pal.ink_secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.io.import_remember_password = !this.io.import_remember_password;
-                                cx.notify();
-                            }))
-                            .child(Self::render_micro_switch(remember, pal.amber_warn, pal))
-                            .child("记住密码"),
                     )
                     .child(
                         div()
-                            .id(("rail-unlock-go", idx))
-                            .cursor_pointer()
-                            .h(px(24.0))
-                            .px(px(11.0))
+                            .flex_shrink_0()
+                            .px(px(5.5))
+                            .py(px(1.0))
                             .rounded_full()
-                            .bg(pal.amber_warn)
-                            .hover(|s| s.opacity(0.9))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.on_amber())
-                            .on_click(cx.listener(move |this, _, win, cx| {
-                                let pwd = this.io.import_password_input.read(cx).value().to_string();
-                                let rem = this.io.import_remember_password;
-                                this.apply_action(
-                                    WorkbenchAction::UnlockLockedImportFile {
-                                        locked_id: locked_id.clone(),
-                                        password: pwd,
-                                        remember_in_vault: rem,
-                                    },
-                                    "用户",
-                                    win,
-                                    cx,
-                                );
-                                this.io.import_password_input
-                                    .update(cx, |s, cx| s.set_value("", win, cx));
-                            }))
-                            .child("解锁"),
+                            .bg(pal.amber_soft)
+                            .text_size(px(9.0))
+                            .text_color(pal.amber_warn)
+                            .child("待解锁"),
                     ),
             )
             .when_some(lf.last_error.clone(), |d, err| {

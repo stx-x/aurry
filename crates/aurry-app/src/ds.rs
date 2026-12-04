@@ -145,6 +145,7 @@ pub(crate) mod ui {
 mod guard {
     /// 全部视图与交互源文件（不含 palette.rs 与本文件）
     const VIEW_SOURCES: &[(&str, &str)] = &[
+        ("agent_cards.rs", include_str!("agent_cards.rs")),
         ("agent_inspector.rs", include_str!("agent_inspector.rs")),
         ("agent_markdown.rs", include_str!("agent_markdown.rs")),
         ("agent_popovers.rs", include_str!("agent_popovers.rs")),
@@ -166,6 +167,7 @@ mod guard {
         ("ui_kit.rs", include_str!("ui_kit.rs")),
         ("workspace.rs", include_str!("workspace.rs")),
         ("workspace_agent.rs", include_str!("workspace_agent.rs")),
+        ("workspace_agent_sessions.rs", include_str!("workspace_agent_sessions.rs")),
         ("workspace_editor.rs", include_str!("workspace_editor.rs")),
         ("workspace_io.rs", include_str!("workspace_io.rs")),
         ("workspace_llm.rs", include_str!("workspace_llm.rs")),
@@ -177,18 +179,20 @@ mod guard {
         ("workspace.rs", 2_950),
         ("sheet_view.rs", 2_750),
         ("control_assistant.rs", 2_250),
-        ("agent_view.rs", 2_100),
         ("workspace_agent.rs", 2_000),
+        ("agent_view.rs", 1_950),
         ("control_security.rs", 1_800),
         ("control_view.rs", 1_650),
         ("sheet_chamber.rs", 920),
         ("agent_popovers.rs", 800),
         ("workspace_io.rs", 750),
+        ("agent_cards.rs", 680),
         ("workspace_llm.rs", 650),
         ("sheet_overlays.rs", 540),
         ("airlock_diff_view.rs", 520),
         ("workspace_editor.rs", 500),
         ("agent_markdown.rs", 480),
+        ("workspace_agent_sessions.rs", 320),
         ("workspace_state.rs", 260),
     ];
 

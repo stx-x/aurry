@@ -196,7 +196,7 @@ impl AurryWorkspace {
         } else {
             None
         };
-        let is_streaming = self.agent.agent_streaming_cancel.is_some();
+        let is_streaming = self.is_active_session_running();
 
         let ctx_anchor = match (&self.snapshot.focused_table, &self.sheet.focused_sheet_column) {
             (Some(t), Some(col)) => format!("{} · {}", t.name, col),
@@ -205,19 +205,41 @@ impl AurryWorkspace {
         };
 
         let in_agent_space = self.snapshot.stage == SpatialStage::AgentSpace;
-        let active_decision: Option<(usize, crate::agent_view::PendingUserDecision)> = self
-            .agent.agent_turns
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(ti, t)| {
-                let dec = t.pending_decision.as_ref()?;
-                if dec.answered_choice.is_none() {
-                    Some((ti, dec.clone()))
-                } else {
-                    None
-                }
-            });
+        // 在沉浸对话页内方案卡与审批卡已直接内联于对话流，非沉浸页（如看表态）才在指令舱上方浮现悬浮确认卡
+        let active_decision: Option<(usize, crate::agent_view::PendingUserDecision)> = if !in_agent_space {
+            self.agent
+                .agent_turns
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(ti, t)| {
+                    let dec = t.pending_decision.as_ref()?;
+                    if dec.answered_choice.is_none() && dec.reply_tx.lock().is_some() {
+                        Some((ti, dec.clone()))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let active_approval: Option<(usize, crate::agent_view::PendingToolApproval)> = if !in_agent_space {
+            self.agent
+                .agent_turns
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(ti, t)| {
+                    let appr = t.pending_approval.as_ref()?;
+                    if appr.decision_receipt.is_none() && appr.reply_tx.lock().is_some() {
+                        Some((ti, appr.clone()))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let show_floating_reply =
             !in_agent_space && self.agent.agent_floating_bubble_open && !self.agent.agent_turns.is_empty();
         let show_chips = !has_input
@@ -225,6 +247,7 @@ impl AurryWorkspace {
             && slash_query.is_none()
             && !show_floating_reply
             && active_decision.is_none()
+            && active_approval.is_none()
             && self.status_toast.is_none();
         let suggest_key = self.suggestion_context_key();
         let can_ai_suggest = self.can_request_ai_suggestions();
@@ -270,7 +293,7 @@ impl AurryWorkspace {
             .when(show_floating_reply, |el| {
                 el.child(self.render_floating_agent_reply_card(capsule_width, pal, ts, cx))
             })
-            // 0.2. v4.5 高质感悬浮决策问询卡（锚定于智能对话框正上方 · 自动折行零裁切 · 点选或直接键入回复）
+            // 0.2. 非沉浸页悬浮决策问询卡
             .when_some(active_decision, |el, (dec_turn_idx, dec)| {
                 el.child(self.render_floating_user_decision_card(
                     dec_turn_idx,
@@ -280,6 +303,126 @@ impl AurryWorkspace {
                     ts,
                     cx,
                 ))
+            })
+            // 0.25. 非沉浸页悬浮高危/写改审批提醒条
+            .when_some(active_approval, |el, (appr_turn_idx, appr)| {
+                let title = appr.request.title.clone();
+                let is_l2 = appr.request.is_l2_mutation_preview;
+                let fork_name = appr
+                    .request
+                    .suggested_new_table
+                    .clone()
+                    .unwrap_or_else(|| "结果表_修改版".into());
+                el.child(
+                    div()
+                        .id("hud-approval-dock-card")
+                        .occlude()
+                        .w(capsule_width)
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(pal.amber_soft)
+                        .border_1()
+                        .border_color(pal.amber_warn)
+                        .shadow(pal.popover_shadow())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(vec_icon(IconName::TriangleAlert, 14.0, pal.amber_warn))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(ts.caption)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.ink_primary)
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("hud-appr-ok")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(pal.jade_ok)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.jade_fg)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_pending_tool_approval(
+                                                appr_turn_idx,
+                                                aurry_agent::ToolApprovalDecision::Approve,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if is_l2 { "确认生效" } else { "批准执行" }),
+                                )
+                                .when(is_l2, |r| {
+                                    r.child(
+                                        div()
+                                            .id("hud-appr-fork")
+                                            .cursor_pointer()
+                                            .px(px(9.5))
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .bg(pal.glass_pill)
+                                            .border_1()
+                                            .border_color(pal.accent_border)
+                                            .text_size(px(10.5))
+                                            .text_color(pal.accent)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.answer_pending_tool_approval(
+                                                    appr_turn_idx,
+                                                    aurry_agent::ToolApprovalDecision::SaveAsNewTable(
+                                                        fork_name.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("另存新表"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("hud-appr-reject")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(pal.glass_pill)
+                                        .border_1()
+                                        .border_color(pal.glass_border)
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_muted)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_pending_tool_approval(
+                                                appr_turn_idx,
+                                                aurry_agent::ToolApprovalDecision::Reject(None),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("拒绝"),
+                                ),
+                        ),
+                )
             })
             // 0.5. 动态情境灵光悬浮条（极简毛玻璃精工胶囊，悬停预告完整指令，支持一键调用大模型定制建议）
             .when(!contextual_chips.is_empty(), |el| {

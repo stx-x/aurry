@@ -14,9 +14,10 @@ pub use airlock::{
 };
 pub use harness::{
     AgentEvent, AgentRuntime, AgentSessionState, HarnessPhase, HarnessStateMachine,
-    HarnessTransition, HistoryTurnBrief, UserDecisionOption, UserDecisionRequest,
-    build_context_lens_snapshot, compute_contextual_chips, estimate_cjk_tokens,
-    infer_chart_spec_from_table, parse_ai_suggestion_chips,
+    HarnessTransition, HistoryTurnBrief, ToolApprovalDecision, ToolApprovalRequest,
+    UserDecisionOption, UserDecisionRequest, build_context_lens_snapshot,
+    build_pre_exec_approval_request, compute_contextual_chips, estimate_cjk_tokens,
+    infer_chart_spec_from_table, parse_ai_suggestion_chips, parse_ask_user_args,
 };
 pub use llm::{
     ChatMessage, LlmStreamOutput, ToolCallItem, ToolDefinition, probe_llm_endpoint_and_models,

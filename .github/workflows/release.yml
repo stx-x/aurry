@@ -27,6 +27,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
 
 jobs:
   prepare:
@@ -97,13 +98,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # 与 ci.yml 共享 main 分支预热的 release 缓存（避免 Tag Ref 每次冷编 40 分钟 DuckDB C++）
       - name: Cache Cargo dependencies & target
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: "aurry-release-v3-${{ matrix.target }}"
+          cache-all-crates: true
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked --target ${{ matrix.target }}
+      # 统一使用 --profile release 运行测试与构建主程序，彻底消除 dev + release 重复编译 DuckDB/GPUI/RustPython（单次提速 2.5×~10×）
+      - name: Run workspace tests (release profile)
+        run: cargo test --profile release --workspace --locked --target ${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin aurry
@@ -185,7 +189,10 @@ jobs:
                           <string>csv</string>
                           <string>tsv</string>
                           <string>xlsx</string>
+                          <string>xlsm</string>
                           <string>xls</string>
+                          <string>et</string>
+                          <string>ett</string>
                           <string>parquet</string>
                       </array>
                   </dict>

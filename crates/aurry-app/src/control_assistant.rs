@@ -859,6 +859,40 @@ impl AurryWorkspace {
                         pal,
                     )),
             )
+            .child(div().h(px(1.0)).w_full().bg(pal.hairline))
+            // 7. 助手查询结果自动投影表格开关（默认关闭，不打断用户当前看表）
+            .child(
+                div()
+                    .id("pro-toggle-auto-sheet")
+                    .cursor_pointer()
+                    .py(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        let mut next = this.snapshot.settings.llm_config.clone();
+                        next.auto_show_sql_in_sheet = !next.auto_show_sql_in_sheet;
+                        this.apply_action(
+                            WorkbenchAction::UpdateLlmConfig {
+                                config: next,
+                                api_key: None,
+                            },
+                            "用户",
+                            win,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(div().text_size(ts.body).font_weight(FontWeight::MEDIUM).text_color(pal.ink_primary).child("助手查询自动投影到表格浏览页"))
+                            .child(div().text_size(ts.micro).text_color(pal.ink_muted).child("默认关闭：助手执行 SQL 仅在产物栏展示并支持一键载入表格，不再覆盖你正在浏览的数据表")),
+                    )
+                    .child(Self::render_micro_switch(cfg.auto_show_sql_in_sheet, pal.pulse, pal)),
+            )
     }
 
     // ── 各模块内部透明毛玻璃子块 ───────────────────────────────────────────────

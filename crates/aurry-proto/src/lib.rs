@@ -953,6 +953,9 @@ pub struct LlmConfig {
     pub custom_system_prompt: String,
     #[serde(default = "default_auto_ai_suggestions")]
     pub auto_ai_suggestions: bool,
+    /// 允许智能助手将 `execute_sql` 查询结果自动覆盖展示到主表格浏览页（默认关闭，不打断用户当前看表）
+    #[serde(default)]
+    pub auto_show_sql_in_sheet: bool,
     #[serde(default = "default_intranet_cidrs")]
     pub intranet_cidr_whitelist: Vec<String>,
 }
@@ -977,6 +980,7 @@ impl Default for LlmConfig {
             assistant_style: AssistantStyle::Analyst,
             custom_system_prompt: String::new(),
             auto_ai_suggestions: default_auto_ai_suggestions(),
+            auto_show_sql_in_sheet: false,
             intranet_cidr_whitelist: default_intranet_cidrs(),
         }
     }
@@ -1710,6 +1714,11 @@ pub enum WorkbenchAction {
     UnlockLockedImportFile {
         locked_id: String,
         password: String,
+        remember_in_vault: bool,
+    },
+    /// 批量多口令矩阵解锁：一次将用户提供的全部候选口令（+ 本机密码本）全量尝试所有待解锁文件（支持嵌套加密包）
+    UnlockAllLockedImportFiles {
+        passwords: Vec<String>,
         remember_in_vault: bool,
     },
     /// 在预演画卷或全屏深看中微调单张待导表（目标表名、Schema、勾选状态、表头行号）

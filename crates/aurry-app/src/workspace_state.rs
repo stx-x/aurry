@@ -12,7 +12,7 @@ use std::time::Instant;
 use aurry_agent::{AgentRuntime, AgentSessionState};
 use aurry_proto::{
     AirlockDiffReport, AssetClassificationItem, ColumnProfile, ContextualChip, ExportFormat,
-    LlmProbeReport, SchemaCompletionItem, SheetPage, TableRef, TemporalGranularity,
+    LlmProbeReport, SchemaCompletionItem, SheetPage, SpatialStage, TableRef, TemporalGranularity,
 };
 use gpui_kit::component::input::{EditorState, InputState, TextareaState};
 use gpui_kit::component::resizable::ResizableState;
@@ -82,6 +82,14 @@ pub(crate) struct SheetDomainState {
     pub(crate) sheet_fetch_cancel: CancellationToken,
 }
 
+/// 单个并发运行中的后台星轨会话句柄（切换会话不中断；Drop 时自动回收 Task）
+pub(crate) struct RunningAgentSession {
+    pub(crate) turn_id: usize,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) started_at: Instant,
+    pub(crate) _task: Task<()>,
+}
+
 /// 智能助手与多轮星轨会话领域状态
 pub(crate) struct AgentDomainState {
     pub(crate) agent_runtime: Arc<AgentRuntime>,
@@ -94,7 +102,8 @@ pub(crate) struct AgentDomainState {
     pub(crate) next_agent_session_id: usize,
     pub(crate) agent_session_menu_open: bool,
     pub(crate) selected_agent_turn: Option<usize>,
-    pub(crate) agent_streaming_cancel: Option<Arc<AtomicBool>>,
+    /// 按 `session_uid` 托管的并发运行会话表（支持多个星轨会话同时后台推演，切换绝不打断）
+    pub(crate) running_sessions: HashMap<String, RunningAgentSession>,
     pub(crate) agent_floating_bubble_open: bool,
     pub(crate) agent_thinking_expanded: HashSet<usize>,
     pub(crate) agent_right_tab: AgentRightTab,
@@ -104,6 +113,10 @@ pub(crate) struct AgentDomainState {
     pub(crate) agent_scroll_handle: ScrollHandle,
     pub(crate) agent_auto_follow: bool,
     pub(crate) agent_scroll_show_bottom_pill: bool,
+    /// 当前会话离开沉浸页或切换会话时捕获的精确滚动像素锚点，返回时布局完成后无抖动还原
+    pub(crate) saved_scroll_y: Option<f32>,
+    pub(crate) pending_scroll_restore: bool,
+    pub(crate) unread_while_scrolled: bool,
     pub(crate) hud_reply_scroll_handle: ScrollHandle,
     pub(crate) hud_reply_auto_follow: bool,
     pub(crate) selected_artifact_step: HashMap<usize, Option<usize>>,
@@ -112,13 +125,14 @@ pub(crate) struct AgentDomainState {
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
     pub(crate) agent_model_menu_open: bool,
-    pub(crate) agent_turn_started_at: Option<Instant>,
 }
 
 /// 设置中心、涉密护栏治理台与大模型连接控制面领域状态
 pub(crate) struct ControlDomainState {
     pub(crate) control_section: ControlSection,
     pub(crate) security_subtab: SecuritySubTab,
+    /// 记录进入设置页前的原舞台（从沉浸对话进设置后返回仍直达沉浸对话）
+    pub(crate) pre_control_stage: Option<SpatialStage>,
     pub(crate) asset_radar_items: Vec<AssetClassificationItem>,
     pub(crate) asset_radar_search_input: Entity<InputState>,
     pub(crate) airlock_sim_input: Entity<TextareaState>,
@@ -185,7 +199,7 @@ pub(crate) struct WorkspaceTasks {
     pub(crate) sheet_tile_slot: LatestTask,
     pub(crate) profile_slot: LatestTask,
     pub(crate) export_slot: LatestTask,
-    pub(crate) agent_slot: LatestTask,
+    pub(crate) agent_scroll_restore_slot: LatestTask,
     pub(crate) agent_snap_refresh_slot: LatestTask,
     pub(crate) agent_stream_ticker_slot: LatestTask,
     pub(crate) ai_suggestions_slot: LatestTask,

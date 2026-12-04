@@ -16,8 +16,7 @@ use crate::llm::{
     ChatMessage, probe_llm_endpoint_and_models, stream_llm_with_airlock, test_llm_connectivity,
 };
 use crate::tools::{
-    AgentArtifactPayload, AskUserArgs, build_unified_tool_definitions,
-    execute_tool_call_cancellable,
+    AgentArtifactPayload, build_unified_tool_definitions, execute_tool_call_cancellable,
 };
 
 /// 交互式意图澄清单个可选项（供 GPUI 决策卡片渲染）
@@ -35,6 +34,127 @@ pub struct UserDecisionRequest {
     pub context_hint: Option<String>,
     pub options: Vec<UserDecisionOption>,
     pub allow_custom: bool,
+}
+
+/// 高风险工具或数据写变更的交互式审批请求（挂起等待用户在卡片点击批准/另存新表/拒绝后无缝续跑）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolApprovalRequest {
+    pub title: String,
+    pub tool_name: String,
+    pub risk: ToolRiskLevel,
+    pub summary: String,
+    pub target_label: Option<String>,
+    pub affected_rows: Option<u64>,
+    pub preview_code: Option<String>,
+    /// 为 true 时表示 DuckDB 已生成 L2 原地修改差异预演，卡片额外展示「另存为新表」与「查看差异表」按钮
+    #[serde(default)]
+    pub is_l2_mutation_preview: bool,
+    #[serde(default)]
+    pub suggested_new_table: Option<String>,
+}
+
+/// 用户对审批卡片做出的裁决（通过 `oneshot` 频道实时唤醒后台 Agent）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolApprovalDecision {
+    Approve,
+    SaveAsNewTable(String),
+    Reject(Option<String>),
+}
+
+impl ToolApprovalDecision {
+    pub fn receipt_label(&self) -> String {
+        match self {
+            Self::Approve => "已批准并生效".to_string(),
+            Self::SaveAsNewTable(name) => format!("已另存为新表「{}」", name),
+            Self::Reject(Some(r)) if !r.trim().is_empty() => format!("已拒绝（{}）", r.trim()),
+            Self::Reject(_) => "已拒绝取消".to_string(),
+        }
+    }
+}
+
+/// 容错解析 `ask_user` 入参：兼容标准对象数组、纯字符串数组 `["方案A", "方案B"]` 与常见别名字段，永不静默丢弃选项
+pub fn parse_ask_user_args(raw: &str) -> UserDecisionRequest {
+    let val: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    let question = val
+        .get("question")
+        .or_else(|| val.get("prompt"))
+        .or_else(|| val.get("message"))
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("请确认您的处理偏好：")
+        .to_string();
+    let context_hint = val
+        .get("context_hint")
+        .or_else(|| val.get("context"))
+        .or_else(|| val.get("hint"))
+        .or_else(|| val.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let allow_custom = val
+        .get("allow_custom")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut options: Vec<UserDecisionOption> = Vec::new();
+    if let Some(arr) = val
+        .get("options")
+        .or_else(|| val.get("choices"))
+        .or_else(|| val.get("items"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let lbl = s.trim();
+                if !lbl.is_empty() {
+                    options.push(UserDecisionOption {
+                        label: lbl.to_string(),
+                        description: None,
+                        recommended: options.is_empty(),
+                    });
+                }
+            } else if let Some(obj) = item.as_object() {
+                let lbl = obj
+                    .get("label")
+                    .or_else(|| obj.get("title"))
+                    .or_else(|| obj.get("name"))
+                    .or_else(|| obj.get("text"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !lbl.is_empty() {
+                    let desc = obj
+                        .get("description")
+                        .or_else(|| obj.get("desc"))
+                        .or_else(|| obj.get("detail"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let rec = obj
+                        .get("recommended")
+                        .or_else(|| obj.get("default"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    options.push(UserDecisionOption {
+                        label: lbl.to_string(),
+                        description: desc,
+                        recommended: rec,
+                    });
+                }
+            }
+        }
+    }
+
+    UserDecisionRequest {
+        question,
+        context_hint,
+        options,
+        allow_custom,
+    }
 }
 
 /// Agent Harness 显式状态机阶段（可审计、可回放、驱动 UI 实时状态指示与合法转移校验）
@@ -98,9 +218,10 @@ impl HarnessPhase {
             Self::AwaitingUserDecision => {
                 matches!(next, Self::ToolExecuting | Self::Thinking | Self::StreamingAnswer)
             }
-            Self::AwaitingL2Approval => {
-                matches!(next, Self::StreamingAnswer | Self::Completed)
-            }
+            Self::AwaitingL2Approval => matches!(
+                next,
+                Self::ToolExecuting | Self::Thinking | Self::StreamingAnswer | Self::Completed
+            ),
             Self::StreamingAnswer => matches!(next, Self::Completed | Self::ToolExecuting),
             Self::Completed | Self::Failed | Self::Cancelled => false,
         }
@@ -206,6 +327,11 @@ pub enum AgentEvent {
     NeedUserDecision {
         request: UserDecisionRequest,
         reply_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    },
+    /// 交互式高危操作/写改审批卡片：Agent 挂起等待用户点击批准/另存新表/拒绝后原地继续
+    NeedToolApproval {
+        request: ToolApprovalRequest,
+        reply_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<ToolApprovalDecision>>>>,
     },
     ArtifactReady(AgentArtifactPayload),
     ChartReady(AgentChartSpec),
@@ -1016,7 +1142,6 @@ async fn run_agent_loop(
         messages.push(assistant_tc_msg.clone());
         turn_steps.push(assistant_tc_msg);
 
-        let mut hit_l2_pause = false;
         for tc in &out.tool_calls {
             if cancel.load(Ordering::Relaxed) {
                 fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "工具执行前已停止");
@@ -1038,7 +1163,7 @@ async fn run_agent_loop(
                 input_code: input_code.clone(),
             });
 
-            // v4.5 交互式意图澄清挂起/恢复协议（tokio::sync::oneshot）
+            // 1. 交互式意图澄清挂起/恢复协议（容错解析 + tokio::sync::oneshot）
             if tc.name == "ask_user" {
                 fsm.transition_and_emit(
                     &tx,
@@ -1046,28 +1171,7 @@ async fn run_agent_loop(
                     step + 1,
                     "挂起等待用户选择处理方案",
                 );
-                let parsed: AskUserArgs = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| {
-                    AskUserArgs {
-                        question: "请确认您的处理偏好：".into(),
-                        context_hint: None,
-                        options: Vec::new(),
-                        allow_custom: true,
-                    }
-                });
-                let request = UserDecisionRequest {
-                    question: parsed.question,
-                    context_hint: parsed.context_hint,
-                    options: parsed
-                        .options
-                        .into_iter()
-                        .map(|o| UserDecisionOption {
-                            label: o.label,
-                            description: o.description,
-                            recommended: o.recommended,
-                        })
-                        .collect(),
-                    allow_custom: parsed.allow_custom,
-                };
+                let request = parse_ask_user_args(&tc.arguments);
                 let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel::<String>();
                 let reply_slot = Arc::new(Mutex::new(Some(reply_tx)));
                 let _ = tx.send(AgentEvent::NeedUserDecision {
@@ -1094,28 +1198,36 @@ async fn run_agent_loop(
                     return;
                 };
                 let elapsed_ms = decision_started.elapsed().as_millis() as u64;
+                let cancelled_choice = user_choice == "__CANCEL_DECISION__";
+                let (detail_lbl, llm_feedback) = if cancelled_choice {
+                    (
+                        "用户跳过/取消问询".to_string(),
+                        "用户取消了本次方案问询。请不要重复追问，直接用安全只读方式给出建议或说明即可。".to_string(),
+                    )
+                } else {
+                    (
+                        format!("已选择：{}", user_choice),
+                        format!("用户已确认选择方案：「{}」。请直接据此继续执行。", user_choice),
+                    )
+                };
                 let _ = tx.send(AgentEvent::ToolFinished {
                     name: tc.name.clone(),
                     risk: ToolRiskLevel::L0ReadOnly,
-                    ok: true,
+                    ok: !cancelled_choice,
                     label: "用户方案确认".into(),
-                    detail: format!("已选择：{}", user_choice),
+                    detail: detail_lbl,
                     elapsed_ms,
                     snapshot_mutated: false,
                     input_code,
                 });
-                let tool_msg = ChatMessage::tool_result(
-                    tc.id.clone(),
-                    tc.name.clone(),
-                    format!("用户已确认选择方案：「{}」。请直接据此继续执行。", user_choice),
-                );
+                let tool_msg = ChatMessage::tool_result(tc.id.clone(), tc.name.clone(), llm_feedback);
                 messages.push(tool_msg.clone());
                 turn_steps.push(tool_msg);
                 continue;
             }
 
-            // 按用户设定的工具审批策略（ReadOnly / Strict / Standard）拦截越权写入工具
-            let blocked_by_policy: Option<String> = match cfg.tool_approval_mode {
+            // 2. 纯只读策略直接拦截写入/导出工具
+            let blocked_by_readonly: Option<String> = match cfg.tool_approval_mode {
                 ToolApprovalMode::ReadOnly
                     if matches!(
                         tc.name.as_str(),
@@ -1127,13 +1239,66 @@ async fn run_agent_loop(
                 {
                     Some("当前处于「纯只读」工具策略，已拦截写入/导出操作；如需只读多表分析与画图请使用 run_python_workbench。".into())
                 }
-                ToolApprovalMode::Strict if tc.name == "run_python_cleaning" => {
-                    Some("当前处于「严格审阅」策略：请改用 `run_python_workbench` 并调用 `aurry.stage_table(...)` 写入影子分区待用户确认。".into())
-                }
                 _ => None,
             };
 
-            let outcome = if let Some(msg) = blocked_by_policy {
+            // 3. 执行前交互式审批（L2 DROP/TRUNCATE/ALTER 或 严格审阅模式下的写改/导出工具）
+            let pre_approval_req = if blocked_by_readonly.is_none() {
+                build_pre_exec_approval_request(
+                    &tc.name,
+                    &tc.arguments,
+                    cfg.tool_approval_mode,
+                    input_code.as_deref(),
+                )
+            } else {
+                None
+            };
+            let mut effective_approval_mode = cfg.tool_approval_mode;
+            let mut approved_l2_ddl_sql: Option<String> = None;
+            let mut rejected_pre_exec: Option<String> = None;
+
+            if let Some(req) = pre_approval_req {
+                let is_l2_ddl = tc.name == "execute_sql" && req.risk == ToolRiskLevel::L2Destructive;
+                let preview_sql = req.preview_code.clone();
+                let Some(decision) =
+                    await_tool_approval(&tx, &mut fsm, step + 1, req, &cancel).await
+                else {
+                    fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "审批挂起期间取消");
+                    session.lock().last_phase_trace = fsm.history().to_vec();
+                    let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
+                    return;
+                };
+                match decision {
+                    ToolApprovalDecision::Approve => {
+                        fsm.transition_and_emit(
+                            &tx,
+                            HarnessPhase::ToolExecuting,
+                            step + 1,
+                            format!("已获批执行：{}", friendly_tool_label(&tc.name)),
+                        );
+                        if is_l2_ddl {
+                            approved_l2_ddl_sql = preview_sql;
+                        } else {
+                            effective_approval_mode = ToolApprovalMode::Standard;
+                        }
+                    }
+                    ToolApprovalDecision::SaveAsNewTable(_) => {
+                        rejected_pre_exec = Some("当前语句不支持另存新表，操作已取消。".into());
+                    }
+                    ToolApprovalDecision::Reject(reason) => {
+                        let suffix = reason
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|r| format!("（原因：{}）", r.trim()))
+                            .unwrap_or_default();
+                        rejected_pre_exec = Some(format!(
+                            "用户已拒绝批准该操作{}。请尊重用户决定，不要重复发起同一高危操作。",
+                            suffix
+                        ));
+                    }
+                }
+            }
+
+            let mut outcome = if let Some(msg) = blocked_by_readonly.or(rejected_pre_exec) {
                 crate::tools::ToolExecutionOutcome {
                     risk: ToolRiskLevel::L2Destructive,
                     ok: false,
@@ -1147,13 +1312,64 @@ async fn run_agent_loop(
                     tweaks: Vec::new(),
                     pending_l2_approval: None,
                 }
+            } else if let Some(ddl_sql) = approved_l2_ddl_sql {
+                let k_ddl = kernel.clone();
+                let sql_exec = ddl_sql.clone();
+                let t0 = std::time::Instant::now();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _write_scope = AgentWriteScope::enter(k_ddl.clone());
+                    k_ddl.call_blocking(move |guard| guard.execute_agent_ddl_sql(&sql_exec, "用户已批准·智能助手"))
+                })
+                .await;
+                let ms = t0.elapsed().as_millis() as u64;
+                match res {
+                    Ok(Ok(Ok(()))) => crate::tools::ToolExecutionOutcome {
+                        risk: ToolRiskLevel::L2Destructive,
+                        ok: true,
+                        label_cn: "L2 已批执行".into(),
+                        detail_cn: format!("已按用户批准完成执行 · {} 毫秒", ms),
+                        llm_result_text: "用户已批准该高危 SQL 并成功执行，目录已同步更新。".into(),
+                        elapsed_ms: ms,
+                        snapshot_mutated: true,
+                        artifact: None,
+                        charts: Vec::new(),
+                        tweaks: Vec::new(),
+                        pending_l2_approval: None,
+                    },
+                    Ok(Ok(Err(e))) | Ok(Err(e)) => crate::tools::ToolExecutionOutcome {
+                        risk: ToolRiskLevel::L2Destructive,
+                        ok: false,
+                        label_cn: "L2 执行失败".into(),
+                        detail_cn: format!("执行失败：{}", e),
+                        llm_result_text: format!("用户已批准但执行报错：{}", e),
+                        elapsed_ms: ms,
+                        snapshot_mutated: false,
+                        artifact: None,
+                        charts: Vec::new(),
+                        tweaks: Vec::new(),
+                        pending_l2_approval: None,
+                    },
+                    Err(e) => crate::tools::ToolExecutionOutcome {
+                        risk: ToolRiskLevel::L2Destructive,
+                        ok: false,
+                        label_cn: "L2 执行异常".into(),
+                        detail_cn: format!("线程异常：{}", e),
+                        llm_result_text: format!("线程异常：{}", e),
+                        elapsed_ms: ms,
+                        snapshot_mutated: false,
+                        artifact: None,
+                        charts: Vec::new(),
+                        tweaks: Vec::new(),
+                        pending_l2_approval: None,
+                    },
+                }
             } else {
                 // 铁律：所有阻塞式 DuckDB / RustPython 工具调用统一卸载到 Tokio `spawn_blocking` 池，绝不阻塞异步网络调度线程！
                 let tc_name = tc.name.clone();
                 let tc_args = tc.arguments.clone();
                 let focus_owned = focus.clone();
                 let kernel_owned = kernel.clone();
-                let approval_mode = cfg.tool_approval_mode;
+                let approval_mode = effective_approval_mode;
                 let cancel_for_tool = cancel.clone();
                 let mut moved_airlock = airlock_guard.airlock.take().expect("airlock present");
                 let join_res = tokio::task::spawn_blocking(move || {
@@ -1200,7 +1416,7 @@ async fn run_agent_loop(
                 detail: outcome.detail_cn.clone(),
                 elapsed_ms: outcome.elapsed_ms,
                 snapshot_mutated: outcome.snapshot_mutated,
-                input_code,
+                input_code: input_code.clone(),
             });
 
             let has_explicit_charts = !outcome.charts.is_empty();
@@ -1258,19 +1474,106 @@ async fn run_agent_loop(
             if !outcome.tweaks.is_empty() {
                 let _ = tx.send(AgentEvent::InlineTweaks(outcome.tweaks));
             }
+
+            // 4. L2 原地修改预演（UPDATE / DELETE）：真实挂起等待用户裁决，自动执行「确认生效 / 另存新表 / 拒绝放弃」后再无缝恢复对话！
             if let Some((table_name, summary, affected_rows)) = outcome.pending_l2_approval {
-                hit_l2_pause = true;
-                fsm.transition_and_emit(
-                    &tx,
-                    HarnessPhase::AwaitingL2Approval,
-                    step + 1,
-                    format!("修改预演就绪：{}", table_name),
-                );
                 let _ = tx.send(AgentEvent::PendingL2Approval {
-                    table_name,
-                    summary,
+                    table_name: table_name.clone(),
+                    summary: summary.clone(),
                     affected_rows,
                 });
+                let l2_req = ToolApprovalRequest {
+                    title: format!("L2 原地变更审阅 · {}", table_name),
+                    tool_name: tc.name.clone(),
+                    risk: ToolRiskLevel::L2Destructive,
+                    summary: summary.clone(),
+                    target_label: Some(table_name.clone()),
+                    affected_rows: Some(affected_rows),
+                    preview_code: input_code.clone(),
+                    is_l2_mutation_preview: true,
+                    suggested_new_table: Some(format!("{}_修改版", table_name)),
+                };
+                let Some(decision) =
+                    await_tool_approval(&tx, &mut fsm, step + 1, l2_req, &cancel).await
+                else {
+                    let k_abort = kernel.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = k_abort.call_blocking(|g| {
+                            g.dispatch(aurry_proto::WorkbenchAction::CancelPendingMutation, "用户")
+                        });
+                    })
+                    .await;
+                    fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "L2 审批期间停止");
+                    session.lock().last_phase_trace = fsm.history().to_vec();
+                    let _ = tx.send(AgentEvent::Error("已停止当前推理并取消未生效预演".into()));
+                    return;
+                };
+                let k_apply = kernel.clone();
+                let (action, success_detail, llm_after) = match decision {
+                    ToolApprovalDecision::Approve => (
+                        aurry_proto::WorkbenchAction::CommitPendingMutation,
+                        format!("已批准生效（{} · {} 行）", table_name, affected_rows),
+                        format!(
+                            "用户已批准并确认 L2 原地修改生效：目标表「{}」，影响 {} 行（系统已留存撤回快照）。请简明向用户汇报结果或继续下一步。",
+                            table_name, affected_rows
+                        ),
+                    ),
+                    ToolApprovalDecision::SaveAsNewTable(new_name) => {
+                        newly_created_assets.push(format!("新表「{}」", new_name));
+                        (
+                            aurry_proto::WorkbenchAction::MaterializePendingMutationAsTable {
+                                new_name: new_name.clone(),
+                            },
+                            format!("已另存为新表「{}」", new_name),
+                            format!(
+                                "用户选择将修改结果另存为新表「{}」，原表「{}」保持未改动。请简明确认并继续。",
+                                new_name, table_name
+                            ),
+                        )
+                    }
+                    ToolApprovalDecision::Reject(reason) => {
+                        let r = reason
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|x| format!("（原因：{}）", x.trim()))
+                            .unwrap_or_default();
+                        (
+                            aurry_proto::WorkbenchAction::CancelPendingMutation,
+                            format!("已拒绝并取消预演{}", r),
+                            format!(
+                                "用户已拒绝本次对「{}」的原地修改并取消了预演{}。请尊重用户决定，不要重复发起同一修改。",
+                                table_name, r
+                            ),
+                        )
+                    }
+                };
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    k_apply.call_blocking(move |g| g.dispatch(action, "用户"))
+                })
+                .await;
+                let (apply_ok, final_detail, final_llm_msg) = match apply_res {
+                    Ok(Ok(Ok(()))) => (true, success_detail, llm_after),
+                    Ok(Ok(Err(e))) | Ok(Err(e)) => (
+                        false,
+                        format!("应用审批裁决失败：{}", e),
+                        format!("用户已做裁决，但内核执行时出错：{}", e),
+                    ),
+                    Err(e) => (
+                        false,
+                        format!("审批线程异常：{}", e),
+                        format!("审批线程异常：{}", e),
+                    ),
+                };
+                let _ = tx.send(AgentEvent::ToolFinished {
+                    name: "l2_approval".into(),
+                    risk: ToolRiskLevel::L2Destructive,
+                    ok: apply_ok,
+                    label: "L2 人工审批裁决".into(),
+                    detail: final_detail,
+                    elapsed_ms: 0,
+                    snapshot_mutated: true,
+                    input_code: None,
+                });
+                outcome.llm_result_text = final_llm_msg;
             }
 
             let tool_msg = ChatMessage::tool_result(
@@ -1280,53 +1583,6 @@ async fn run_agent_loop(
             );
             messages.push(tool_msg.clone());
             turn_steps.push(tool_msg);
-        }
-
-        // 若已经触发 L2 原地修改预演，仅再允许模型输出简明汇报后立即把确认权交给人类
-        if hit_l2_pause && step + 1 < max_steps {
-            fsm.transition_and_emit(&tx, HarnessPhase::StreamingAnswer, step + 1, "汇报修改差异等待确认");
-            let tx_delta = tx.clone();
-            if let Ok(wrap) = stream_llm_with_airlock(
-                &cfg,
-                api_key_secret.as_ref().map(|s| s.expose()),
-                posture,
-                &messages,
-                &[],
-                airlock_guard.as_mut(),
-                &kernel,
-                &cancel,
-                |is_thinking, delta| {
-                    if is_thinking {
-                        let _ = tx_delta.send(AgentEvent::ThinkingDelta(delta));
-                    } else {
-                        let _ = tx_delta.send(AgentEvent::ContentDelta(delta));
-                    }
-                },
-            )
-            .await
-            {
-                if !wrap.content.trim().is_empty() {
-                    final_text = wrap.content;
-                }
-            }
-            let reply = if final_text.is_empty() {
-                "修改预演已就绪，请核对差异后点击「确认生效」或「另存为新表」。".into()
-            } else {
-                final_text
-            };
-            fsm.transition_and_emit(&tx, HarnessPhase::Completed, step + 1, "已交由人工审批");
-            {
-                let mut sess = session.lock();
-                for a in newly_created_assets {
-                    sess.record_working_asset(a);
-                }
-                sess.last_phase_trace = fsm.history().to_vec();
-                sess.commit_turn(user_prompt, turn_steps, reply.clone(), token_budget);
-            }
-            let _ = tx.send(AgentEvent::Finished {
-                final_response: reply,
-            });
-            return;
         }
     }
 
@@ -1379,6 +1635,148 @@ async fn run_agent_loop(
         final_response: reply,
     });
 }
+
+/// 判断工具调用在执行前是否需要弹出交互式审批卡片（L2 删改表结构 或 严格审阅模式下的写改/导出工具）
+pub fn build_pre_exec_approval_request(
+    tool_name: &str,
+    raw_args: &str,
+    approval_mode: ToolApprovalMode,
+    input_code: Option<&str>,
+) -> Option<ToolApprovalRequest> {
+    let args: serde_json::Value = serde_json::from_str(raw_args).unwrap_or(serde_json::Value::Null);
+    if tool_name == "execute_sql" {
+        let sql = args
+            .get("sql")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let verdict = crate::sql_guard::classify_sql_ast(sql);
+        let head = sql
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if verdict.risk == ToolRiskLevel::L2Destructive
+            && !matches!(head.as_str(), "UPDATE" | "DELETE")
+        {
+            return Some(ToolApprovalRequest {
+                title: format!("请求批准高危 SQL（{}）", head),
+                tool_name: tool_name.to_string(),
+                risk: ToolRiskLevel::L2Destructive,
+                summary: verdict.summary_cn,
+                target_label: None,
+                affected_rows: None,
+                preview_code: Some(sql.to_string()),
+                is_l2_mutation_preview: false,
+                suggested_new_table: None,
+            });
+        }
+    }
+
+    if approval_mode == ToolApprovalMode::Strict {
+        match tool_name {
+            "run_python_cleaning" => {
+                let target = args
+                    .get("new_table_name")
+                    .or_else(|| args.get("table_name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Some(ToolApprovalRequest {
+                    title: "严格审阅 · 请求批准 Python 清洗写表".into(),
+                    tool_name: tool_name.to_string(),
+                    risk: ToolRiskLevel::L1Reversible,
+                    summary: "将在工作区写入清洗结果表，请核对脚本后批准。".into(),
+                    target_label: target,
+                    affected_rows: None,
+                    preview_code: input_code.map(str::to_string),
+                    is_l2_mutation_preview: false,
+                    suggested_new_table: None,
+                });
+            }
+            "manage_assets" => {
+                let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(
+                    op,
+                    "rename_table"
+                        | "move_table"
+                        | "soft_delete_table"
+                        | "promote_shadow_table"
+                        | "discard_shadow_schema"
+                        | "undo_mutation"
+                ) {
+                    let tbl = args
+                        .get("table_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    return Some(ToolApprovalRequest {
+                        title: format!("严格审阅 · 请求批准资产变更（{}）", op),
+                        tool_name: tool_name.to_string(),
+                        risk: ToolRiskLevel::L2Destructive,
+                        summary: format!("将对数据表执行「{}」管理操作。", op),
+                        target_label: tbl,
+                        affected_rows: None,
+                        preview_code: Some(raw_args.to_string()),
+                        is_l2_mutation_preview: false,
+                        suggested_new_table: None,
+                    });
+                }
+            }
+            "export_data" | "export_workbook" => {
+                let fname = args
+                    .get("file_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Some(ToolApprovalRequest {
+                    title: "严格审阅 · 请求批准导出文件至桌面".into(),
+                    tool_name: tool_name.to_string(),
+                    risk: ToolRiskLevel::L1Reversible,
+                    summary: "将把查询或数据表写出至本机桌面目录，请确认后批准。".into(),
+                    target_label: fname,
+                    affected_rows: None,
+                    preview_code: None,
+                    is_l2_mutation_preview: false,
+                    suggested_new_table: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn await_tool_approval(
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    fsm: &mut HarnessStateMachine,
+    step: usize,
+    request: ToolApprovalRequest,
+    cancel: &Arc<AtomicBool>,
+) -> Option<ToolApprovalDecision> {
+    fsm.transition_and_emit(
+        tx,
+        HarnessPhase::AwaitingL2Approval,
+        step,
+        request.title.clone(),
+    );
+    let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel::<ToolApprovalDecision>();
+    let reply_slot = Arc::new(Mutex::new(Some(reply_tx)));
+    let _ = tx.send(AgentEvent::NeedToolApproval {
+        request,
+        reply_tx: reply_slot,
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        tokio::select! {
+            res = &mut reply_rx => {
+                return res.ok();
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+        }
+    }
+}
+
+/// 容错解析与挂起恢复逻辑结束
 
 fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(raw_args).ok()?;
@@ -2043,5 +2441,56 @@ mod state_machine_tests {
         assert!(fsm_cancel.transition(HarnessPhase::Cancelled, 0, "user_stop"));
         assert_eq!(fsm_cancel.phase(), HarnessPhase::Cancelled);
         assert!(fsm_cancel.phase().is_terminal());
+    }
+
+    #[test]
+    fn tolerant_ask_user_parser_handles_string_arrays_and_object_variants() {
+        // 常见模型变体 1：纯字符串数组 + choices 别名
+        let req1 = parse_ask_user_args(
+            r#"{"prompt":"按哪种口径统计？","choices":["按发票日期","按记账日期"]}"#,
+        );
+        assert_eq!(req1.question, "按哪种口径统计？");
+        assert_eq!(req1.options.len(), 2);
+        assert_eq!(req1.options[0].label, "按发票日期");
+        assert!(req1.options[0].recommended);
+        assert!(req1.allow_custom);
+
+        // 常见模型变体 2：对象数组使用 title/desc/default 别名
+        let req2 = parse_ask_user_args(
+            r#"{"question":"存在两张候选表","hint":"请确认","options":[{"title":"2025年报销表","desc":"最新全量","default":true},{"name":"2024年报销表"}],"allow_custom":false}"#,
+        );
+        assert_eq!(req2.context_hint.as_deref(), Some("请确认"));
+        assert_eq!(req2.options.len(), 2);
+        assert_eq!(req2.options[0].description.as_deref(), Some("最新全量"));
+        assert!(req2.options[0].recommended);
+        assert_eq!(req2.options[1].label, "2024年报销表");
+        assert!(!req2.allow_custom);
+
+        // 高危 SQL 与严格模式审批探测
+        let drop_req = build_pre_exec_approval_request(
+            "execute_sql",
+            r#"{"sql":"DROP TABLE 补贴明细"}"#,
+            ToolApprovalMode::Standard,
+            Some("DROP TABLE 补贴明细"),
+        );
+        assert!(drop_req.is_some());
+        assert_eq!(drop_req.unwrap().risk, ToolRiskLevel::L2Destructive);
+
+        let strict_export = build_pre_exec_approval_request(
+            "export_data",
+            r#"{"file_name":"审计汇总"}"#,
+            ToolApprovalMode::Strict,
+            None,
+        );
+        assert!(strict_export.is_some());
+        assert!(
+            build_pre_exec_approval_request(
+                "export_data",
+                r#"{"file_name":"审计汇总"}"#,
+                ToolApprovalMode::Standard,
+                None,
+            )
+            .is_none()
+        );
     }
 }

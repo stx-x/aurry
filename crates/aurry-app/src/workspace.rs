@@ -236,8 +236,7 @@ impl AurryWorkspace {
         });
         let import_password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .masked(true)
-                .placeholder("输入表格打开密码后回车")
+                .placeholder("输入 1 个或多个密码（逗号 / 分号 / 空格分隔），回车批量解锁全部")
         });
 
         let init_ui_sz = snapshot.settings.ui_font_size;
@@ -610,19 +609,17 @@ impl AurryWorkspace {
             window,
             |this, state, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    let pwd = state.read(cx).value().to_string();
-                    if let Some(first_id) = this
+                    let raw = state.read(cx).value().to_string();
+                    let has_locked = this
                         .snapshot
                         .import_session
                         .as_ref()
-                        .and_then(|s| s.locked_files.first())
-                        .map(|l| l.id.clone())
-                    {
+                        .is_some_and(|s| !s.locked_files.is_empty());
+                    if has_locked {
                         let rem = this.io.import_remember_password;
                         this.apply_action(
-                            WorkbenchAction::UnlockLockedImportFile {
-                                locked_id: first_id,
-                                password: pwd,
+                            WorkbenchAction::UnlockAllLockedImportFiles {
+                                passwords: vec![raw],
                                 remember_in_vault: rem,
                             },
                             "用户",
@@ -969,7 +966,7 @@ impl AurryWorkspace {
                 next_agent_session_id: next_sid,
                 agent_session_menu_open: false,
                 selected_agent_turn: init_selected_turn,
-                agent_streaming_cancel: None,
+                running_sessions: HashMap::new(),
                 agent_floating_bubble_open: false,
                 agent_thinking_expanded: HashSet::new(),
                 agent_right_tab: AgentRightTab::ContextLens,
@@ -979,6 +976,9 @@ impl AurryWorkspace {
                 agent_scroll_handle: ScrollHandle::new(),
                 agent_auto_follow: true,
                 agent_scroll_show_bottom_pill: false,
+                saved_scroll_y: None,
+                pending_scroll_restore: true,
+                unread_while_scrolled: false,
                 hud_reply_scroll_handle: ScrollHandle::new(),
                 hud_reply_auto_follow: true,
                 selected_artifact_step: HashMap::new(),
@@ -987,11 +987,11 @@ impl AurryWorkspace {
                 ai_suggestions_cache: HashMap::new(),
                 ai_suggestions_loading_key: None,
                 agent_model_menu_open: false,
-                agent_turn_started_at: None,
             },
             control: ControlDomainState {
                 control_section: ControlSection::General,
                 security_subtab: SecuritySubTab::Overview,
+                pre_control_stage: None,
                 asset_radar_items: Vec::new(),
                 asset_radar_search_input,
                 airlock_sim_input,
@@ -1054,7 +1054,7 @@ impl AurryWorkspace {
                 sheet_tile_slot: LatestTask::new(),
                 profile_slot: LatestTask::new(),
                 export_slot: LatestTask::new(),
-                agent_slot: LatestTask::new(),
+                agent_scroll_restore_slot: LatestTask::new(),
                 agent_snap_refresh_slot: LatestTask::new(),
                 agent_stream_ticker_slot: LatestTask::new(),
                 ai_suggestions_slot: LatestTask::new(),
@@ -1357,6 +1357,14 @@ impl AurryWorkspace {
 
         match action {
             WorkbenchAction::SwitchStage(next_stage) => {
+                let prev_stage = self.snapshot.stage.clone();
+                if prev_stage == SpatialStage::AgentSpace && *next_stage != SpatialStage::AgentSpace
+                {
+                    self.capture_agent_scroll_anchor();
+                }
+                if *next_stage == SpatialStage::Control && prev_stage != SpatialStage::Control {
+                    self.control.pre_control_stage = Some(prev_stage.clone());
+                }
                 self.snapshot.stage = next_stage.clone();
                 if matches!(
                     next_stage,
@@ -1366,6 +1374,10 @@ impl AurryWorkspace {
                         | SpatialStage::ExportStaging
                 ) {
                     self.base_stage = next_stage.clone();
+                }
+                if *next_stage == SpatialStage::AgentSpace && prev_stage != SpatialStage::AgentSpace
+                {
+                    self.schedule_agent_scroll_restore(cx);
                 }
                 self.db_menu_open = false;
                 self.io.export_popover_open = false;
@@ -1444,6 +1456,14 @@ impl AurryWorkspace {
                 self.snapshot.settings.reduced_motion = v;
                 self.kernel.patch_latest_snapshot(move |s| {
                     s.settings.reduced_motion = v;
+                });
+            }
+            WorkbenchAction::SetUiDensity(d) => {
+                let v = *d;
+                self.snapshot.settings.ui_density = v;
+                theme_dirty = true;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.ui_density = v;
                 });
             }
             WorkbenchAction::SetFolioViewMode(mode) => {
@@ -2082,14 +2102,19 @@ impl AurryWorkspace {
         }
     }
 
-    /// 打开或退出单页偏好设置（退出永远回到稳定业务基准页）
+    /// 打开或退出单页偏好设置（从沉浸对话进设置后返回仍直达沉浸对话，否则回到稳定业务基准页）
     pub(crate) fn toggle_preferences_stage(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.snapshot.stage == SpatialStage::Control {
-            let target = self.safe_base_stage();
+            let target = self
+                .control
+                .pre_control_stage
+                .take()
+                .filter(|s| *s != SpatialStage::Control)
+                .unwrap_or_else(|| self.safe_base_stage());
             self.control.font_picker_open = false;
             self.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
         } else {

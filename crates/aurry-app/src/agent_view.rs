@@ -172,6 +172,17 @@ pub(crate) struct PendingUserDecision {
     pub(crate) answered_choice: Option<String>,
 }
 
+/// 交互式高危操作/写改审批卡片状态（点选批准/另存新表/拒绝后经 oneshot 频道唤醒 Agent）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingToolApproval {
+    pub(crate) request: aurry_agent::ToolApprovalRequest,
+    #[serde(skip)]
+    pub(crate) reply_tx: std::sync::Arc<
+        parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<aurry_agent::ToolApprovalDecision>>>,
+    >,
+    pub(crate) decision_receipt: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentTurnRecord {
     pub(crate) id: usize,
@@ -193,7 +204,10 @@ pub(crate) struct AgentTurnRecord {
     #[serde(skip)]
     pub(crate) pending_l2: Option<(String, String, u64)>,
     pub(crate) pending_decision: Option<PendingUserDecision>,
+    #[serde(default)]
+    pub(crate) pending_approval: Option<PendingToolApproval>,
     pub(crate) airlock_badge: Option<(usize, usize, SecurityPosture)>,
+    #[serde(default)]
     pub(crate) current_phase: aurry_agent::HarnessPhase,
 }
 
@@ -201,7 +215,7 @@ pub(crate) use crate::agent_markdown::{
     build_turn_repro_script, format_table_tsv, render_editorial_markdown,
 };
 
-/// 轻量悬浮多会话星轨线程记录（按需呼出切换，跨关闭/重启完整保留多轮大脑状态、图表产物与所属工作区标签）
+/// 轻量悬浮多会话星轨线程记录（支持后台并发推演、独立滚动位置锚点与跨重启完整持久化）
 #[derive(Clone)]
 pub(crate) struct AgentSessionRecord {
     pub(crate) id: usize,
@@ -212,6 +226,8 @@ pub(crate) struct AgentSessionRecord {
     pub(crate) updated_label: String,
     pub(crate) turns: Vec<AgentTurnRecord>,
     pub(crate) session_state: std::sync::Arc<parking_lot::Mutex<aurry_agent::AgentSessionState>>,
+    pub(crate) saved_scroll_y: Option<f32>,
+    pub(crate) auto_follow: bool,
 }
 
 pub(crate) fn reasoning_effort_color(effort: ReasoningEffort, pal: InkPalette) -> Hsla {
@@ -243,7 +259,9 @@ impl AurryWorkspace {
         let effort_col = reasoning_effort_color(effort, pal);
         let ctx_tag = format_token_count_short(llm_cfg.effective_context_window());
         let model_badge = format!("{} · {} · {}", llm_cfg.active_display_name(), llm_cfg.model, ctx_tag);
-        let is_streaming = self.agent.agent_streaming_cancel.is_some();
+        let is_streaming = self.is_active_session_running();
+        let bg_running = self.background_running_count();
+        let bg_pending_action = self.background_pending_interaction_count();
         let right_open = self.agent.agent_right_pane_open;
         let sess_open = self.agent.agent_session_menu_open;
         let total_sessions = self.agent.agent_sessions.len() + if self.agent.agent_turns.is_empty() { 0 } else { 1 };
@@ -345,6 +363,32 @@ impl AurryWorkspace {
                             }))
                             .child(div().size(px(5.0)).rounded_full().bg(pal.pulse))
                             .child(current_session_label)
+                            .when(bg_pending_action > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(pal.amber_soft)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.amber_warn)
+                                        .child(format!("待确认 {}", bg_pending_action)),
+                                )
+                            })
+                            .when(bg_running > 0 && bg_pending_action == 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(pal.jade_soft)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.jade_ok)
+                                        .child(format!("后台 {}", bg_running)),
+                                )
+                            })
                             .when(total_sessions > 1, |d| {
                                 d.child(
                                     div()
@@ -637,7 +681,7 @@ impl AurryWorkspace {
         } else {
             let active_i = active_idx.unwrap_or(0);
             let show_bottom_pill = self.agent.agent_scroll_show_bottom_pill;
-            let is_streaming_now = self.agent.agent_streaming_cancel.is_some();
+            let is_streaming_now = self.is_active_session_running();
             div()
                 .size_full()
                 .relative()
@@ -812,7 +856,6 @@ impl AurryWorkspace {
                         let has_diff = turn.airlock_diff.is_some();
                         let think_open = self.agent.agent_thinking_expanded.contains(&turn_id)
                             || (turn.is_streaming && turn.response.trim().is_empty());
-                        let show_l2_card = turn.pending_l2.is_some() && has_pending_mut;
                         let prompt_copy = turn.prompt.clone();
                         let prompt_rerun = turn.prompt.clone();
                         let thinking_copy = turn.thinking.clone();
@@ -1030,7 +1073,7 @@ impl AurryWorkspace {
                             .when(has_thinking || has_traces || turn.is_streaming, |el| {
                                 let trace_n = turn.traces.len();
                                 let elapsed_suffix = if turn.is_streaming
-                                    && let Some(started) = self.agent.agent_turn_started_at
+                                    && let Some(started) = self.active_session_started_at()
                                 {
                                     let secs = started.elapsed().as_secs();
                                     if secs > 0 {
@@ -1429,191 +1472,16 @@ impl AurryWorkspace {
                                         ),
                                 )
                             })
-                            // 4b. 已确认意图回执微标（待确认卡片已上浮至智能对话框正上方，对话流内仅保留克制的已确认回执）
-                            .when_some(
-                                turn.pending_decision
-                                    .as_ref()
-                                    .and_then(|d| d.answered_choice.clone()),
-                                |el, chosen| {
-                                    el.child(
-                                        div()
-                                            .ml(px(26.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .px(px(10.0))
-                                            .py(px(4.5))
-                                            .rounded(px(8.0))
-                                            .bg(pal.accent_soft)
-                                            .border_1()
-                                            .border_color(pal.accent_border)
-                                            .text_size(ts.micro)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.accent)
-                                            .child(vec_icon(IconName::Check, 11.5, pal.accent))
-                                            .child(format!("已确认方案：{}", chosen)),
-                                    )
-                                },
-                            )
-                            // 5. L2 高危原地修改挂起审批带
-                            .when(show_l2_card, |el| {
-                                let (tbl_nm, desc, affected) =
-                                    turn.pending_l2.clone().unwrap_or_default();
-                                let new_tbl_name = format!("{}_修改版", tbl_nm);
-                                el.child(
-                                    div()
-                                        .ml(px(26.0))
-                                        .p(px(14.0))
-                                        .rounded(px(12.0))
-                                        .bg(pal.amber_soft)
-                                        .border_1()
-                                        .border_color(pal.amber_warn)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(9.0))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.5))
-                                                        .text_size(ts.caption)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.ink_primary)
-                                                        .child(vec_icon(
-                                                            IconName::TriangleAlert,
-                                                            13.5,
-                                                            pal.amber_warn,
-                                                        ))
-                                                        .child(format!(
-                                                            "L2 变更审阅 · {}（预计影响 {} 行）",
-                                                            tbl_nm, affected
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .text_color(pal.ink_muted)
-                                                        .child(desc),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .id(("l2-commit-btn", turn_id))
-                                                        .cursor_pointer()
-                                                        .h(px(27.0))
-                                                        .px(px(12.5))
-                                                        .rounded_full()
-                                                        .bg(pal.jade_ok)
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.5))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.jade_fg)
-                                                        .on_click(cx.listener(
-                                                            |this, _, win, cx| {
-                                                                this.apply_action(
-                                                                    WorkbenchAction::CommitPendingMutation,
-                                                                    "用户",
-                                                                    win,
-                                                                    cx,
-                                                                );
-                                                                this.show_ephemeral_toast(
-                                                                    "变更已确认生效（随时可撤回）",
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(vec_icon(
-                                                            IconName::Check,
-                                                            11.5,
-                                                            pal.jade_fg,
-                                                        ))
-                                                        .child("确认生效"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("l2-fork-btn", turn_id))
-                                                        .cursor_pointer()
-                                                        .h(px(27.0))
-                                                        .px(px(12.5))
-                                                        .rounded_full()
-                                                        .bg(pal.glass_pill)
-                                                        .border_1()
-                                                        .border_color(pal.accent_border)
-                                                        .hover(|s| s.bg(pal.accent_soft))
-                                                        .flex()
-                                                        .items_center()
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.accent)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, win, cx| {
-                                                                this.apply_action(
-                                                                    WorkbenchAction::MaterializePendingMutationAsTable {
-                                                                        new_name: new_tbl_name
-                                                                            .clone(),
-                                                                    },
-                                                                    "用户",
-                                                                    win,
-                                                                    cx,
-                                                                );
-                                                                this.show_ephemeral_toast(
-                                                                    "已另存为新表，原表丝毫无损",
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("另存为新表"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("l2-cancel-btn", turn_id))
-                                                        .cursor_pointer()
-                                                        .h(px(27.0))
-                                                        .px(px(11.0))
-                                                        .rounded_full()
-                                                        .bg(pal.glass_pill)
-                                                        .border_1()
-                                                        .border_color(pal.glass_border)
-                                                        .hover(|s| s.bg(pal.surface_hover))
-                                                        .flex()
-                                                        .items_center()
-                                                        .text_size(px(11.0))
-                                                        .text_color(pal.ink_muted)
-                                                        .on_click(cx.listener(
-                                                            |this, _, win, cx| {
-                                                                this.apply_action(
-                                                                    WorkbenchAction::CancelPendingMutation,
-                                                                    "用户",
-                                                                    win,
-                                                                    cx,
-                                                                );
-                                                                this.show_ephemeral_toast(
-                                                                    "已放弃本次预演变更",
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("放弃"),
-                                                ),
-                                        ),
-                                )
-                            })
+                            // 4b & 5. 内联方案问询卡（ask_user）与高危/写改审批卡（NeedToolApproval / L2 预演）
+                            .child(self.render_inline_interaction_cards(
+                                i,
+                                turn_id,
+                                &turn,
+                                has_pending_mut,
+                                pal,
+                                ts,
+                                cx,
+                            ))
                             // 6. 活体可调参数胶囊
                             .when(!turn.tweaks.is_empty(), |el| {
                                 el.child(

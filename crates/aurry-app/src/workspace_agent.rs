@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aurry_agent::{
     AgentArtifactPayload, AgentEvent, AgentSessionState, PythonWorkbenchConfig,
-    infer_chart_spec_from_table, run_workbench_script_cancellable,
+    ToolApprovalDecision, infer_chart_spec_from_table, run_workbench_script_cancellable,
 };
 use aurry_core::KernelHandle;
 use aurry_proto::{
@@ -19,9 +19,10 @@ use parking_lot::Mutex;
 
 use crate::agent_view::{
     AgentArtifact, AgentExecutionStep, AgentRightTab, AgentSessionRecord, AgentStepTrace,
-    AgentTurnRecord, PendingUserDecision,
+    AgentTurnRecord, PendingToolApproval, PendingUserDecision,
 };
 use crate::workspace::{AurryWorkspace, CodeChamberMode, HeavyOpKind};
+use crate::workspace_state::RunningAgentSession;
 
 impl AurryWorkspace {
     pub(crate) fn workspace_key_and_label(kind: &WorkspaceKind) -> (String, String) {
@@ -66,6 +67,11 @@ impl AurryWorkspace {
                 {
                     dec.answered_choice = Some("（会话重启前未确认）".to_string());
                 }
+                if let Some(ref mut appr) = t.pending_approval
+                    && appr.decision_receipt.is_none()
+                {
+                    appr.decision_receipt = Some("（会话重启前未审批）".to_string());
+                }
             }
             let state: AgentSessionState =
                 serde_json::from_str(&rec.brain_json).unwrap_or_default();
@@ -78,6 +84,8 @@ impl AurryWorkspace {
                 updated_label: rec.updated_label,
                 turns,
                 session_state: Arc::new(Mutex::new(state)),
+                saved_scroll_y: None,
+                auto_follow: true,
             });
             next_id += 1;
         }
@@ -158,90 +166,6 @@ impl AurryWorkspace {
             brain_json,
         };
         self.kernel.save_agent_conversation_async(rec);
-    }
-
-    /// 永久删除某条已归档的历史沉浸式星轨会话（内存清单与 `meta.sqlite` 同步清理）
-    pub(crate) fn delete_archived_agent_session(
-        &mut self,
-        target_id: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(pos) = self.agent.agent_sessions.iter().position(|s| s.id == target_id) {
-            let removed = self.agent.agent_sessions.remove(pos);
-            self.kernel
-                .delete_agent_conversation_async(removed.session_uid);
-            cx.notify();
-        }
-    }
-
-    /// 开启全新星轨会话（若当前会话非空，自动归档并持久化至悬浮会话清单，零丢失）
-    pub(crate) fn start_new_agent_session(&mut self, cx: &mut Context<Self>) {
-        self.stop_active_agent_stream(cx);
-        if !self.agent.agent_turns.is_empty() {
-            self.persist_active_agent_session();
-            let title = self
-                .agent.agent_turns
-                .first()
-                .map(|t| {
-                    let s: String = t.prompt.chars().take(28).collect();
-                    if t.prompt.chars().count() > 28 {
-                        format!("{}…", s)
-                    } else {
-                        s
-                    }
-                })
-                .unwrap_or_else(|| "历史星轨对话".to_string());
-            let updated_label = self
-                .agent.agent_turns
-                .last()
-                .map(|t| t.timestamp_label.clone())
-                .unwrap_or_default();
-            let sid = self.agent.next_agent_session_id;
-            self.agent.next_agent_session_id = self.agent.next_agent_session_id.wrapping_add(1);
-            let turns = std::mem::take(&mut self.agent.agent_turns);
-            let prev_state = std::mem::replace(
-                &mut self.agent.agent_session_state,
-                Arc::new(Mutex::new(AgentSessionState::new())),
-            );
-            let (cur_key, cur_label) =
-                Self::workspace_key_and_label(&self.snapshot.workspace_kind);
-            let prev_uid = std::mem::replace(
-                &mut self.agent.active_agent_session_uid,
-                format!("sess_{}", uuid::Uuid::new_v4().simple()),
-            );
-            let prev_ws_key =
-                std::mem::replace(&mut self.agent.active_agent_session_ws_key, cur_key);
-            let prev_ws_label =
-                std::mem::replace(&mut self.agent.active_agent_session_ws_label, cur_label);
-            self.agent.agent_sessions.push(AgentSessionRecord {
-                id: sid,
-                session_uid: prev_uid,
-                workspace_key: prev_ws_key,
-                workspace_label: prev_ws_label,
-                title,
-                updated_label,
-                turns,
-                session_state: prev_state,
-            });
-            if self.agent.agent_sessions.len() > 48 {
-                self.agent.agent_sessions.remove(0);
-            }
-        } else {
-            let (cur_key, cur_label) =
-                Self::workspace_key_and_label(&self.snapshot.workspace_kind);
-            self.agent.active_agent_session_uid = format!("sess_{}", uuid::Uuid::new_v4().simple());
-            self.agent.active_agent_session_ws_key = cur_key;
-            self.agent.active_agent_session_ws_label = cur_label;
-            self.agent.agent_session_state = Arc::new(Mutex::new(AgentSessionState::new()));
-        }
-        self.agent.selected_agent_turn = None;
-        self.agent.agent_thinking_expanded.clear();
-        self.agent.selected_artifact_step.clear();
-        self.agent.agent_session_menu_open = false;
-        self.agent.agent_auto_follow = true;
-        self.agent.agent_scroll_show_bottom_pill = false;
-        self.show_ephemeral_toast("已开启全新星轨会话（原对话已永久保存）", cx);
-        cx.notify();
     }
 
     /// 沉浸式对话流滚轮智能跟随控制：
@@ -476,6 +400,7 @@ impl AurryWorkspace {
             tweaks: Vec::new(),
             pending_l2: None,
             pending_decision: None,
+            pending_approval: None,
             airlock_badge: None,
             current_phase: aurry_agent::HarnessPhase::ToolExecuting,
         });
@@ -660,9 +585,10 @@ impl AurryWorkspace {
         }));
     }
 
-    /// 无损切换至悬浮会话清单中的指定历史星轨（同步持久化切换前会话）
+    /// 无损切换至悬浮会话清单中的指定历史星轨（后台运行中的会话继续并发推演，绝不中断；双向精准记忆滚动锚点）
     pub(crate) fn switch_to_agent_session(&mut self, target_id: usize, cx: &mut Context<Self>) {
-        self.stop_active_agent_stream(cx);
+        self.capture_agent_scroll_anchor();
+        let prev_was_running = self.is_active_session_running();
         let Some(pos) = self.agent.agent_sessions.iter().position(|s| s.id == target_id) else {
             return;
         };
@@ -711,6 +637,8 @@ impl AurryWorkspace {
                 updated_label,
                 turns: prev_turns,
                 session_state: prev_state,
+                saved_scroll_y: self.agent.saved_scroll_y,
+                auto_follow: self.agent.agent_auto_follow,
             });
         } else {
             self.agent.active_agent_session_uid = target.session_uid;
@@ -723,10 +651,15 @@ impl AurryWorkspace {
         self.agent.agent_thinking_expanded.clear();
         self.agent.selected_artifact_step.clear();
         self.agent.agent_session_menu_open = false;
-        self.agent.agent_auto_follow = true;
-        self.agent.agent_scroll_show_bottom_pill = false;
-        self.agent.agent_scroll_handle.scroll_to_bottom();
+        self.agent.agent_auto_follow = target.auto_follow;
+        self.agent.saved_scroll_y = target.saved_scroll_y;
+        self.agent.unread_while_scrolled = false;
+        self.agent.agent_scroll_show_bottom_pill = !target.auto_follow;
+        self.schedule_agent_scroll_restore(cx);
         self.persist_active_agent_session();
+        if prev_was_running {
+            self.show_ephemeral_toast("已切换会话（原对话继续在后台推演）", cx);
+        }
         cx.notify();
     }
 
@@ -750,16 +683,60 @@ impl AurryWorkspace {
         }
     }
 
-    /// 随时毫秒级中止正在流式输出的 Agent 推理（同步打断 `agent_conn` 以及 Agent 占用的 `write_conn`，持久化已生成内容）
+    /// 跳过/取消当前挂起的 `ask_user` 问询卡，温和通知模型继续或给出建议
+    pub(crate) fn cancel_pending_user_decision(
+        &mut self,
+        turn_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(turn) = self.agent.agent_turns.get_mut(turn_idx)
+            && let Some(ref mut dec) = turn.pending_decision
+            && dec.answered_choice.is_none()
+        {
+            dec.answered_choice = Some("已跳过此问询".to_string());
+            if let Some(tx) = dec.reply_tx.lock().take() {
+                let _ = tx.send("__CANCEL_DECISION__".to_string());
+            }
+            self.persist_active_agent_session();
+            cx.notify();
+        }
+    }
+
+    /// 响应高危操作/写改审批卡片：记录不可变回执微标并通过 oneshot 频道实时唤醒挂起的 Agent 执行或放弃
+    pub(crate) fn answer_pending_tool_approval(
+        &mut self,
+        turn_idx: usize,
+        decision: ToolApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(turn) = self.agent.agent_turns.get_mut(turn_idx)
+            && let Some(ref mut appr) = turn.pending_approval
+            && appr.decision_receipt.is_none()
+        {
+            let receipt = decision.receipt_label();
+            appr.decision_receipt = Some(receipt.clone());
+            turn.pending_l2 = None;
+            if let Some(tx) = appr.reply_tx.lock().take() {
+                let _ = tx.send(decision);
+            }
+            self.show_ephemeral_toast(format!("审批已生效：{}", receipt), cx);
+            self.persist_active_agent_session();
+            cx.notify();
+        }
+    }
+
+    /// 随时毫秒级中止「当前会话」正在流式输出的 Agent 推理（不影响其他后台并发运行的会话！）
     pub(crate) fn stop_active_agent_stream(&mut self, cx: &mut Context<Self>) {
-        self.tasks.agent_slot.cancel();
-        self.tasks.agent_stream_ticker_slot.cancel();
-        self.agent.agent_turn_started_at = None;
-        if let Some(flag) = self.agent.agent_streaming_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-            self.kernel.interrupt_agent();
-            if self.kernel.is_agent_write_active() {
-                self.kernel.interrupt_write();
+        let active_uid = self.agent.active_agent_session_uid.clone();
+        if let Some(running) = self.agent.running_sessions.remove(&active_uid) {
+            running.cancel.store(true, Ordering::Relaxed);
+            // 仅当无其他并发会话在跑时才物理打断共享 agent_conn，避免误伤后台并发会话
+            if self.agent.running_sessions.is_empty() {
+                self.tasks.agent_stream_ticker_slot.cancel();
+                self.kernel.interrupt_agent();
+                if self.kernel.is_agent_write_active() {
+                    self.kernel.interrupt_write();
+                }
             }
         }
         let mut stopped_any = false;
@@ -819,6 +796,7 @@ impl AurryWorkspace {
             tweaks: Vec::new(),
             pending_l2: None,
             pending_decision: None,
+            pending_approval: None,
             airlock_badge: None,
             current_phase: aurry_agent::HarnessPhase::ToolExecuting,
         });
@@ -832,15 +810,15 @@ impl AurryWorkspace {
             self.agent.agent_floating_bubble_open = true;
         }
 
+        let session_uid = self.agent.active_agent_session_uid.clone();
         let (mut rx, cancel) = self.agent.agent_runtime.spawn_agent_turn(
             prompt,
             focus,
             self.agent.agent_session_state.clone(),
             self.kernel.clone(),
         );
-        self.agent.agent_streaming_cancel = Some(cancel);
-        self.agent.agent_turn_started_at = Some(Instant::now());
-        // 轻量 1s 计时器：仅在流式推理/深度思考期间活跃，让慢思考模型（如 gpt-5 / o3）实时显示秒表，绝不让用户误判卡死
+        let cancel_for_map = cancel.clone();
+        // 轻量 1s 计时器：只要有任意星轨会话在并发运行即活跃，让慢思考模型实时显示秒表
         self.tasks.agent_stream_ticker_slot.replace(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -848,7 +826,7 @@ impl AurryWorkspace {
                     .await;
                 let alive = this
                     .update(cx, |this, cx| {
-                        let running = this.agent.agent_streaming_cancel.is_some();
+                        let running = !this.agent.running_sessions.is_empty();
                         if running {
                             cx.notify();
                         }
@@ -863,37 +841,39 @@ impl AurryWorkspace {
         cx.notify();
 
         let kernel_for_snap = self.kernel.clone();
-        self.tasks.agent_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        let uid_loop = session_uid.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
             // 统一并发宪章：使用 tokio::sync::mpsc 事件驱动 `.await`（0 空转轮询），并在收到首条事件后合批排空
             while let Some(first_ev) = rx.recv().await {
                 let mut batch = vec![first_ev];
                 while let Ok(ev) = rx.try_recv() {
                     batch.push(ev);
                 }
-                let disconnected = false;
 
                 if !batch.is_empty() {
                     let mut finished_turn = false;
                     let mut refresh_snap_async = false;
                     let _ = this.update_in(cx, |this, _window, cx| {
+                        let is_foreground = this.agent.active_agent_session_uid == uid_loop;
                         let mut needs_snap_refresh = false;
                         let mut stream_grew = false;
+                        let mut force_reveal_bottom = false;
                         for ev in batch {
                             match ev {
                                 AgentEvent::PhaseChanged { phase, .. } => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.current_phase = phase;
                                     }
                                 }
                                 AgentEvent::ThinkingDelta(delta) => {
                                     stream_grew = true;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.thinking.push_str(&delta);
                                     }
                                 }
                                 AgentEvent::ContentDelta(delta) => {
                                     stream_grew = true;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.response.push_str(&delta);
                                     }
                                 }
@@ -904,7 +884,7 @@ impl AurryWorkspace {
                                     input_code,
                                 } => {
                                     stream_grew = true;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.traces.push(AgentStepTrace::running(
                                             label.clone(),
                                             "执行中…",
@@ -939,7 +919,7 @@ impl AurryWorkspace {
                                     if snapshot_mutated {
                                         needs_snap_refresh = true;
                                     }
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         let next_tr = if ok {
                                             AgentStepTrace::done_tool(
                                                 label.clone(),
@@ -999,7 +979,8 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::NeedUserDecision { request, reply_tx } => {
                                     stream_grew = true;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    force_reveal_bottom = true;
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.pending_decision = Some(PendingUserDecision {
                                             request,
                                             reply_tx,
@@ -1007,8 +988,20 @@ impl AurryWorkspace {
                                         });
                                     }
                                 }
+                                AgentEvent::NeedToolApproval { request, reply_tx } => {
+                                    stream_grew = true;
+                                    force_reveal_bottom = true;
+                                    needs_snap_refresh = true;
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
+                                        t.pending_approval = Some(PendingToolApproval {
+                                            request,
+                                            reply_tx,
+                                            decision_receipt: None,
+                                        });
+                                    }
+                                }
                                 AgentEvent::ArtifactReady(art) => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         let mapped = match art {
                                             AgentArtifactPayload::SqlResult {
                                                 sql,
@@ -1126,26 +1119,26 @@ impl AurryWorkspace {
                                             });
                                         }
                                         t.artifact = Some(mapped);
-                                        this.agent.agent_right_tab = AgentRightTab::Artifacts;
+                                        if is_foreground { this.agent.agent_right_tab = AgentRightTab::Artifacts; }
                                     }
                                 }
                                 AgentEvent::ContextLensReady(lens) => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.context_lens = Some(lens);
                                     }
                                 }
                                 AgentEvent::ChartReady(spec) => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         // 挂载到最新执行步骤，支持单步 Python 剧本连续产出多张交互图表！
                                         if let Some(step) = t.execution_steps.last_mut() {
                                             step.charts.push(spec.clone());
                                         }
                                         t.chart = Some(spec);
-                                        this.agent.agent_right_tab = AgentRightTab::Artifacts;
+                                        if is_foreground { this.agent.agent_right_tab = AgentRightTab::Artifacts; }
                                     }
                                 }
                                 AgentEvent::AirlockDiffReady(diff) => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.airlock_diff = Some(diff.clone());
                                     }
                                     if this.control.session_airlock_diffs.len() >= 40 {
@@ -1160,7 +1153,7 @@ impl AurryWorkspace {
                                     affected_rows,
                                 } => {
                                     needs_snap_refresh = true;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.pending_l2 = Some((table_name, summary, affected_rows));
                                     }
                                 }
@@ -1169,12 +1162,12 @@ impl AurryWorkspace {
                                     entity_count,
                                     posture,
                                 } => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.airlock_badge = Some((fpe_count, entity_count, posture));
                                     }
                                 }
                                 AgentEvent::InlineTweaks(tweaks) => {
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.tweaks.extend(tweaks);
                                     }
                                 }
@@ -1182,8 +1175,7 @@ impl AurryWorkspace {
                                     finished_turn = true;
                                     stream_grew = true;
                                     needs_snap_refresh = true;
-                                    this.agent.agent_streaming_cancel = None;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.is_streaming = false;
                                         if t.response.trim().is_empty()
                                             && !final_response.trim().is_empty()
@@ -1196,8 +1188,7 @@ impl AurryWorkspace {
                                     finished_turn = true;
                                     stream_grew = true;
                                     needs_snap_refresh = true;
-                                    this.agent.agent_streaming_cancel = None;
-                                    if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                                    if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                                         t.is_streaming = false;
                                         t.error = Some(err_msg);
                                     }
@@ -1205,15 +1196,18 @@ impl AurryWorkspace {
                             }
                         }
 
-                        if stream_grew {
-                            if this.agent.agent_auto_follow {
+                        if stream_grew && is_foreground {
+                            if this.agent.agent_auto_follow || force_reveal_bottom {
+                                this.agent.agent_auto_follow = true;
+                                this.agent.unread_while_scrolled = false;
+                                this.agent.agent_scroll_show_bottom_pill = false;
                                 let max_y = f32::from(this.agent.agent_scroll_handle.max_offset().y);
-                                let off_y = f32::from(this.agent.agent_scroll_handle.offset().y);
-                                if max_y > 1.0 && (max_y + off_y).abs() > 2.0 {
-                                    this.agent.agent_scroll_handle.scroll_to_bottom();
-                                } else if max_y > 1.0 {
+                                if max_y > 1.0 {
                                     this.agent.agent_scroll_handle.scroll_to_bottom();
                                 }
+                            } else {
+                                this.agent.unread_while_scrolled = true;
+                                this.agent.agent_scroll_show_bottom_pill = true;
                             }
                             if this.agent.hud_reply_auto_follow {
                                 this.agent.hud_reply_scroll_handle.scroll_to_bottom();
@@ -1236,11 +1230,23 @@ impl AurryWorkspace {
                                 async move |this, cx| {
                                     if let Ok(mut snap) = k_snap.snapshot().await {
                                         let _ = this.update_in(cx, |this, window, cx| {
+                                            let prev_sheet_sql = this
+                                                .snapshot
+                                                .sheet_page
+                                                .as_ref()
+                                                .map(|p| (p.sql.clone(), p.total_rows));
+                                            let next_sheet_sql = snap
+                                                .sheet_page
+                                                .as_ref()
+                                                .map(|p| (p.sql.clone(), p.total_rows));
+                                            let sheet_actually_changed =
+                                                prev_sheet_sql != next_sheet_sql;
                                             let cur_stage = this.snapshot.stage.clone();
                                             let entering_import = snap.stage
                                                 == SpatialStage::ImportStaging
                                                 && snap.import_session.is_some();
-                                            if snap.pending_mutation.is_none() && !entering_import {
+                                            // 绝不因后台写预演或查询把用户从沉浸对话强行拉回表格页；仅在显式导入预演时切换舞台
+                                            if !entering_import {
                                                 snap.stage = cur_stage;
                                             }
                                             if matches!(
@@ -1254,15 +1260,17 @@ impl AurryWorkspace {
                                             Self::sync_gpui_theme(&snap.settings, cx);
                                             *this.sheet.completion_items_shared.lock() =
                                                 snap.completions.clone();
-                                            this.reset_sheet_viewport(
-                                                snap.sheet_page.as_ref(),
-                                                cx,
-                                            );
-                                            if let Some(ref page) = snap.sheet_page {
-                                                let sql_copy = page.sql.clone();
-                                                this.sheet.sql_editor.update(cx, |ed, cx| {
-                                                    ed.set_value(sql_copy, window, cx);
-                                                });
+                                            if sheet_actually_changed {
+                                                this.reset_sheet_viewport(
+                                                    snap.sheet_page.as_ref(),
+                                                    cx,
+                                                );
+                                                if let Some(ref page) = snap.sheet_page {
+                                                    let sql_copy = page.sql.clone();
+                                                    this.sheet.sql_editor.update(cx, |ed, cx| {
+                                                        ed.set_value(sql_copy, window, cx);
+                                                    });
+                                                }
                                             }
                                             this.snapshot = snap;
                                             if entering_import {
@@ -1281,10 +1289,6 @@ impl AurryWorkspace {
                     }
                 }
 
-                if disconnected {
-                    break;
-                }
-
                 // 75ms 平滑批处理节流（~13.3 FPS 稳态流式排版，杜绝高频 Markdown 重排抖动）
                 cx.background_executor()
                     .timer(Duration::from_millis(75))
@@ -1292,16 +1296,34 @@ impl AurryWorkspace {
             }
 
             let _ = this.update_in(cx, |this, _, cx| {
-                this.agent.agent_streaming_cancel = None;
-                this.tasks.agent_stream_ticker_slot.cancel();
-                this.agent.agent_turn_started_at = None;
-                if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                let should_remove = this
+                    .agent
+                    .running_sessions
+                    .get(&uid_loop)
+                    .is_some_and(|r| r.turn_id == turn_id);
+                if should_remove {
+                    this.agent.running_sessions.remove(&uid_loop);
+                }
+                if this.agent.running_sessions.is_empty() {
+                    this.tasks.agent_stream_ticker_slot.cancel();
+                }
+                if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
                     t.is_streaming = false;
                 }
-                this.persist_active_agent_session();
+                this.persist_session_by_uid(&uid_loop);
                 cx.notify();
             });
-        }));
+        });
+
+        self.agent.running_sessions.insert(
+            session_uid,
+            RunningAgentSession {
+                turn_id,
+                cancel: cancel_for_map,
+                started_at: Instant::now(),
+                _task: task,
+            },
+        );
     }
 
     /// 在智能输入框直接输入 SQL / 统计摘要时的单任务异步快路（零双次 apply_action 互杀、正确核销顶栏计时器、等待真实结果后再写入对话卡）
@@ -1351,6 +1373,7 @@ impl AurryWorkspace {
             tweaks: Vec::new(),
             pending_l2: None,
             pending_decision: None,
+            pending_approval: None,
             airlock_badge: None,
             current_phase: aurry_agent::HarnessPhase::ToolExecuting,
         });
@@ -1860,6 +1883,7 @@ impl AurryWorkspace {
             tweaks,
             pending_l2,
             pending_decision: None,
+            pending_approval: None,
             airlock_badge: None,
             current_phase: aurry_agent::HarnessPhase::Completed,
         };

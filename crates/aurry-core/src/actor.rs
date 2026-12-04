@@ -67,6 +67,7 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         WorkbenchAction::StageImportFiles { .. }
         | WorkbenchAction::StageClipboardText { .. }
         | WorkbenchAction::UnlockLockedImportFile { .. }
+        | WorkbenchAction::UnlockAllLockedImportFiles { .. }
         | WorkbenchAction::UpdateStagedImport { .. }
         | WorkbenchAction::RemoveStagedImport { .. }
         | WorkbenchAction::ToggleAllStagedImports { .. }
