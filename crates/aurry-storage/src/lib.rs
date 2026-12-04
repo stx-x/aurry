@@ -15,7 +15,8 @@ pub use duck_store::{
 };
 pub use io_import::{
     BIG_CSV_NATIVE_THRESHOLD_BYTES, DirectDuckFile, DiscoveredImportSource, ParsedRawSheet,
-    PendingExcelFile, RawCell, StreamedExcelDescriptor, detect_header_row, discover_file_sources,
+    PendingExcelFile, RawCell, StreamedExcelDescriptor, build_staged_import_select_sql,
+    default_import_column_plans, detect_header_row, discover_file_sources,
     discover_file_sources_with_temp_dir, expand_import_paths, is_supported_tabular_path,
     parse_clipboard_grid, probe_native_csv_source, sanitize_table_name,
 };

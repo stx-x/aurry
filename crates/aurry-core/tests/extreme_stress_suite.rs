@@ -251,7 +251,7 @@ fn module_b_extreme_identifiers_long_names_and_collisions() -> Result<()> {
                 format: ExportFormat::Xlsx,
                 csv_utf8_bom: true,
                 mask_secret_columns: false,
-                sheet_name: None,
+                ..Default::default()
             },
         },
         "压测",
@@ -351,7 +351,7 @@ fn module_c_120_tables_batch_export_workbook_and_directory() -> Result<()> {
                 format: ExportFormat::Xlsx,
                 csv_utf8_bom: true,
                 mask_secret_columns: true,
-                sheet_name: None,
+                ..Default::default()
             },
         },
         "压测",
@@ -371,7 +371,7 @@ fn module_c_120_tables_batch_export_workbook_and_directory() -> Result<()> {
                 format: ExportFormat::Csv,
                 csv_utf8_bom: true,
                 mask_secret_columns: true,
-                sheet_name: None,
+                ..Default::default()
             },
         },
         "压测",
@@ -1190,7 +1190,7 @@ fn module_i_unified_kernel_actor_concurrency_and_interrupt() -> Result<()> {
             format: aurry_proto::ExportFormat::Csv,
             csv_utf8_bom: true,
             mask_secret_columns: false,
-            sheet_name: None,
+            ..Default::default()
         },
         None,
     )?;

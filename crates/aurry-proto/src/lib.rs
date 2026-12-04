@@ -1514,16 +1514,180 @@ impl ExportFormat {
     }
 }
 
-/// 导出参数配置
+/// CSV 导出字符编码（全面兼容现代 Excel、Linux 工具与传统政企/财务系统）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportCsvEncoding {
+    /// UTF-8 带 BOM（macOS / Windows Excel 双击直开中文零乱码，默认）
+    #[default]
+    Utf8Bom,
+    /// 纯净 UTF-8 无 BOM（适合 Python / 工程脚本 / Linux 管道）
+    Utf8,
+    /// GB18030 国标编码（兼容老版财务软件、银行网银与政务上传门户）
+    Gb18030,
+}
+
+impl ExportCsvEncoding {
+    pub const ALL: [Self; 3] = [Self::Utf8Bom, Self::Utf8, Self::Gb18030];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf8 => "UTF-8",
+            Self::Gb18030 => "GB18030",
+        }
+    }
+}
+
+/// CSV 导出列分隔符
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportCsvDelimiter {
+    #[default]
+    Comma,
+    Tab,
+    Semicolon,
+}
+
+impl ExportCsvDelimiter {
+    pub const ALL: [Self; 3] = [Self::Comma, Self::Tab, Self::Semicolon];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Comma => "逗号 (,)",
+            Self::Tab => "制表符 (Tab)",
+            Self::Semicolon => "分号 (;)",
+        }
+    }
+
+    pub fn duckdb_delim(self) -> &'static str {
+        match self {
+            Self::Comma => ",",
+            Self::Tab => "\t",
+            Self::Semicolon => ";",
+        }
+    }
+}
+
+/// Parquet 导出压缩编解码器
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportParquetCompression {
+    #[default]
+    Zstd,
+    Snappy,
+    Uncompressed,
+}
+
+impl ExportParquetCompression {
+    pub const ALL: [Self; 3] = [Self::Zstd, Self::Snappy, Self::Uncompressed];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Zstd => "ZSTD 高压",
+            Self::Snappy => "Snappy 极速",
+            Self::Uncompressed => "无压缩",
+        }
+    }
+
+    pub fn duckdb_token(self) -> &'static str {
+        match self {
+            Self::Zstd => "ZSTD",
+            Self::Snappy => "SNAPPY",
+            Self::Uncompressed => "UNCOMPRESSED",
+        }
+    }
+}
+
+/// JSON 导出组织形态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportJsonStyle {
+    /// 标准 JSON 对象数组 `[{...}, {...}]`
+    #[default]
+    Array,
+    /// NDJSON / JSON Lines（每行一条独立 JSON，适合大数据与流式消费）
+    JsonLines,
+}
+
+impl ExportJsonStyle {
+    pub const ALL: [Self; 2] = [Self::Array, Self::JsonLines];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Array => "JSON 数组",
+            Self::JsonLines => "JSONL 逐行",
+        }
+    }
+}
+
+/// 单列导出脱敏覆盖模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportColumnMaskMode {
+    /// 跟随全局涉密脱敏开关
+    #[default]
+    InheritGlobal,
+    /// 强制柔化脱敏（如 `张··` / `1101··`）
+    SoftMask,
+    /// 强制原样明文写出
+    Plaintext,
+    /// 强制清空置空（保留列结构但抹除全部值）
+    BlankOut,
+}
+
+impl ExportColumnMaskMode {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::InheritGlobal => "跟随全局",
+            Self::SoftMask => "柔化脱敏",
+            Self::Plaintext => "原样明文",
+            Self::BlankOut => "整列置空",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::InheritGlobal => Self::SoftMask,
+            Self::SoftMask => Self::BlankOut,
+            Self::BlankOut => Self::Plaintext,
+            Self::Plaintext => Self::InheritGlobal,
+        }
+    }
+}
+
+/// 单列导出映射配置（勾选裁剪 + 别名重命名 + 逐列脱敏策略）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportColumnPlan {
+    pub source_name: String,
+    pub alias: String,
+    pub include: bool,
+    #[serde(default)]
+    pub mask_mode: ExportColumnMaskMode,
+}
+
+/// 导出参数配置（涵盖格式、编码、压缩、列裁剪、脱敏与行数范围）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// CSV 是否写入 UTF-8 BOM（Excel 直开不乱码）
+    /// CSV 是否写入 UTF-8 BOM（兼容旧字段；优先以 `csv_encoding` 为准）
     pub csv_utf8_bom: bool,
     /// 导出时自动对涉密列做柔化脱敏（防泄密外发）
     pub mask_secret_columns: bool,
     /// Excel 单表工作表名称
     pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub csv_encoding: ExportCsvEncoding,
+    #[serde(default)]
+    pub csv_delimiter: ExportCsvDelimiter,
+    #[serde(default)]
+    pub parquet_compression: ExportParquetCompression,
+    #[serde(default)]
+    pub json_style: ExportJsonStyle,
+    /// 一键物理排除全部涉密列（从导出表头与数据中彻底剔除）
+    #[serde(default)]
+    pub drop_secret_columns: bool,
+    /// 可选导出行数上限（`None` = 全量无损导出）
+    #[serde(default)]
+    pub row_limit: Option<u64>,
+    /// 单表列级裁剪/重命名/逐列脱敏计划（空表示导出全部列）
+    #[serde(default)]
+    pub column_plans: Vec<ExportColumnPlan>,
 }
 
 impl Default for ExportOptions {
@@ -1533,6 +1697,13 @@ impl Default for ExportOptions {
             csv_utf8_bom: true,
             mask_secret_columns: false,
             sheet_name: None,
+            csv_encoding: ExportCsvEncoding::Utf8Bom,
+            csv_delimiter: ExportCsvDelimiter::Comma,
+            parquet_compression: ExportParquetCompression::Zstd,
+            json_style: ExportJsonStyle::Array,
+            drop_secret_columns: false,
+            row_limit: None,
+            column_plans: Vec::new(),
         }
     }
 }
@@ -1622,6 +1793,93 @@ impl ImportStorageMode {
     }
 }
 
+/// 导入字段目标类型覆写（防止长编码误转数字、或将带货币/千分位文本转为数值/日期）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImportColumnTypeOverride {
+    /// 沿用智能推断类型
+    #[default]
+    Auto,
+    /// 强制文本（身份证/银行卡/邮编/前导零编号零失真）
+    Varchar,
+    /// 安全转换为整数（TRY_CAST BIGINT）
+    BigInt,
+    /// 安全转换为小数（自动剥离 ¥/$/逗号/元后 TRY_CAST DOUBLE）
+    Double,
+    /// 安全转换为日期（TRY_CAST DATE）
+    Date,
+}
+
+impl ImportColumnTypeOverride {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Varchar,
+        Self::BigInt,
+        Self::Double,
+        Self::Date,
+    ];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Varchar => "文本",
+            Self::BigInt => "整数",
+            Self::Double => "小数",
+            Self::Date => "日期",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Auto => Self::Varchar,
+            Self::Varchar => Self::BigInt,
+            Self::BigInt => Self::Double,
+            Self::Double => Self::Date,
+            Self::Date => Self::Auto,
+        }
+    }
+}
+
+/// 单列导入规划（纳入/排除 + 列名修订 + 目标类型覆写 + 预置涉密分级）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportColumnPlan {
+    pub source_name: String,
+    pub target_name: String,
+    pub include: bool,
+    #[serde(default)]
+    pub type_override: ImportColumnTypeOverride,
+    #[serde(default)]
+    pub sensitivity_override: Option<SensitivityLevel>,
+}
+
+/// 入库前向量化数据清洗流水线开关（提交入库时由 DuckDB SQL 单趟执行，零额外内存开销）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImportCleanOptions {
+    /// 去除全部文本列的首尾 ASCII 与全角空格（TRIM）
+    pub trim_whitespace: bool,
+    /// 自动剔除所有选中列均为空/空白的杂音空行
+    pub drop_empty_rows: bool,
+    /// 将常见占位符（N/A、NULL、—、-、无）规范化为真 SQL NULL
+    pub normalize_null_literals: bool,
+    /// 按选中列全行去重（SELECT DISTINCT）
+    pub deduplicate_rows: bool,
+}
+
+impl ImportCleanOptions {
+    pub fn any_active(self) -> bool {
+        self.trim_whitespace
+            || self.drop_empty_rows
+            || self.normalize_null_literals
+            || self.deduplicate_rows
+    }
+
+    pub fn active_count(self) -> usize {
+        usize::from(self.trim_whitespace)
+            + usize::from(self.drop_empty_rows)
+            + usize::from(self.normalize_null_literals)
+            + usize::from(self.deduplicate_rows)
+    }
+}
+
 /// 单张待入库暂存表（零向导先成象：静默加载至 temp 临时区，放弃零残留）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedImportTable {
@@ -1648,6 +1906,9 @@ pub struct StagedImportTable {
     pub row_count: u64,
     pub column_count: usize,
     pub columns: Vec<SheetColumn>,
+    /// 逐列导入计划（纳入/排除、改名、类型覆写、密级预标）
+    #[serde(default)]
+    pub column_plans: Vec<ImportColumnPlan>,
     pub preview_headers: Vec<String>,
     pub preview_rows: Vec<Vec<String>>,
     pub has_secret_columns: bool,
@@ -1673,6 +1934,9 @@ pub struct ImportSession {
     pub merge_into_single: bool,
     pub merged_table_name: String,
     pub add_source_column_on_merge: bool,
+    /// 入库前数据清洗选项（去首尾空白 / 剔除空行 / 占位符归 NULL / 全行去重）
+    #[serde(default)]
+    pub clean_options: ImportCleanOptions,
 }
 
 /// 本机常用解密密码本脱敏条目
@@ -1897,4 +2161,24 @@ pub enum WorkbenchAction {
     SetSecurityPosture(SecurityPosture),
     SetAirlockComplianceTier(AirlockComplianceTier),
     SetAirlockKFloor(u32),
+    /// 单列导入规划调整（排除列、重命名、类型覆写、涉密分级预标）
+    UpdateStagedImportColumn {
+        table_id: String,
+        source_name: String,
+        include: Option<bool>,
+        target_name: Option<String>,
+        type_override: Option<ImportColumnTypeOverride>,
+        sensitivity_override: Option<Option<SensitivityLevel>>,
+    },
+    /// 单表全部导入列快捷批处理（全选/清空、全部强制文本、清洗列名空白换行）
+    BatchUpdateStagedImportColumns {
+        table_id: String,
+        set_all_include: Option<bool>,
+        set_all_varchar: bool,
+        trim_header_names: bool,
+    },
+    /// 切换导入清洗流水线选项（去空白 / 去空行 / 占位符归 NULL / 去重）
+    SetImportCleanOptions(ImportCleanOptions),
+    /// 从待解锁队列移除单个加密文件
+    RemoveLockedImportFile { id: String },
 }

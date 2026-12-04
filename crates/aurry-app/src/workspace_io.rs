@@ -378,6 +378,7 @@ impl AurryWorkspace {
                     csv_utf8_bom: true,
                     mask_secret_columns,
                     sheet_name: Some(default_stem.clone()),
+                    ..Default::default()
                 };
                 let path_clone = target_path.clone();
                 let res = cx
@@ -439,6 +440,7 @@ impl AurryWorkspace {
     }
 
     /// M3：通过独立零写锁 `export_conn` 将多张选定表流式导出至同一份多 Sheet Excel 工作簿
+    #[allow(dead_code)]
     pub(crate) fn pick_and_export_tables_workbook(
         &mut self,
         tables: Vec<TableRef>,
@@ -451,79 +453,23 @@ impl AurryWorkspace {
             return;
         }
         self.io.folio_export_popover_open = false;
-        let dir = dirs::desktop_dir()
-            .or_else(dirs::document_dir)
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = format!("{}_导出.xlsx", default_stem);
-        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
-        let kernel = self.kernel.clone();
-        let tbl_count = tables.len();
-
-        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(mut target_path))) = rx.await {
-                if target_path.extension().is_none() {
-                    target_path.set_extension("xlsx");
-                }
-                let mut op_id_opt = None;
-                let _ = this.update_in(cx, |this, _, cx| {
-                    let label = format!("正在导出 {} 张表…", tbl_count);
-                    op_id_opt = Some(this.begin_heavy_op(label, HeavyOpKind::Export, cx));
-                    this.show_ephemeral_toast(
-                        format!("正在将 {} 张表流式写入 Excel 工作簿…", tbl_count),
-                        cx,
-                    );
-                });
-                let path_clone = target_path.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        kernel.export_tables_workbook_independent(
-                            &tables,
-                            &path_clone,
-                            mask_secret_columns,
-                        )
-                    })
-                    .await;
-
-                let _ = this.update_in(cx, |this, _, cx| {
-                    if let Some(op_id) = op_id_opt {
-                        this.end_heavy_op(op_id, cx);
-                    }
-                    match res {
-                        Ok(receipt) => {
-                            this.snapshot.last_export_receipt = Some(receipt.clone());
-                            let fname = target_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("工作簿.xlsx");
-                            this.show_ephemeral_toast(
-                                format!(
-                                    "已导出 {} 张表（共 {}）至「{}」（{} 毫秒）",
-                                    tbl_count,
-                                    format_cn_rows(receipt.row_count),
-                                    fname,
-                                    receipt.elapsed_ms
-                                ),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
-                                this.show_ephemeral_toast("已安全停止批量导出", cx);
-                            } else {
-                                this.show_ephemeral_toast(format!("批量导出失败：{}", msg), cx);
-                            }
-                        }
-                    }
-                });
-            }
-        }));
+        let opts = ExportOptions {
+            format: ExportFormat::Xlsx,
+            mask_secret_columns,
+            ..Default::default()
+        };
+        self.pick_and_export_workbook_with_options(
+            tables,
+            default_stem,
+            opts,
+            std::collections::HashMap::new(),
+            window,
+            cx,
+        );
     }
 
     /// M3：通过独立零写锁 `export_conn` 将多张选定表分别流式导出至目标文件夹
+    #[allow(dead_code)]
     pub(crate) fn pick_and_export_tables_to_directory(
         &mut self,
         tables: Vec<TableRef>,
@@ -536,83 +482,18 @@ impl AurryWorkspace {
             return;
         }
         self.io.folio_export_popover_open = false;
-        let tbl_count = tables.len();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                format!("选择导出 {} 张表（{}）的目标文件夹", tbl_count, format.short_name())
-                    .into(),
-            ),
-        });
-        let kernel = self.kernel.clone();
-
-        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(target_dir) = paths.into_iter().next()
-            {
-                let mut op_id_opt = None;
-                let _ = this.update_in(cx, |this, _, cx| {
-                    let label = format!("正在批量导出 {}…", format.short_name());
-                    op_id_opt = Some(this.begin_heavy_op(label, HeavyOpKind::Export, cx));
-                    this.show_ephemeral_toast(
-                        format!(
-                            "正在将 {} 张表分别流式导出为 {}…",
-                            tbl_count,
-                            format.short_name()
-                        ),
-                        cx,
-                    );
-                });
-                let dir_clone = target_dir.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        kernel.export_tables_to_directory_independent(
-                            &tables,
-                            &dir_clone,
-                            format,
-                            mask_secret_columns,
-                        )
-                    })
-                    .await;
-
-                let _ = this.update_in(cx, |this, _, cx| {
-                    if let Some(op_id) = op_id_opt {
-                        this.end_heavy_op(op_id, cx);
-                    }
-                    match res {
-                        Ok(receipt) => {
-                            this.snapshot.last_export_receipt = Some(receipt.clone());
-                            let dname = target_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("目标文件夹");
-                            this.show_ephemeral_toast(
-                                format!(
-                                    "已导出 {} 张表（共 {}）至「{}」（{} 毫秒）",
-                                    tbl_count,
-                                    format_cn_rows(receipt.row_count),
-                                    dname,
-                                    receipt.elapsed_ms
-                                ),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
-                                this.show_ephemeral_toast("已安全停止批量导出", cx);
-                            } else {
-                                this.show_ephemeral_toast(format!("批量导出失败：{}", msg), cx);
-                            }
-                        }
-                    }
-                });
-            }
-        }));
+        let opts = ExportOptions {
+            format,
+            mask_secret_columns,
+            ..Default::default()
+        };
+        self.pick_and_export_directory_with_options(
+            tables,
+            opts,
+            std::collections::HashMap::new(),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn handle_external_file_drop(
@@ -681,7 +562,7 @@ impl AurryWorkspace {
     }
 
     /// M3：通过独立零写锁 `export_conn` 按指定维度列拆分为多 Sheet 工作簿或每组独立文件
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn pick_and_export_split_by_column(
         &mut self,
         sql: String,
@@ -695,50 +576,25 @@ impl AurryWorkspace {
     ) {
         self.io.export_popover_open = false;
         self.io.folio_export_popover_open = false;
-        let kernel = self.kernel.clone();
-        let focused = self.io.export_inspected_table.clone().or_else(|| self.snapshot.focused_table.clone());
-        let col_lbl = split_column.clone();
-        let is_dir = mode == aurry_proto::SplitExportMode::PerGroupFiles;
-        let dir_rx = is_dir.then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: false, directories: true, multiple: false,
-                prompt: Some(format!("选择按「{}」拆分导出的目标文件夹", col_lbl).into()),
-            })
-        });
-        let file_rx = (!is_dir).then(|| {
-            let dir = dirs::desktop_dir().or_else(dirs::document_dir).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
-            cx.prompt_for_new_path(&dir, Some(&format!("{}_按{}拆分.xlsx", default_stem, col_lbl)))
-        });
-        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
-            let target_opt = if let Some(rx) = dir_rx {
-                rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next())
-            } else if let Some(rx) = file_rx {
-                rx.await.ok().and_then(|r| r.ok()).flatten().map(|mut p| {
-                    if p.extension().is_none() { p.set_extension("xlsx"); }
-                    p
-                })
-            } else { None };
-            let Some(target) = target_opt else { return; };
-            let mut op_id = None;
-            let _ = this.update_in(cx, |this, _, cx| {
-                op_id = Some(this.begin_heavy_op(format!("正在按「{}」拆分导出…", col_lbl), HeavyOpKind::Export, cx));
-            });
-            let (t_bg, c_bg) = (target.clone(), split_column.clone());
-            let res = cx.background_executor().spawn(async move {
-                kernel.export_query_split_by_column_independent(&sql, &c_bg, mode, format, &t_bg, mask_secret_columns, focused.as_ref())
-            }).await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                if let Some(id) = op_id { this.end_heavy_op(id, cx); }
-                match res {
-                    Ok((receipt, groups)) => {
-                        this.snapshot.last_export_receipt = Some(receipt.clone());
-                        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("拆分结果");
-                        this.show_ephemeral_toast(format!("已按「{}」拆分为 {} 组（共 {}）至「{}」（{} 毫秒）", col_lbl, groups, format_cn_rows(receipt.row_count), name, receipt.elapsed_ms), cx);
-                        cx.notify();
-                    }
-                    Err(e) => this.show_error_toast(format!("按列拆分导出失败：{}", e), cx),
-                }
-            });
-        }));
+        let focused = self
+            .io
+            .export_inspected_table
+            .clone()
+            .or_else(|| self.snapshot.focused_table.clone());
+        let opts = ExportOptions {
+            format,
+            mask_secret_columns,
+            ..Default::default()
+        };
+        self.pick_and_export_split_with_options(
+            sql,
+            default_stem,
+            split_column,
+            mode,
+            opts,
+            focused,
+            window,
+            cx,
+        );
     }
 }

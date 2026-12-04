@@ -2576,6 +2576,49 @@ impl DuckStore {
         })
     }
 
+    /// 按构建好的清洗/列裁剪 SELECT SQL 将暂存数据原子物化至正式分区表，并返回 `(TableRef, 实际入库行数)`
+    pub fn materialize_select_query_as_table(
+        &mut self,
+        select_sql: &str,
+        target_schema: &str,
+        target_name: &str,
+        policy: ImportConflictPolicy,
+    ) -> Result<(TableRef, u64)> {
+        let schema = if target_schema.trim().is_empty() { "main" } else { target_schema.trim() };
+        if schema != "main" {
+            self.create_schema(schema)?;
+        }
+        let final_name = self.resolve_target_table_name(schema, target_name, policy);
+        let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
+        let sql = match policy {
+            ImportConflictPolicy::Replace => format!("CREATE OR REPLACE TABLE {} AS {};", q_target, select_sql),
+            ImportConflictPolicy::Append if self.table_exists(schema, &final_name) => {
+                format!("INSERT INTO {} BY NAME {};", q_target, select_sql)
+            }
+            _ => format!("CREATE TABLE {} AS {};", q_target, select_sql),
+        };
+        self.conn.execute_batch(&sql)?;
+        let rows: u64 = self
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {}", q_target), [], |r| {
+                Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64)
+            })
+            .unwrap_or(0);
+        if matches!(self.kind, WorkspaceKind::UserFile(_)) {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
+        Ok((
+            TableRef {
+                catalog: self.primary_catalog().to_string(),
+                schema: schema.to_string(),
+                name: final_name,
+                is_view: false,
+                is_external: false,
+            },
+            rows,
+        ))
+    }
+
     /// M3：将多张已勾选的暂存表通过 `UNION ALL BY NAME` 纵向合并为一张统一表
     pub fn materialize_merged_staged_tables(
         &mut self,
@@ -3162,7 +3205,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Csv,
                     csv_utf8_bom: true,
                     mask_secret_columns: true,
-                    sheet_name: None,
+                    ..Default::default()
                 },
                 |_| None,
             )
@@ -3185,7 +3228,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Parquet,
                     csv_utf8_bom: false,
                     mask_secret_columns: false,
-                    sheet_name: None,
+                    ..Default::default()
                 },
                 |_| None,
             )
@@ -3214,7 +3257,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Json,
                     csv_utf8_bom: false,
                     mask_secret_columns: false,
-                    sheet_name: None,
+                    ..Default::default()
                 },
                 |_| None,
             )
@@ -3235,6 +3278,7 @@ mod value_formatting_tests {
                     csv_utf8_bom: false,
                     mask_secret_columns: true,
                     sheet_name: Some("补贴导出".into()),
+                    ..Default::default()
                 },
                 |_| None,
             )

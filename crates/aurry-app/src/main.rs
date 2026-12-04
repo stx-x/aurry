@@ -16,8 +16,10 @@ mod control_assistant;
 mod control_security;
 mod control_view;
 mod ds;
+mod export_studio_tabs;
 mod export_view;
 mod folio_view;
+mod import_studio_tabs;
 mod import_view;
 mod latest_task;
 mod omni_dock;
@@ -34,6 +36,7 @@ mod workspace_agent;
 mod workspace_agent_sessions;
 mod workspace_editor;
 mod workspace_io;
+mod workspace_io_studio;
 mod workspace_llm;
 mod workspace_state;
 

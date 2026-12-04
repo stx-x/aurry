@@ -155,8 +155,10 @@ mod guard {
         ("control_assistant.rs", include_str!("control_assistant.rs")),
         ("control_security.rs", include_str!("control_security.rs")),
         ("control_view.rs", include_str!("control_view.rs")),
+        ("export_studio_tabs.rs", include_str!("export_studio_tabs.rs")),
         ("export_view.rs", include_str!("export_view.rs")),
         ("folio_view.rs", include_str!("folio_view.rs")),
+        ("import_studio_tabs.rs", include_str!("import_studio_tabs.rs")),
         ("import_view.rs", include_str!("import_view.rs")),
         ("omni_dock.rs", include_str!("omni_dock.rs")),
         ("sheet_chamber.rs", include_str!("sheet_chamber.rs")),
@@ -170,6 +172,7 @@ mod guard {
         ("workspace_agent_sessions.rs", include_str!("workspace_agent_sessions.rs")),
         ("workspace_editor.rs", include_str!("workspace_editor.rs")),
         ("workspace_io.rs", include_str!("workspace_io.rs")),
+        ("workspace_io_studio.rs", include_str!("workspace_io_studio.rs")),
         ("workspace_llm.rs", include_str!("workspace_llm.rs")),
         ("workspace_state.rs", include_str!("workspace_state.rs")),
     ];

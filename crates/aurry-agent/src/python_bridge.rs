@@ -1711,6 +1711,7 @@ impl BridgeRuntimeState {
                     csv_utf8_bom: true,
                     mask_secret_columns: mask_secret,
                     sheet_name: Some(clean_stem),
+                    ..Default::default()
                 };
                 let receipt = self
                     .kernel

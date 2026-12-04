@@ -2095,11 +2095,16 @@ pub fn execute_tool_call_cancellable(
                 }
                 let out_dir = dir.join(&clean_stem);
                 let count = refs.len();
+                let dir_opts = ExportOptions {
+                    format: fmt,
+                    mask_secret_columns: mask_secret,
+                    ..Default::default()
+                };
                 let res = kernel.export_tables_to_directory_independent(
                     &refs,
                     &out_dir,
-                    fmt,
-                    mask_secret,
+                    &dir_opts,
+                    &std::collections::HashMap::new(),
                 );
                 let ms = started.elapsed().as_millis() as u64;
                 return match res {
@@ -2160,13 +2165,17 @@ pub fn execute_tool_call_cancellable(
                         dir.join(format!("{}_按{}拆分", clean_stem, aurry_storage::sanitize_table_name(split_col)))
                     }
                 };
+                let split_opts = ExportOptions {
+                    format: fmt,
+                    mask_secret_columns: mask_secret,
+                    ..Default::default()
+                };
                 let res = kernel.export_query_split_by_column_independent(
                     &sql,
                     split_col,
                     split_mode,
-                    fmt,
                     &target,
-                    mask_secret,
+                    &split_opts,
                     focus.active_table.as_ref(),
                 );
                 let ms = started.elapsed().as_millis() as u64;
@@ -2204,6 +2213,7 @@ pub fn execute_tool_call_cancellable(
                 csv_utf8_bom: true,
                 mask_secret_columns: mask_secret,
                 sheet_name: Some(clean_stem),
+                ..Default::default()
             };
             let res = kernel.export_query_independent(&sql, &dest, &opts, focus.active_table.as_ref());
             let ms = started.elapsed().as_millis() as u64;
