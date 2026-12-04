@@ -358,7 +358,7 @@ impl AurryWorkspace {
             .agent.agent_turns
             .first()
             .map(|t| t.prompt.clone())
-            .unwrap_or_else(|| "当前空白星轨".to_string());
+            .unwrap_or_else(|| "当前空白对话".to_string());
         let active_turns_n = self.agent.agent_turns.len();
 
         div()
@@ -410,7 +410,7 @@ impl AurryWorkspace {
                                             .text_size(ts.caption)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.ink_primary)
-                                            .child("星轨会话线程"),
+                                            .child("对话列表"),
                                     ),
                             )
                             .child(
@@ -500,7 +500,7 @@ impl AurryWorkspace {
                                         .pb(px(2.0))
                                         .text_size(px(10.0))
                                         .text_color(pal.ink_faint)
-                                        .child("已保留的历史星轨"),
+                                        .child("历史对话"),
                                 )
                                 .children(archived.into_iter().rev().map(|sess| {
                                     let sid = sess.id;

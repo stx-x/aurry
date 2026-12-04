@@ -37,7 +37,7 @@ use crate::workspace_state::{
 };
 use crate::{
     CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, RunActiveSql,
-    ToggleAgentSpace, ToggleSqlChamber, ToggleSqlComment,
+    ToggleAgentSpace, ToggleSidebar, ToggleSqlChamber, ToggleSqlComment,
 };
 
 /// 旗舰设置中心三大独立模块导航
@@ -102,9 +102,8 @@ pub struct AurryWorkspace {
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) focus_handle: FocusHandle,
 
-    /// 全屏画卷 Schema 过滤、列表滚动与快搜输入
+    /// 左侧表树 Schema 过滤与快搜输入
     pub(crate) selected_schema_filter: Option<(String, String)>,
-    pub(crate) folio_list_scroll_handle: UniformListScrollHandle,
     pub(crate) folio_search_input: Entity<InputState>,
     /// 左上角数据库切换面板开关
     pub(crate) db_menu_open: bool,
@@ -706,7 +705,6 @@ impl AurryWorkspace {
             snapshot,
             focus_handle: cx.focus_handle(),
             selected_schema_filter: None,
-            folio_list_scroll_handle: UniformListScrollHandle::new(),
             folio_search_input,
             db_menu_open: false,
             base_stage: initial_base,
@@ -780,7 +778,7 @@ impl AurryWorkspace {
                 agent_floating_bubble_open: false,
                 agent_thinking_expanded: HashSet::new(),
                 agent_right_tab: AgentRightTab::ContextLens,
-                agent_right_pane_open: true,
+                agent_right_pane_open: false,
                 agent_chart_mode: ArtifactChartMode::Auto,
                 agent_resizable_state,
                 agent_scroll_handle: ScrollHandle::new(),
@@ -975,13 +973,16 @@ impl AurryWorkspace {
             return false;
         }
         match self.snapshot.stage {
-            SpatialStage::Folio | SpatialStage::AgentSpace | SpatialStage::Control => true,
+            SpatialStage::Control => true,
             SpatialStage::ImportStaging => self
                 .snapshot
                 .import_session
                 .as_ref()
                 .is_none_or(|s| s.tables.is_empty()),
-            SpatialStage::ExportStaging | SpatialStage::Sheet => false,
+            SpatialStage::Folio
+            | SpatialStage::AgentSpace
+            | SpatialStage::ExportStaging
+            | SpatialStage::Sheet => false,
         }
     }
 
@@ -1384,7 +1385,7 @@ impl AurryWorkspace {
             action,
             WorkbenchAction::OpenMemoryWorkspace | WorkbenchAction::OpenUserDatabase { .. }
         ) {
-            self.folio.selected_table = None;
+            self.folio.expanded_tables.clear();
             self.folio.renaming_table = None;
             self.folio.rename_error = None;
             self.folio.sheet_switcher_open = false;
@@ -1572,12 +1573,9 @@ impl AurryWorkspace {
 
                 self.sheet.last_sql_error = None;
                 self.snapshot = next_snap;
-                // 若当前选中的标本表已移除，清空选中态让 Folio 自动落在下一张有效表
-                if self.folio.selected_table.as_ref().is_some_and(|t| {
-                    !self.snapshot.folio_cards.iter().any(|c| &c.table_ref == t)
-                }) {
-                    self.folio.selected_table = None;
-                }
+                self.folio.expanded_tables.retain(|t| {
+                    self.snapshot.folio_cards.iter().any(|c| &c.table_ref == t)
+                });
                 self.db_menu_open = false;
                 self.io.export_popover_open = false;
                 self.io.folio_export_popover_open = false;
@@ -2462,12 +2460,39 @@ impl Render for AurryWorkspace {
             .render_integrated_title_bar(pal, ts, cx)
             .into_any_element();
         let stage_body: AnyElement = match self.snapshot.stage {
-            SpatialStage::Folio => self
-                .render_folio_stage(pal, ts, window, cx)
-                .into_any_element(),
-            SpatialStage::Sheet => self
-                .render_sheet_stage(pal, ts, window, cx)
-                .into_any_element(),
+            SpatialStage::Folio | SpatialStage::Sheet => {
+                if self.snapshot.folio_cards.is_empty() {
+                    self.render_folio_stage(pal, ts, window, cx)
+                        .into_any_element()
+                } else {
+                    let right_pane: AnyElement = if self.snapshot.stage == SpatialStage::Sheet
+                        || self.snapshot.sheet_page.is_some()
+                        || self.snapshot.pending_mutation.is_some()
+                    {
+                        self.render_sheet_stage(pal, ts, window, cx)
+                            .into_any_element()
+                    } else {
+                        self.render_folio_overview_pane(pal, ts, cx)
+                            .into_any_element()
+                    };
+                    div()
+                        .size_full()
+                        .flex()
+                        .overflow_hidden()
+                        .when(self.folio.sidebar_open, |d| {
+                            d.child(self.render_unified_table_sidebar(pal, ts, cx))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(right_pane),
+                        )
+                        .into_any_element()
+                }
+            }
             SpatialStage::ImportStaging => self
                 .render_import_staging_stage(pal, ts, window, cx)
                 .into_any_element(),
@@ -2503,11 +2528,23 @@ impl Render for AurryWorkspace {
                 this.handle_external_file_drop(paths, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusOmniInput, window, cx| {
-                this.omni_input.update(cx, |s, cx| s.focus(window, cx));
-                cx.notify();
+                if this.snapshot.stage != SpatialStage::AgentSpace {
+                    this.toggle_immersive_agent_mode(window, cx);
+                } else {
+                    this.omni_input.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleAgentSpace, window, cx| {
                 this.toggle_immersive_agent_mode(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if matches!(this.snapshot.stage, SpatialStage::Folio | SpatialStage::Sheet)
+                    && !this.snapshot.folio_cards.is_empty()
+                {
+                    this.folio.sidebar_open = !this.folio.sidebar_open;
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSqlChamber, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet {
@@ -2632,13 +2669,6 @@ impl Render for AurryWorkspace {
                     this.toggle_immersive_agent_mode(window, cx);
                 } else if this.snapshot.stage == SpatialStage::Control {
                     this.toggle_preferences_stage(window, cx);
-                } else if this.snapshot.stage == SpatialStage::Sheet {
-                    this.apply_action(
-                        WorkbenchAction::SwitchStage(SpatialStage::Folio),
-                        "用户",
-                        window,
-                        cx,
-                    );
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -2686,8 +2716,14 @@ impl Render for AurryWorkspace {
                     .overflow_hidden()
                     .child(stage_body),
             )
-            // 3. 永驻科幻单行/多行悬浮指令舱（内嵌沉浸模式切换，并在表格态抬高避让底部横向滚动条）
-            .child(self.render_floating_agent_hud(pal, ts, window, cx))
+            // 3. 仅在独立 AI 沉浸对话空间内呈现居中写作舱；其余页面 0 常驻底部悬浮框，仅按需轻显瞬态提示
+            .when(self.snapshot.stage == SpatialStage::AgentSpace, |el| {
+                el.child(self.render_floating_agent_hud(pal, ts, window, cx))
+            })
+            .when(
+                self.snapshot.stage != SpatialStage::AgentSpace && self.status_toast.is_some(),
+                |el| el.child(self.render_ephemeral_toast_overlay(pal, ts, cx)),
+            )
             // 4. 数据库切换面板
             .when(self.db_menu_open, |el| {
                 el.child(self.render_db_switcher_sheet(pal, ts, window, cx))

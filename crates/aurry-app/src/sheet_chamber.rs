@@ -121,6 +121,9 @@ impl AurryWorkspace {
                                                     err_for_ai,
                                                     cur_sql.trim()
                                                 );
+                                                if this.snapshot.stage != aurry_proto::SpatialStage::AgentSpace {
+                                                    this.toggle_immersive_agent_mode(win, cx);
+                                                }
                                                 this.handle_omni_submit(&prompt, win, cx);
                                             }))
                                             .child(vec_icon(

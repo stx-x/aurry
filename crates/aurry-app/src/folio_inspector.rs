@@ -1,4 +1,6 @@
-//! 库表空间状态舱与通用原地重命名原语（精简极净版：仅保留不可少的状态与交互）
+//! 一体化工作台目录状态舱与通用原地重命名原语（TablePlus / Zed 极净单色精密体系）
+
+use std::collections::HashSet;
 
 use aurry_proto::{FolioTableCard, SensitivityLevel, TableRef, WorkbenchAction};
 use aurry_storage::cn_format::{compare_zh_pinyin, format_cn_table_rows, matches_pinyin_text};
@@ -12,7 +14,7 @@ use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::vec_icon;
 use crate::workspace::AurryWorkspace;
 
-/// 库表名录极简排序策略（默认最近序 → 拼音序 → 行数序）
+/// 左侧表树极简排序策略（默认最近序 → 拼音序 → 行数序）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FolioSortMode {
     #[default]
@@ -24,9 +26,9 @@ pub(crate) enum FolioSortMode {
 impl FolioSortMode {
     pub(crate) fn label_cn(self) -> &'static str {
         match self {
-            Self::Default => "默认序",
-            Self::NamePinyin => "按表名",
-            Self::RowsDesc => "按行数",
+            Self::Default => "默认",
+            Self::NamePinyin => "名称",
+            Self::RowsDesc => "行数",
         }
     }
 
@@ -66,20 +68,20 @@ pub(crate) struct InspectedCellSnapshot {
     pub(crate) is_secret: bool,
 }
 
-/// 库表空间与表格穿梭精简状态舱（零冗余字段）
+/// 一体化表目录与表格交互状态舱（零冗余字段）
 pub(crate) struct FolioDomainState {
-    /// 右境全息标本观察舱当前聚焦的表
-    pub(crate) selected_table: Option<TableRef>,
-    /// 宽表字段图谱内联筛选框
-    pub(crate) col_search_input: Entity<InputState>,
+    /// 左侧表树目录栏展开态（⌘B 瞬时折叠/展开，收起即 100% 满屏宽表）
+    pub(crate) sidebar_open: bool,
+    /// 在左侧表树中原地展开字段列表的数据表集合
+    pub(crate) expanded_tables: HashSet<TableRef>,
     /// 名录排序模式
     pub(crate) sort_mode: FolioSortMode,
-    /// 原地内联重命名态（复用于 Folio 标本舱标题与 Sheet 顶栏表名）
+    /// 原地内联重命名态（复用于左侧表树与 Sheet 顶栏表名）
     pub(crate) renaming_table: Option<TableRef>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) rename_error: Option<String>,
     pub(crate) rename_submitting: bool,
-    /// Sheet 现有顶栏表名点击展开的零占空瞬时切表浮窗
+    /// Sheet 顶栏表名点击展开的瞬时切表浮窗（侧栏折叠时依然 0 成本切表）
     pub(crate) sheet_switcher_open: bool,
     pub(crate) sheet_switcher_input: Entity<InputState>,
     /// 数据表单元格超长文本 / JSON 完整透视浮层
@@ -91,25 +93,21 @@ impl FolioDomainState {
         window: &mut Window,
         cx: &mut Context<AurryWorkspace>,
     ) -> Self {
-        let col_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛字段名或拼音…"));
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新表名，回车确认"));
         let sheet_switcher_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜表名、列名或拼音直达…"));
 
-        for ent in [&col_search_input, &sheet_switcher_input] {
-            cx.subscribe_in(
-                ent,
-                window,
-                |_this, _state, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            )
-            .detach();
-        }
+        cx.subscribe_in(
+            &sheet_switcher_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
 
         cx.subscribe_in(
             &rename_input,
@@ -130,8 +128,8 @@ impl FolioDomainState {
         .detach();
 
         Self {
-            selected_table: None,
-            col_search_input,
+            sidebar_open: true,
+            expanded_tables: HashSet::new(),
             sort_mode: FolioSortMode::Default,
             renaming_table: None,
             rename_input,
@@ -153,7 +151,7 @@ pub(crate) fn format_full_table_tooltip(card: &FolioTableCard) -> String {
     } else {
         format!("分区 · {}", card.table_ref.schema)
     };
-    let kind = if card.table_ref.is_view { "SQL 视图" } else { "物理表" };
+    let kind = if card.table_ref.is_view { "SQL 视图" } else { "数据表" };
     let mut lines = vec![
         card.table_ref.name.clone(),
         format!(
@@ -203,20 +201,16 @@ pub(crate) fn next_sensitivity_cycle(cur: SensitivityLevel) -> SensitivityLevel 
 }
 
 impl AurryWorkspace {
-    /// 选中右境全息标本舱展示的数据表（清空上一张表的字段搜索词）
-    pub(crate) fn select_folio_specimen(
+    /// 原地展开/收起左侧表树中某张表的全量字段结构（不打断右侧当前打开的数据表）
+    pub(crate) fn toggle_table_columns_expanded(
         &mut self,
         table: TableRef,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.folio.selected_table.as_ref() != Some(&table) {
-            self.folio.selected_table = Some(table);
-            self.folio
-                .col_search_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            cx.notify();
+        if !self.folio.expanded_tables.remove(&table) {
+            self.folio.expanded_tables.insert(table);
         }
+        cx.notify();
     }
 
     /// 激活指定表的原地内联重命名模式
@@ -231,7 +225,6 @@ impl AurryWorkspace {
             return;
         }
         let cur_name = table.name.clone();
-        self.folio.selected_table = Some(table.clone());
         self.folio.renaming_table = Some(table);
         self.folio.rename_error = None;
         self.folio.rename_submitting = false;
@@ -252,7 +245,7 @@ impl AurryWorkspace {
         }
     }
 
-    /// 校验并原子提交表重命名（无损延续涉密分级与来源血缘）
+    /// 校验并原子提交表重命名（无损延续涉密分级、展开态与来源血缘）
     pub(crate) fn commit_table_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.folio.rename_submitting {
             return;
@@ -294,8 +287,8 @@ impl AurryWorkspace {
         let mut renamed_ref = target.clone();
         renamed_ref.name = new_name.clone();
 
-        if self.folio.selected_table.as_ref() == Some(&target) {
-            self.folio.selected_table = Some(renamed_ref.clone());
+        if self.folio.expanded_tables.remove(&target) {
+            self.folio.expanded_tables.insert(renamed_ref.clone());
         }
         if self.io.folio_export_selected.remove(&target) {
             self.io.folio_export_selected.insert(renamed_ref.clone());
@@ -321,7 +314,7 @@ impl AurryWorkspace {
         self.show_ephemeral_toast(format!("已重命名为「{}」", toast_name), cx);
     }
 
-    /// 通用精工原地重命名编辑器（复用于 Folio 标本舱标题与 Sheet 顶栏）
+    /// 通用极净原地重命名编辑器（复用于左侧表树与 Sheet 顶栏）
     pub(crate) fn render_inline_table_rename_editor(
         &self,
         id_prefix: &'static str,
@@ -331,19 +324,19 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let err_msg = self.folio.rename_error.clone();
-        let h_px = if compact { 26.0 } else { 34.0 };
+        let h_px = if compact { 26.0 } else { 30.0 };
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .w_full()
                     .h(px(h_px))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
                     .bg(pal.surface_elevated)
                     .border_1()
                     .border_color(if err_msg.is_some() {
@@ -353,7 +346,7 @@ impl AurryWorkspace {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.folio.rename_input)
@@ -366,10 +359,9 @@ impl AurryWorkspace {
                             .id(SharedString::from(format!("{}-ok", id_prefix)))
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .size(px(21.0))
-                            .rounded(px(5.0))
-                            .bg(pal.jade_soft)
-                            .hover(|s| s.bg(pal.jade_ok.opacity(0.28)))
+                            .size(px(20.0))
+                            .rounded(px(4.5))
+                            .hover(|s| s.bg(pal.surface_hover))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -378,15 +370,15 @@ impl AurryWorkspace {
                                 cx.stop_propagation();
                                 this.commit_table_rename(win, cx);
                             }))
-                            .child(vec_icon(IconName::Check, 11.5, pal.jade_ok)),
+                            .child(vec_icon(IconName::Check, 11.5, pal.accent)),
                     )
                     .child(
                         div()
                             .id(SharedString::from(format!("{}-cancel", id_prefix)))
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .size(px(21.0))
-                            .rounded(px(5.0))
+                            .size(px(20.0))
+                            .rounded(px(4.5))
                             .hover(|s| s.bg(pal.surface_hover))
                             .flex()
                             .items_center()
@@ -402,7 +394,7 @@ impl AurryWorkspace {
             .when_some(err_msg, |d, msg| {
                 d.child(
                     div()
-                        .px(px(4.0))
+                        .px(px(2.0))
                         .text_size(px(10.5))
                         .text_color(pal.cinnabar_danger)
                         .child(msg),

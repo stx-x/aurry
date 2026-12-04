@@ -615,33 +615,28 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
+                    .child(self.render_sidebar_toggle_btn("sheet-sidebar-toggle", pal, cx))
                     .child(
                         div()
                             .id("sheet-crumb-home")
                             .cursor_pointer()
                             .flex_shrink_0()
+                            .h(px(26.0))
                             .px(px(7.0))
-                            .py(px(3.5))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(pal.surface_hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .tooltip(|window, cx| Tooltip::new("返回全部数据表").build(window, cx))
+                            .tooltip(|w, cx| Tooltip::new("切换数据库").build(w, cx))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.sheet.open_filter_column = None;
-                                this.apply_action(
-                                    WorkbenchAction::SwitchStage(SpatialStage::Folio),
-                                    "用户",
-                                    window,
-                                    cx,
-                                );
+                            .gap(px(5.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.db_menu_open = !this.db_menu_open;
+                                cx.notify();
                             }))
-                            .child(vec_icon(IconName::Orbit, 13.5, pal.accent))
                             .child(
                                 div()
-                                    .max_w(px(160.0))
+                                    .max_w(px(150.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -649,7 +644,8 @@ impl AurryWorkspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink_muted)
                                     .child(db_title),
-                            ),
+                            )
+                            .child(vec_icon(IconName::ChevronDown, 10.5, pal.ink_faint)),
                     )
                     .child(
                         div()
@@ -1183,9 +1179,8 @@ impl AurryWorkspace {
                                 )
                             })
                     })
-                    // 与导出/偏好药丸之间的清晰空间隔离竖线
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(pal.border))
-                    // 共轭纯箭头导出药丸（↑_ 与库表导入 ↓_ 严格对称，无多余文字）
+                    .child(div().mx(px(2.0)).w(px(1.0)).h(px(14.0)).bg(pal.hairline))
+                    // 极净无框单色导出按键（与库表顶栏严格一致）
                     .when(page_opt.is_some() && !has_pending_mut, |el| {
                         let exp_open = self.io.export_popover_open;
                         el.child(
@@ -1193,22 +1188,22 @@ impl AurryWorkspace {
                                 .id("sheet-export-pill-btn")
                                 .cursor_pointer()
                                 .h(px(26.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .border_1()
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(if exp_open {
+                                    pal.surface_subtle
+                                } else {
+                                    Hsla::transparent_black()
+                                })
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(exp_open, |d| {
-                                    d.bg(pal.jade_ok).border_color(pal.jade_ok)
-                                })
-                                .when(!exp_open, |d| {
-                                    d.bg(pal.jade_soft)
-                                        .border_color(pal.jade_ok.opacity(0.55))
-                                        .hover(|s| s.border_color(pal.jade_ok).opacity(0.92))
-                                })
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .tooltip(|window, cx| Tooltip::new("导出数据").build(window, cx))
+                                .gap(px(5.0))
+                                .text_size(ts.micro)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if exp_open { pal.accent } else { pal.ink_secondary })
+                                .tooltip(|w, cx| Tooltip::new("导出当前数据表").build(w, cx))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.io.export_popover_open = !this.io.export_popover_open;
                                     this.sheet.open_filter_column = None;
@@ -1217,9 +1212,10 @@ impl AurryWorkspace {
                                 }))
                                 .child(vec_icon(
                                     IconName::ArrowUpFromLine,
-                                    13.0,
-                                    if exp_open { pal.jade_fg } else { pal.jade_ok },
-                                )),
+                                    12.5,
+                                    if exp_open { pal.accent } else { pal.ink_secondary },
+                                ))
+                                .child("导出"),
                         )
                     })
                     .child(self.render_top_utility_cluster(pal, ts, cx)),
@@ -1493,10 +1489,12 @@ impl AurryWorkspace {
                                     " "
                                 };
                                 let next = format!("{}{}@{} ", cur, sep, col_name_dbl);
-                                this.omni_input.update(cx, |st, cx| {
-                                    st.set_value(next, win, cx);
-                                    st.focus(win, cx);
-                                });
+                                this.omni_input.update(cx, |st, cx| st.set_value(next, win, cx));
+                                if this.snapshot.stage != SpatialStage::AgentSpace {
+                                    this.toggle_immersive_agent_mode(win, cx);
+                                } else {
+                                    this.omni_input.update(cx, |st, cx| st.focus(win, cx));
+                                }
                                 cx.notify();
                             } else if ev.click_count >= 2 {
                                 this.sheet.highlighted_sheet_col = Some(c_idx);
