@@ -241,7 +241,7 @@ impl AurryWorkspace {
                                     .text_color(pal.ink_faint)
                                     .child("0.00"),
                             )
-                            .child(div().flex_1().child(Slider::new(&self.llm_temp_slider)))
+                            .child(div().flex_1().child(Slider::new(&self.control.llm_temp_slider)))
                             .child(
                                 div()
                                     .font_features(tabular_nums())
@@ -768,7 +768,7 @@ impl AurryWorkspace {
                                 Self::glass_field(pal)
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.llm_custom_prompt_input).appearance(false)),
+                                    .child(Input::new(&self.control.llm_custom_prompt_input).appearance(false)),
                             )
                             .child(
                                 div()
@@ -788,7 +788,7 @@ impl AurryWorkspace {
                                     .text_color(pal.pulse)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         let prompt = this
-                                            .llm_custom_prompt_input
+                                            .control.llm_custom_prompt_input
                                             .read(cx)
                                             .value()
                                             .trim()
@@ -877,8 +877,8 @@ impl AurryWorkspace {
         let active_requires_key = cfg.active_requires_api_key();
         let key_masked = self.snapshot.llm_api_key_masked.clone();
         let pkey_clear = cfg.active_keychain_key();
-        let testing = self.llm_testing;
-        let test_status = self.llm_test_status.clone();
+        let testing = self.control.llm_testing;
+        let test_status = self.control.llm_test_status.clone();
 
         div()
             .w_full()
@@ -1065,7 +1065,7 @@ impl AurryWorkspace {
                                     Self::glass_field(pal)
                                         .text_size(ts.caption)
                                         .child(
-                                            Input::new(&self.llm_custom_name_input)
+                                            Input::new(&self.control.llm_custom_name_input)
                                                 .appearance(false),
                                         ),
                                 ),
@@ -1185,7 +1185,7 @@ impl AurryWorkspace {
                                 Self::glass_field(pal)
                                     .font_family(mono_font_family())
                                     .text_size(ts.caption)
-                                    .child(Input::new(&self.llm_base_url_input).appearance(false)),
+                                    .child(Input::new(&self.control.llm_base_url_input).appearance(false)),
                             ),
                     )
                     .child(
@@ -1227,7 +1227,7 @@ impl AurryWorkspace {
                                 Self::glass_field(pal)
                                     .font_family(mono_font_family())
                                     .text_size(ts.caption)
-                                    .child(Input::new(&self.llm_model_input).appearance(false)),
+                                    .child(Input::new(&self.control.llm_model_input).appearance(false)),
                             ),
                     ),
             )
@@ -1295,7 +1295,7 @@ impl AurryWorkspace {
                                 Self::glass_field(pal)
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.llm_api_key_input).appearance(false)),
+                                    .child(Input::new(&self.control.llm_api_key_input).appearance(false)),
                             )
                             .child(
                                 div()
@@ -1336,7 +1336,7 @@ impl AurryWorkspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink_primary)
                                     .on_click(cx.listener(|this, _, win, cx| {
-                                        if !this.llm_testing {
+                                        if !this.control.llm_testing {
                                             this.run_llm_connectivity_test(win, cx);
                                         }
                                     }))
@@ -1374,7 +1374,7 @@ impl AurryWorkspace {
                                 .child(msg),
                         )
                     })
-                    .when_some(self.llm_probe_report.clone(), |el, rep| {
+                    .when_some(self.control.llm_probe_report.clone(), |el, rep| {
                         let cur_model = self.snapshot.settings.llm_config.model.clone();
                         let active_ctx = format_token_count_short(
                             rep.active_model.context_window.unwrap_or(128_000) as usize,
@@ -1609,7 +1609,7 @@ impl AurryWorkspace {
                         Self::glass_field(pal)
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.secret_term_input).appearance(false)),
+                            .child(Input::new(&self.control.secret_term_input).appearance(false)),
                     )
                     .child(
                         div()
@@ -1629,7 +1629,7 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.amber_warn)
                             .on_click(cx.listener(|this, _, win, cx| {
-                                let term = this.secret_term_input.read(cx).value().trim().to_string();
+                                let term = this.control.secret_term_input.read(cx).value().trim().to_string();
                                 if !term.is_empty() {
                                     this.apply_action(
                                         WorkbenchAction::AddCustomSecretTerm { term },
@@ -1637,7 +1637,7 @@ impl AurryWorkspace {
                                         win,
                                         cx,
                                     );
-                                    this.secret_term_input
+                                    this.control.secret_term_input
                                         .update(cx, |s, cx| s.set_value("", win, cx));
                                 }
                             }))
@@ -1726,13 +1726,13 @@ impl AurryWorkspace {
                         Self::glass_field(pal)
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.vault_label_input).appearance(false)),
+                            .child(Input::new(&self.control.vault_label_input).appearance(false)),
                     )
                     .child(
                         Self::glass_field(pal)
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.vault_password_input).appearance(false)),
+                            .child(Input::new(&self.control.vault_password_input).appearance(false)),
                     )
                     .child(
                         div()
@@ -1750,8 +1750,8 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.accent_fg)
                             .on_click(cx.listener(|this, _, win, cx| {
-                                let label = this.vault_label_input.read(cx).value().to_string();
-                                let pwd = this.vault_password_input.read(cx).value().to_string();
+                                let label = this.control.vault_label_input.read(cx).value().to_string();
+                                let pwd = this.control.vault_password_input.read(cx).value().to_string();
                                 if pwd.trim().is_empty() {
                                     this.show_ephemeral_toast("请输入要保存的解密密码", cx);
                                     return;
@@ -1765,9 +1765,9 @@ impl AurryWorkspace {
                                     win,
                                     cx,
                                 );
-                                this.vault_label_input
+                                this.control.vault_label_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
-                                this.vault_password_input
+                                this.control.vault_password_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
                                 this.show_ephemeral_toast("已安全收录至本机常用密码本", cx);
                             }))
@@ -1871,13 +1871,13 @@ impl AurryWorkspace {
                                 Self::glass_field(pal)
                                     .w(px(140.0))
                                     .flex_shrink_0()
-                                    .child(Input::new(&self.memory_title_input).appearance(false)),
+                                    .child(Input::new(&self.control.memory_title_input).appearance(false)),
                             )
                             .child(
                                 Self::glass_field(pal)
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.memory_content_input).appearance(false)),
+                                    .child(Input::new(&self.control.memory_content_input).appearance(false)),
                             )
                             .child(
                                 div()
@@ -1897,9 +1897,9 @@ impl AurryWorkspace {
                                     .text_color(pal.accent)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         let title =
-                                            this.memory_title_input.read(cx).value().to_string();
+                                            this.control.memory_title_input.read(cx).value().to_string();
                                         let content =
-                                            this.memory_content_input.read(cx).value().to_string();
+                                            this.control.memory_content_input.read(cx).value().to_string();
                                         if content.trim().is_empty() {
                                             this.show_ephemeral_toast("请填写业务口径内容", cx);
                                             return;
@@ -1914,9 +1914,9 @@ impl AurryWorkspace {
                                             win,
                                             cx,
                                         );
-                                        this.memory_title_input
+                                        this.control.memory_title_input
                                             .update(cx, |s, cx| s.set_value("", win, cx));
-                                        this.memory_content_input
+                                        this.control.memory_content_input
                                             .update(cx, |s, cx| s.set_value("", win, cx));
                                     }))
                                     .child("记住"),
@@ -2034,13 +2034,13 @@ impl AurryWorkspace {
                             .w(px(126.0))
                             .flex_shrink_0()
                             .font_family(mono_font_family())
-                            .child(Input::new(&self.skill_trigger_input).appearance(false)),
+                            .child(Input::new(&self.control.skill_trigger_input).appearance(false)),
                     )
                     .child(
                         Self::glass_field(pal)
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.skill_prompt_input).appearance(false)),
+                            .child(Input::new(&self.control.skill_prompt_input).appearance(false)),
                     )
                     .child(
                         div()
@@ -2059,8 +2059,8 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.pulse)
                             .on_click(cx.listener(|this, _, win, cx| {
-                                let trig = this.skill_trigger_input.read(cx).value().to_string();
-                                let tmpl = this.skill_prompt_input.read(cx).value().to_string();
+                                let trig = this.control.skill_trigger_input.read(cx).value().to_string();
+                                let tmpl = this.control.skill_prompt_input.read(cx).value().to_string();
                                 if trig.trim().is_empty() || tmpl.trim().is_empty() {
                                     this.show_ephemeral_toast("请填写口令名与指令模板", cx);
                                     return;
@@ -2075,9 +2075,9 @@ impl AurryWorkspace {
                                     win,
                                     cx,
                                 );
-                                this.skill_trigger_input
+                                this.control.skill_trigger_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
-                                this.skill_prompt_input
+                                this.control.skill_prompt_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
                             }))
                             .child("保存"),

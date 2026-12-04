@@ -6,6 +6,8 @@
 extern crate gpui_kit as gpui;
 
 mod agent_inspector;
+mod agent_markdown;
+mod agent_popovers;
 mod agent_view;
 mod airlock_diff_view;
 mod ascii_pond;
@@ -19,6 +21,8 @@ mod import_view;
 mod latest_task;
 mod omni_dock;
 mod palette;
+mod sheet_chamber;
+mod sheet_overlays;
 mod sheet_profile;
 mod sheet_spotlight;
 mod sheet_view;
@@ -29,6 +33,7 @@ mod workspace_agent;
 mod workspace_editor;
 mod workspace_io;
 mod workspace_llm;
+mod workspace_state;
 
 use std::path::PathBuf;
 use std::sync::Arc;

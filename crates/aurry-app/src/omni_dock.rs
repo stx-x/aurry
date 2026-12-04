@@ -29,7 +29,7 @@ impl AurryWorkspace {
         let in_control = self.snapshot.stage == SpatialStage::Control;
 
         let active_op = self
-            .active_heavy_op
+            .tasks.active_heavy_op
             .as_ref()
             .map(|op| {
                 let secs = op.started_at.elapsed().as_secs_f32();
@@ -196,9 +196,9 @@ impl AurryWorkspace {
         } else {
             None
         };
-        let is_streaming = self.agent_streaming_cancel.is_some();
+        let is_streaming = self.agent.agent_streaming_cancel.is_some();
 
-        let ctx_anchor = match (&self.snapshot.focused_table, &self.focused_sheet_column) {
+        let ctx_anchor = match (&self.snapshot.focused_table, &self.sheet.focused_sheet_column) {
             (Some(t), Some(col)) => format!("{} · {}", t.name, col),
             (Some(t), None) => t.name.clone(),
             (None, _) => self.snapshot.workspace_kind.display_title(),
@@ -206,7 +206,7 @@ impl AurryWorkspace {
 
         let in_agent_space = self.snapshot.stage == SpatialStage::AgentSpace;
         let active_decision: Option<(usize, crate::agent_view::PendingUserDecision)> = self
-            .agent_turns
+            .agent.agent_turns
             .iter()
             .enumerate()
             .rev()
@@ -219,7 +219,7 @@ impl AurryWorkspace {
                 }
             });
         let show_floating_reply =
-            !in_agent_space && self.agent_floating_bubble_open && !self.agent_turns.is_empty();
+            !in_agent_space && self.agent.agent_floating_bubble_open && !self.agent.agent_turns.is_empty();
         let show_chips = !has_input
             && at_query.is_none()
             && slash_query.is_none()
@@ -229,15 +229,15 @@ impl AurryWorkspace {
         let suggest_key = self.suggestion_context_key();
         let can_ai_suggest = self.can_request_ai_suggestions();
         let ai_suggest_loading =
-            self.ai_suggestions_loading_key.as_deref() == Some(suggest_key.as_str());
+            self.agent.ai_suggestions_loading_key.as_deref() == Some(suggest_key.as_str());
         let (contextual_chips, is_ai_sourced) = if show_chips {
-            if let Some(ai_chips) = self.ai_suggestions_cache.get(&suggest_key)
+            if let Some(ai_chips) = self.agent.ai_suggestions_cache.get(&suggest_key)
                 && !ai_chips.is_empty()
             {
                 (ai_chips.clone(), true)
             } else {
                 (
-                    compute_contextual_chips(&self.snapshot, self.focused_sheet_column.as_deref()),
+                    compute_contextual_chips(&self.snapshot, self.sheet.focused_sheet_column.as_deref()),
                     false,
                 )
             }
@@ -986,7 +986,7 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(turn) = self.agent_turns.last().cloned() else {
+        let Some(turn) = self.agent.agent_turns.last().cloned() else {
             return div().into_any_element();
         };
         let has_pending_mut = self.snapshot.pending_mutation.is_some();
@@ -1101,9 +1101,9 @@ impl AurryWorkspace {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.accent)
                                         .on_click(cx.listener(|this, _, win, cx| {
-                                            this.agent_floating_bubble_open = false;
-                                            this.agent_right_pane_open = true;
-                                            this.agent_right_tab = AgentRightTab::Artifacts;
+                                            this.agent.agent_floating_bubble_open = false;
+                                            this.agent.agent_right_pane_open = true;
+                                            this.agent.agent_right_tab = AgentRightTab::Artifacts;
                                             this.toggle_immersive_agent_mode(win, cx);
                                         }))
                                         .child(if chart_n > 0 {
@@ -1181,7 +1181,7 @@ impl AurryWorkspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.pulse)
                                     .on_click(cx.listener(|this, _, win, cx| {
-                                        this.agent_floating_bubble_open = false;
+                                        this.agent.agent_floating_bubble_open = false;
                                         this.toggle_immersive_agent_mode(win, cx);
                                     }))
                                     .child(vec_icon(IconName::Maximize2, 10.0, pal.pulse))
@@ -1199,7 +1199,7 @@ impl AurryWorkspace {
                                     .justify_center()
                                     .tooltip(|window, cx| Tooltip::new("收起浮窗").build(window, cx))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.agent_floating_bubble_open = false;
+                                        this.agent.agent_floating_bubble_open = false;
                                         cx.notify();
                                     }))
                                     .child(vec_icon(IconName::X, 12.0, pal.ink_muted)),
@@ -1217,7 +1217,7 @@ impl AurryWorkspace {
                             .id("hud-reply-scroll-area")
                             .size_full()
                             .overflow_y_scroll()
-                            .track_scroll(&self.hud_reply_scroll_handle)
+                            .track_scroll(&self.agent.hud_reply_scroll_handle)
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                                 this.on_hud_reply_wheel(ev, cx);
                             }))
@@ -1257,10 +1257,10 @@ impl AurryWorkspace {
                                                 .text_size(px(10.0))
                                                 .text_color(col)
                                                 .on_click(cx.listener(move |this, _, win, cx| {
-                                                    this.agent_floating_bubble_open = false;
-                                                    this.agent_right_pane_open = true;
-                                                    this.agent_right_tab = AgentRightTab::Artifacts;
-                                                    this.selected_artifact_step
+                                                    this.agent.agent_floating_bubble_open = false;
+                                                    this.agent.agent_right_pane_open = true;
+                                                    this.agent.agent_right_tab = AgentRightTab::Artifacts;
+                                                    this.agent.selected_artifact_step
                                                         .insert(turn.id, Some(ti));
                                                     this.toggle_immersive_agent_mode(win, cx);
                                                 }))
@@ -1346,7 +1346,7 @@ impl AurryWorkspace {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.accent)
                                                 .on_click(cx.listener(|this, _, win, cx| {
-                                                    this.agent_floating_bubble_open = false;
+                                                    this.agent.agent_floating_bubble_open = false;
                                                     this.open_preferences_section(
                                                         crate::workspace::ControlSection::Assistant,
                                                         win,
@@ -1452,7 +1452,7 @@ impl AurryWorkspace {
                                 )
                             }),
                     )
-                    .child(Scrollbar::vertical(&self.hud_reply_scroll_handle)),
+                    .child(Scrollbar::vertical(&self.agent.hud_reply_scroll_handle)),
             )
             .into_any_element()
     }

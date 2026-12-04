@@ -37,9 +37,153 @@ pub struct UserDecisionRequest {
     pub allow_custom: bool,
 }
 
+/// Agent Harness 显式状态机阶段（可审计、可回放、驱动 UI 实时状态指示与合法转移校验）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HarnessPhase {
+    #[default]
+    Idle,
+    Observing,
+    Thinking,
+    ToolExecuting,
+    AwaitingUserDecision,
+    AwaitingL2Approval,
+    StreamingAnswer,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl HarnessPhase {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Idle => "就绪",
+            Self::Observing => "感知上下文",
+            Self::Thinking => "推理规划中",
+            Self::ToolExecuting => "执行工具中",
+            Self::AwaitingUserDecision => "等待方案确认",
+            Self::AwaitingL2Approval => "等待写改确认",
+            Self::StreamingAnswer => "生成结论中",
+            Self::Completed => "已完成",
+            Self::Failed => "执行异常",
+            Self::Cancelled => "已手动停止",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self == next {
+            return true;
+        }
+        if matches!(next, Self::Cancelled | Self::Failed) {
+            return !self.is_terminal();
+        }
+        match self {
+            Self::Idle => matches!(next, Self::Observing),
+            Self::Observing => matches!(next, Self::Thinking | Self::StreamingAnswer),
+            Self::Thinking => matches!(
+                next,
+                Self::ToolExecuting | Self::StreamingAnswer | Self::Completed
+            ),
+            Self::ToolExecuting => matches!(
+                next,
+                Self::AwaitingUserDecision
+                    | Self::AwaitingL2Approval
+                    | Self::Thinking
+                    | Self::StreamingAnswer
+                    | Self::Completed
+            ),
+            Self::AwaitingUserDecision => {
+                matches!(next, Self::ToolExecuting | Self::Thinking | Self::StreamingAnswer)
+            }
+            Self::AwaitingL2Approval => {
+                matches!(next, Self::StreamingAnswer | Self::Completed)
+            }
+            Self::StreamingAnswer => matches!(next, Self::Completed | Self::ToolExecuting),
+            Self::Completed | Self::Failed | Self::Cancelled => false,
+        }
+    }
+}
+
+/// 单条 Harness 状态机转移留痕（支持单测校验与离线回放排障）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessTransition {
+    pub from: HarnessPhase,
+    pub to: HarnessPhase,
+    pub step: usize,
+    pub detail: String,
+}
+
+/// 显式 Harness 状态机：严格约束阶段流转并在每次转移时推送 `AgentEvent::PhaseChanged`
+#[derive(Debug, Default)]
+pub struct HarnessStateMachine {
+    phase: HarnessPhase,
+    history: Vec<HarnessTransition>,
+}
+
+impl HarnessStateMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn phase(&self) -> HarnessPhase {
+        self.phase
+    }
+
+    pub fn history(&self) -> &[HarnessTransition] {
+        &self.history
+    }
+
+    pub fn transition(&mut self, to: HarnessPhase, step: usize, detail: impl Into<String>) -> bool {
+        if !self.phase.can_transition_to(to) {
+            return false;
+        }
+        let from = self.phase;
+        let detail = detail.into();
+        self.phase = to;
+        if from != to || self.history.is_empty() {
+            self.history.push(HarnessTransition {
+                from,
+                to,
+                step,
+                detail,
+            });
+            if self.history.len() > 64 {
+                let drain = self.history.len() - 64;
+                self.history.drain(..drain);
+            }
+        }
+        true
+    }
+
+    pub fn transition_and_emit(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        to: HarnessPhase,
+        step: usize,
+        detail: impl Into<String>,
+    ) {
+        let detail_str = detail.into();
+        if self.transition(to, step, detail_str.clone()) {
+            let _ = tx.send(AgentEvent::PhaseChanged {
+                phase: to,
+                step,
+                detail: detail_str,
+            });
+        }
+    }
+}
+
 /// 从后台 Agent Harness 实时推送至 GPUI 120 FPS UI 线程的事件流
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    PhaseChanged {
+        phase: HarnessPhase,
+        step: usize,
+        detail: String,
+    },
     ThinkingDelta(String),
     ContentDelta(String),
     ToolStarted {
@@ -103,6 +247,8 @@ pub struct AgentSessionState {
     pub working_set: Vec<String>,
     pub compacted_summary: Option<String>,
     pub turn_count: usize,
+    #[serde(default)]
+    pub last_phase_trace: Vec<HarnessTransition>,
 }
 
 impl Default for AgentSessionState {
@@ -119,6 +265,7 @@ impl AgentSessionState {
             working_set: Vec::new(),
             compacted_summary: None,
             turn_count: 0,
+            last_phase_trace: Vec::new(),
         }
     }
 
@@ -607,6 +754,8 @@ async fn run_agent_loop(
     tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: Arc<AtomicBool>,
 ) {
+    let mut fsm = HarnessStateMachine::new();
+    fsm.transition_and_emit(&tx, HarnessPhase::Observing, 0, "读取无锁工作区快照与涉密字典");
     // 1. 观测阶段（Observe）：严格遵守统一并发宪章——全部走无锁 O(1) 镜像 + 独立只读 `agent_conn`，
     //    绝不进入单写者 `KernelActor` 写队列！即使后台正在建千万行物理表，本轮对话也能 0ms 秒发请求并流式吐字！
     let snap = kernel.latest_snapshot();
@@ -767,12 +916,20 @@ async fn run_agent_loop(
     let mut turn_steps: Vec<ChatMessage> = Vec::new();
     let mut newly_created_assets: Vec<String> = Vec::new();
 
-    // 4. Observe → Plan → Act → Verify 多步自纠错状态机
+    // 4. Observe → Plan → Act → Verify 多步自纠错显式状态机
     for step in 0..max_steps {
         if cancel.load(Ordering::Relaxed) {
+            fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "用户手动停止推理");
+            session.lock().last_phase_trace = fsm.history().to_vec();
             let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
             return;
         }
+        fsm.transition_and_emit(
+            &tx,
+            HarnessPhase::Thinking,
+            step + 1,
+            format!("第 {} 步推理规划", step + 1),
+        );
 
         let tx_delta = tx.clone();
         let stream_res = stream_llm_with_airlock(
@@ -797,6 +954,13 @@ async fn run_agent_loop(
         let out = match stream_res {
             Ok(o) => o,
             Err(e) => {
+                let err_phase = if cancel.load(Ordering::Relaxed) {
+                    HarnessPhase::Cancelled
+                } else {
+                    HarnessPhase::Failed
+                };
+                fsm.transition_and_emit(&tx, err_phase, step + 1, format!("{}", e));
+                session.lock().last_phase_trace = fsm.history().to_vec();
                 let _ = tx.send(AgentEvent::Error(format!("{}", e)));
                 return;
             }
@@ -824,11 +988,13 @@ async fn run_agent_loop(
 
         // 无工具调用 => 本轮推理圆满收官，将完整对话与工具轨迹持久化回 AgentSessionState
         if out.tool_calls.is_empty() {
+            fsm.transition_and_emit(&tx, HarnessPhase::Completed, step + 1, "回答生成完成");
             {
                 let mut sess = session.lock();
                 for a in newly_created_assets {
                     sess.record_working_asset(a);
                 }
+                sess.last_phase_trace = fsm.history().to_vec();
                 sess.commit_turn(user_prompt, turn_steps, final_text.clone(), token_budget);
             }
             let _ = tx.send(AgentEvent::Finished {
@@ -853,9 +1019,17 @@ async fn run_agent_loop(
         let mut hit_l2_pause = false;
         for tc in &out.tool_calls {
             if cancel.load(Ordering::Relaxed) {
+                fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "工具执行前已停止");
+                session.lock().last_phase_trace = fsm.history().to_vec();
                 let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
                 return;
             }
+            fsm.transition_and_emit(
+                &tx,
+                HarnessPhase::ToolExecuting,
+                step + 1,
+                friendly_tool_label(&tc.name),
+            );
             let input_code = extract_reproducible_tool_input(&tc.name, &tc.arguments);
             let _ = tx.send(AgentEvent::ToolStarted {
                 name: tc.name.clone(),
@@ -866,6 +1040,12 @@ async fn run_agent_loop(
 
             // v4.5 交互式意图澄清挂起/恢复协议（tokio::sync::oneshot）
             if tc.name == "ask_user" {
+                fsm.transition_and_emit(
+                    &tx,
+                    HarnessPhase::AwaitingUserDecision,
+                    step + 1,
+                    "挂起等待用户选择处理方案",
+                );
                 let parsed: AskUserArgs = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| {
                     AskUserArgs {
                         question: "请确认您的处理偏好：".into(),
@@ -908,6 +1088,8 @@ async fn run_agent_loop(
                     }
                 };
                 let Some(user_choice) = chosen else {
+                    fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "决策挂起期间取消");
+                    session.lock().last_phase_trace = fsm.history().to_vec();
                     let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
                     return;
                 };
@@ -1078,6 +1260,12 @@ async fn run_agent_loop(
             }
             if let Some((table_name, summary, affected_rows)) = outcome.pending_l2_approval {
                 hit_l2_pause = true;
+                fsm.transition_and_emit(
+                    &tx,
+                    HarnessPhase::AwaitingL2Approval,
+                    step + 1,
+                    format!("修改预演就绪：{}", table_name),
+                );
                 let _ = tx.send(AgentEvent::PendingL2Approval {
                     table_name,
                     summary,
@@ -1096,6 +1284,7 @@ async fn run_agent_loop(
 
         // 若已经触发 L2 原地修改预演，仅再允许模型输出简明汇报后立即把确认权交给人类
         if hit_l2_pause && step + 1 < max_steps {
+            fsm.transition_and_emit(&tx, HarnessPhase::StreamingAnswer, step + 1, "汇报修改差异等待确认");
             let tx_delta = tx.clone();
             if let Ok(wrap) = stream_llm_with_airlock(
                 &cfg,
@@ -1125,11 +1314,13 @@ async fn run_agent_loop(
             } else {
                 final_text
             };
+            fsm.transition_and_emit(&tx, HarnessPhase::Completed, step + 1, "已交由人工审批");
             {
                 let mut sess = session.lock();
                 for a in newly_created_assets {
                     sess.record_working_asset(a);
                 }
+                sess.last_phase_trace = fsm.history().to_vec();
                 sess.commit_turn(user_prompt, turn_steps, reply.clone(), token_budget);
             }
             let _ = tx.send(AgentEvent::Finished {
@@ -1141,6 +1332,7 @@ async fn run_agent_loop(
 
     // 若走满步数上限仍因最后一轮调用工具而未输出最终总结，则追加一次无工具收官流，确保用户永远拿到完整结论
     if !cancel.load(Ordering::Relaxed) {
+        fsm.transition_and_emit(&tx, HarnessPhase::StreamingAnswer, max_steps, "生成最终总结");
         messages.push(ChatMessage::user(
             "请基于以上所有已执行的工具结果，直接给出清晰、完整、结构化的最终中文分析结论与建议（不再调用新工具）。",
         ));
@@ -1174,11 +1366,13 @@ async fn run_agent_loop(
     } else {
         final_text
     };
+    fsm.transition_and_emit(&tx, HarnessPhase::Completed, max_steps, "多步执行完成");
     {
         let mut sess = session.lock();
         for a in newly_created_assets {
             sess.record_working_asset(a);
         }
+        sess.last_phase_trace = fsm.history().to_vec();
         sess.commit_turn(user_prompt, turn_steps, reply.clone(), token_budget);
     }
     let _ = tx.send(AgentEvent::Finished {
@@ -1813,4 +2007,41 @@ pub fn compute_contextual_chips(
 
     chips.truncate(3);
     chips
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn harness_state_machine_enforces_legal_transitions_and_replay_trace() {
+        let mut fsm = HarnessStateMachine::new();
+        assert_eq!(fsm.phase(), HarnessPhase::Idle);
+        // 非法跳步：Idle 不能直接跳到 Completed 或 ToolExecuting
+        assert!(!fsm.transition(HarnessPhase::Completed, 0, "illegal"));
+        assert!(!fsm.transition(HarnessPhase::ToolExecuting, 0, "illegal"));
+
+        // 合法完整生命周期：Idle -> Observing -> Thinking -> ToolExecuting -> AwaitingUserDecision -> ToolExecuting -> AwaitingL2Approval -> StreamingAnswer -> Completed
+        assert!(fsm.transition(HarnessPhase::Observing, 0, "读取快照"));
+        assert!(fsm.transition(HarnessPhase::Thinking, 1, "规划"));
+        assert!(fsm.transition(HarnessPhase::ToolExecuting, 1, "ask_user"));
+        assert!(fsm.transition(HarnessPhase::AwaitingUserDecision, 1, "等待用户确认"));
+        assert!(fsm.transition(HarnessPhase::ToolExecuting, 1, "execute_sql"));
+        assert!(fsm.transition(HarnessPhase::AwaitingL2Approval, 1, "L2 预演"));
+        assert!(fsm.transition(HarnessPhase::StreamingAnswer, 1, "输出总结"));
+        assert!(fsm.transition(HarnessPhase::Completed, 1, "收官"));
+        assert!(fsm.phase().is_terminal());
+        assert_eq!(fsm.history().len(), 8);
+
+        // 终态不可再次迁移
+        assert!(!fsm.transition(HarnessPhase::Thinking, 2, "after_done"));
+        assert!(!fsm.transition(HarnessPhase::Cancelled, 2, "cancel_after_done"));
+
+        // 任意活跃态均可随时进入 Cancelled
+        let mut fsm_cancel = HarnessStateMachine::new();
+        assert!(fsm_cancel.transition(HarnessPhase::Observing, 0, "observe"));
+        assert!(fsm_cancel.transition(HarnessPhase::Cancelled, 0, "user_stop"));
+        assert_eq!(fsm_cancel.phase(), HarnessPhase::Cancelled);
+        assert!(fsm_cancel.phase().is_terminal());
+    }
 }

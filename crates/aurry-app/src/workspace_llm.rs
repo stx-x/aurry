@@ -11,11 +11,11 @@ use crate::workspace::AurryWorkspace;
 impl AurryWorkspace {
     /// 将当前输入框中正在编辑的名称/端点/模型写回 `cfg` 对应槽位（内置预设或自定义接口）
     fn stash_active_llm_inputs_into(&self, cfg: &mut LlmConfig, cx: &Context<Self>) {
-        let cur_url = self.llm_base_url_input.read(cx).value().trim().to_string();
-        let cur_model = self.llm_model_input.read(cx).value().trim().to_string();
+        let cur_url = self.control.llm_base_url_input.read(cx).value().trim().to_string();
+        let cur_model = self.control.llm_model_input.read(cx).value().trim().to_string();
         if let Some(active_id) = cfg.active_custom_endpoint_id.clone() {
             let cur_name = self
-                .llm_custom_name_input
+                .control.llm_custom_name_input
                 .read(cx)
                 .value()
                 .trim()
@@ -93,16 +93,16 @@ impl AurryWorkspace {
         }
         let url_copy = cfg.base_url.clone();
         let model_copy = cfg.model.clone();
-        self.llm_custom_name_input
+        self.control.llm_custom_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.llm_base_url_input
+        self.control.llm_base_url_input
             .update(cx, |s, cx| s.set_value(url_copy, window, cx));
-        self.llm_model_input
+        self.control.llm_model_input
             .update(cx, |s, cx| s.set_value(model_copy, window, cx));
-        self.llm_api_key_input
+        self.control.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.llm_test_status = None;
-        self.llm_probe_report = None;
+        self.control.llm_test_status = None;
+        self.control.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -142,18 +142,18 @@ impl AurryWorkspace {
         cfg.base_url = ep_url.clone();
         cfg.model = ep_model.clone();
 
-        self.llm_custom_name_input.update(cx, |s, cx| {
+        self.control.llm_custom_name_input.update(cx, |s, cx| {
             s.set_value(ep_name, window, cx);
             s.focus(window, cx);
         });
-        self.llm_base_url_input
+        self.control.llm_base_url_input
             .update(cx, |s, cx| s.set_value(ep_url, window, cx));
-        self.llm_model_input
+        self.control.llm_model_input
             .update(cx, |s, cx| s.set_value(ep_model, window, cx));
-        self.llm_api_key_input
+        self.control.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.llm_test_status = None;
-        self.llm_probe_report = None;
+        self.control.llm_test_status = None;
+        self.control.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -191,16 +191,16 @@ impl AurryWorkspace {
         cfg.base_url = ep.base_url.clone();
         cfg.model = ep.model.clone();
 
-        self.llm_custom_name_input
+        self.control.llm_custom_name_input
             .update(cx, |s, cx| s.set_value(ep.name, window, cx));
-        self.llm_base_url_input
+        self.control.llm_base_url_input
             .update(cx, |s, cx| s.set_value(ep.base_url, window, cx));
-        self.llm_model_input
+        self.control.llm_model_input
             .update(cx, |s, cx| s.set_value(ep.model, window, cx));
-        self.llm_api_key_input
+        self.control.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.llm_test_status = None;
-        self.llm_probe_report = None;
+        self.control.llm_test_status = None;
+        self.control.llm_probe_report = None;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -270,26 +270,26 @@ impl AurryWorkspace {
                 cfg.provider = LlmProviderPreset::CustomOpenAi;
                 cfg.base_url = next_ep.base_url.clone();
                 cfg.model = next_ep.model.clone();
-                self.llm_custom_name_input
+                self.control.llm_custom_name_input
                     .update(cx, |s, cx| s.set_value(next_ep.name, window, cx));
             } else {
                 cfg.active_custom_endpoint_id = None;
                 cfg.provider = LlmProviderPreset::DeepSeek;
                 cfg.base_url = LlmProviderPreset::DeepSeek.default_base_url().to_string();
                 cfg.model = LlmProviderPreset::DeepSeek.default_model().to_string();
-                self.llm_custom_name_input
+                self.control.llm_custom_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
             }
             let u = cfg.base_url.clone();
             let m = cfg.model.clone();
-            self.llm_base_url_input
+            self.control.llm_base_url_input
                 .update(cx, |s, cx| s.set_value(u, window, cx));
-            self.llm_model_input
+            self.control.llm_model_input
                 .update(cx, |s, cx| s.set_value(m, window, cx));
-            self.llm_api_key_input
+            self.control.llm_api_key_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.llm_test_status = None;
-            self.llm_probe_report = None;
+            self.control.llm_test_status = None;
+            self.control.llm_probe_report = None;
         }
 
         self.apply_action(
@@ -320,9 +320,9 @@ impl AurryWorkspace {
         cfg.provider_profiles.remove(preset.key());
         let url_copy = cfg.base_url.clone();
         let model_copy = cfg.model.clone();
-        self.llm_base_url_input
+        self.control.llm_base_url_input
             .update(cx, |s, cx| s.set_value(url_copy, window, cx));
-        self.llm_model_input
+        self.control.llm_model_input
             .update(cx, |s, cx| s.set_value(model_copy, window, cx));
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
@@ -344,14 +344,14 @@ impl AurryWorkspace {
     ) {
         let mut cfg: LlmConfig = self.snapshot.settings.llm_config.clone();
         let name_val = self
-            .llm_custom_name_input
+            .control.llm_custom_name_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        let url_val = self.llm_base_url_input.read(cx).value().trim().to_string();
-        let model_val = self.llm_model_input.read(cx).value().trim().to_string();
-        let raw_key = self.llm_api_key_input.read(cx).value().trim().to_string();
+        let url_val = self.control.llm_base_url_input.read(cx).value().trim().to_string();
+        let model_val = self.control.llm_model_input.read(cx).value().trim().to_string();
+        let raw_key = self.control.llm_api_key_input.read(cx).value().trim().to_string();
         if !url_val.is_empty() {
             cfg.base_url = url_val.clone();
         }
@@ -389,7 +389,7 @@ impl AurryWorkspace {
             window,
             cx,
         );
-        self.llm_api_key_input
+        self.control.llm_api_key_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.show_ephemeral_toast("模型引擎配置已保存", cx);
     }
@@ -422,12 +422,12 @@ impl AurryWorkspace {
             );
         }
         let ctx_short = format_token_count_short(cfg.effective_context_window());
-        self.llm_model_input
+        self.control.llm_model_input
             .update(cx, |s, cx| s.set_value(info.id.clone(), window, cx));
-        if let Some(ref mut rep) = self.llm_probe_report {
+        if let Some(ref mut rep) = self.control.llm_probe_report {
             rep.active_model = info.clone();
         }
-        self.agent_model_menu_open = false;
+        self.agent.agent_model_menu_open = false;
         self.apply_action(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,
@@ -450,23 +450,23 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.save_llm_config_from_inputs(window, cx);
-        self.llm_testing = true;
-        self.llm_test_status = None;
+        self.control.llm_testing = true;
+        self.control.llm_test_status = None;
         cx.notify();
 
         let kernel = self.kernel.clone();
-        let rx = self.agent_runtime.spawn_llm_probe(kernel.clone());
+        let rx = self.agent.agent_runtime.spawn_llm_probe(kernel.clone());
         cx.spawn_in(window, async move |this, cx| {
             match rx.await {
                 Ok(result) => {
                     let next_snap = kernel.snapshot().await.ok();
                     let _ = this.update_in(cx, |this, win, cx| {
-                        this.llm_testing = false;
+                        this.control.llm_testing = false;
                         match result {
                             Ok(report) => {
                                 let status_line =
                                     format!("{} · {} ms", report.summary, report.latency_ms);
-                                this.llm_test_status = Some((true, status_line));
+                                this.control.llm_test_status = Some((true, status_line));
                                 if this.snapshot.settings.llm_config.context_window_tokens == 0
                                     && report.active_model.source.contains("实测")
                                     && let Some(real_ctx) = report.active_model.context_window
@@ -483,10 +483,10 @@ impl AurryWorkspace {
                                         cx,
                                     );
                                 }
-                                this.llm_probe_report = Some(report);
+                                this.control.llm_probe_report = Some(report);
                             }
                             Err(err) => {
-                                this.llm_test_status = Some((false, err));
+                                this.control.llm_test_status = Some((false, err));
                             }
                         }
                         if let Some(snap) = next_snap {
@@ -497,7 +497,7 @@ impl AurryWorkspace {
                 }
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.llm_testing = false;
+                        this.control.llm_testing = false;
                         cx.notify();
                     });
                 }

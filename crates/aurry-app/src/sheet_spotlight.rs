@@ -27,17 +27,17 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_any_open = self.sheet_search_open || self.column_spotlight_open;
-        self.column_spotlight_open = !self.column_spotlight_open;
-        if self.column_spotlight_open {
+        let was_any_open = self.sheet.sheet_search_open || self.sheet.column_spotlight_open;
+        self.sheet.column_spotlight_open = !self.sheet.column_spotlight_open;
+        if self.sheet.column_spotlight_open {
             if !was_any_open {
-                self.spotlight_anim_epoch = self.spotlight_anim_epoch.wrapping_add(1);
+                self.sheet.spotlight_anim_epoch = self.sheet.spotlight_anim_epoch.wrapping_add(1);
             }
-            self.sheet_search_open = false;
-            self.export_popover_open = false;
+            self.sheet.sheet_search_open = false;
+            self.io.export_popover_open = false;
             self.db_menu_open = false;
-            self.open_filter_column = None;
-            self.column_spotlight_input.update(cx, |inp, cx| {
+            self.sheet.open_filter_column = None;
+            self.sheet.column_spotlight_input.update(cx, |inp, cx| {
                 inp.set_value("", window, cx);
                 inp.focus(window, cx);
             });
@@ -74,23 +74,23 @@ impl AurryWorkspace {
         let mut x_acc = 0.0f32;
         for i in 0..col_idx {
             let w = self
-                .sheet_cached_col_widths
+                .sheet.sheet_cached_col_widths
                 .get(i)
                 .copied()
                 .unwrap_or_else(|| self.effective_col_width(&page.columns[i], &page.rows, i));
             x_acc += w;
         }
-        let max_x = f32::from(self.sheet_h_scroll_handle.max_offset().x).max(0.0);
+        let max_x = f32::from(self.sheet.sheet_h_scroll_handle.max_offset().x).max(0.0);
         let target_x = if max_x > 0.5 {
             (x_acc - 72.0).clamp(0.0, max_x)
         } else {
             (x_acc - 72.0).max(0.0)
         };
-        self.sheet_h_scroll_handle
+        self.sheet.sheet_h_scroll_handle
             .set_offset(point(px(-target_x), px(0.0)));
-        self.highlighted_sheet_col = Some(col_idx);
-        self.focused_sheet_column = Some(page.columns[col_idx].name.clone());
-        self.column_spotlight_open = false;
+        self.sheet.highlighted_sheet_col = Some(col_idx);
+        self.sheet.focused_sheet_column = Some(page.columns[col_idx].name.clone());
+        self.sheet.column_spotlight_open = false;
         cx.notify();
     }
 
@@ -117,20 +117,20 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_col_mode = self.column_spotlight_open && !self.sheet_search_open;
-        let anim_epoch = self.spotlight_anim_epoch;
+        let is_col_mode = self.sheet.column_spotlight_open && !self.sheet.sheet_search_open;
+        let anim_epoch = self.sheet.spotlight_anim_epoch;
 
         // 过滤行模式状态（纯输入态，按回车才真正触发筛选并自动收起）
-        let search_input_val = self.sheet_search_input.read(cx).value().to_string();
+        let search_input_val = self.sheet.sheet_search_input.read(cx).value().to_string();
         let search_trimmed = search_input_val.trim().to_string();
         let applied_q = page.global_search_query.clone();
         let has_typed = !search_trimmed.is_empty();
         let is_filtered = applied_q.is_some();
 
         // 定位列模式状态
-        let col_query = self.column_spotlight_input.read(cx).value().to_string();
+        let col_query = self.sheet.column_spotlight_input.read(cx).value().to_string();
         let total_cols = page.columns.len();
-        let hi_col = self.highlighted_sheet_col;
+        let hi_col = self.sheet.highlighted_sheet_col;
         let matched_cols: Vec<(usize, SheetColumn)> = if is_col_mode {
             page.columns
                 .iter()
@@ -202,9 +202,9 @@ impl AurryWorkspace {
                             .min_w_0()
                             .text_size(px(14.5))
                             .child(if is_col_mode {
-                                Input::new(&self.column_spotlight_input).appearance(false)
+                                Input::new(&self.sheet.column_spotlight_input).appearance(false)
                             } else {
-                                Input::new(&self.sheet_search_input).appearance(false)
+                                Input::new(&self.sheet.sheet_search_input).appearance(false)
                             }),
                     )
                     // 右侧紧凑状态/回车确认/清除（按需现身，平时绝对静谧）
@@ -347,11 +347,11 @@ impl AurryWorkspace {
                                         pal.ink_muted
                                     })
                                     .on_click(cx.listener(|this, _, win, cx| {
-                                        if !this.column_spotlight_open {
+                                        if !this.sheet.column_spotlight_open {
                                             this.toggle_column_spotlight(win, cx);
                                         } else {
-                                            this.sheet_search_open = false;
-                                            this.column_spotlight_input
+                                            this.sheet.sheet_search_open = false;
+                                            this.sheet.column_spotlight_input
                                                 .update(cx, |inp, cx| inp.focus(win, cx));
                                             cx.notify();
                                         }
@@ -578,29 +578,29 @@ impl AurryWorkspace {
     }
 
     pub(crate) fn open_sheet_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_any_open = self.sheet_search_open || self.column_spotlight_open;
+        let was_any_open = self.sheet.sheet_search_open || self.sheet.column_spotlight_open;
         if !was_any_open {
-            self.spotlight_anim_epoch = self.spotlight_anim_epoch.wrapping_add(1);
+            self.sheet.spotlight_anim_epoch = self.sheet.spotlight_anim_epoch.wrapping_add(1);
         }
-        self.sheet_search_open = true;
-        self.column_spotlight_open = false;
-        self.export_popover_open = false;
+        self.sheet.sheet_search_open = true;
+        self.sheet.column_spotlight_open = false;
+        self.io.export_popover_open = false;
         self.db_menu_open = false;
-        self.open_filter_column = None;
+        self.sheet.open_filter_column = None;
         let current_applied = self
             .snapshot
             .sheet_page
             .as_ref()
             .and_then(|p| p.global_search_query.clone())
             .unwrap_or_default();
-        let cur_input = self.sheet_search_input.read(cx).value().to_string();
+        let cur_input = self.sheet.sheet_search_input.read(cx).value().to_string();
         if cur_input != current_applied {
-            self.sheet_search_input.update(cx, |inp, cx| {
+            self.sheet.sheet_search_input.update(cx, |inp, cx| {
                 inp.set_value(current_applied, window, cx);
                 inp.focus(window, cx);
             });
         } else {
-            self.sheet_search_input.update(cx, |inp, cx| {
+            self.sheet.sheet_search_input.update(cx, |inp, cx| {
                 inp.focus(window, cx);
             });
         }
@@ -608,29 +608,29 @@ impl AurryWorkspace {
     }
 
     pub(crate) fn close_sheet_search(&mut self, cx: &mut Context<Self>) {
-        self.sheet_search_open = false;
-        self.column_spotlight_open = false;
+        self.sheet.sheet_search_open = false;
+        self.sheet.column_spotlight_open = false;
         cx.notify();
     }
 
     /// 中断并清空当前流式全表筛选（切换表/重新排序/取消筛选时调用，零任务残留）
     pub(crate) fn cancel_live_global_filter(&mut self, cx: &mut Context<Self>) {
-        if self.live_filter_slot.cancel() {
+        if self.tasks.live_filter_slot.cancel() {
             self.kernel.interrupt_ui();
         }
-        self.live_filter = None;
-        self.first_row_fx_slot.cancel();
+        self.sheet.live_filter = None;
+        self.tasks.first_row_fx_slot.cancel();
         cx.notify();
     }
 
     /// 中途手动停止流式扫描，保留截至目前已扫出的全部命中行供浏览
     pub(crate) fn stop_live_global_filter_keep_rows(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref mut lf) = self.live_filter {
+        if let Some(ref mut lf) = self.sheet.live_filter {
             lf.scanning = false;
             lf.stopped_early = true;
             lf.elapsed_ms = lf.started_at.elapsed().as_millis() as u64;
         }
-        if self.live_filter_slot.cancel() {
+        if self.tasks.live_filter_slot.cancel() {
             self.kernel.interrupt_ui();
         }
         cx.notify();
@@ -638,15 +638,15 @@ impl AurryWorkspace {
 
     /// 零闪烁无缝接管：流式筛选完成后把 `KernelActor` 采纳的页结果直接注入 2D 瓦片缓存，不跳滚动条
     pub(crate) fn adopt_live_filter_into_sheet_cache(&mut self, page: Option<&SheetPage>) {
-        self.sheet_epoch = self.sheet_epoch.wrapping_add(1);
-        self.sheet_tile_slot.cancel();
-        self.sheet_tile_cache.invalidate_all();
-        self.sheet_fetch_in_flight = false;
-        self.sheet_desired_tiles.clear();
+        self.sheet.sheet_epoch = self.sheet.sheet_epoch.wrapping_add(1);
+        self.tasks.sheet_tile_slot.cancel();
+        self.sheet.sheet_tile_cache.invalidate_all();
+        self.sheet.sheet_fetch_in_flight = false;
+        self.sheet.sheet_desired_tiles.clear();
         if let Some(p) = page {
-            seed_initial_tiles_into_cache(&self.sheet_tile_cache, p);
+            seed_initial_tiles_into_cache(&self.sheet.sheet_tile_cache, p);
         }
-        self.live_filter = None;
+        self.sheet.live_filter = None;
     }
 
     /// 清除全表筛选、恢复完整数据表并自动收起浮窗
@@ -655,10 +655,10 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sheet_search_open = false;
-        self.column_spotlight_open = false;
+        self.sheet.sheet_search_open = false;
+        self.sheet.column_spotlight_open = false;
         self.cancel_live_global_filter(cx);
-        self.sheet_search_input
+        self.sheet.sheet_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         let has_active = self
             .snapshot
@@ -685,9 +685,9 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = self.sheet_search_input.read(cx).value().trim().to_string();
-        self.sheet_search_open = false;
-        self.column_spotlight_open = false;
+        let raw = self.sheet.sheet_search_input.read(cx).value().trim().to_string();
+        self.sheet.sheet_search_open = false;
+        self.sheet.column_spotlight_open = false;
         if raw.is_empty() {
             self.clear_sheet_global_filter(window, cx);
             return;
@@ -722,21 +722,21 @@ impl AurryWorkspace {
             .collect();
 
         // 作废旧一代筛选并立刻将表格清空至 0 行，静待首行抵达
-        let ticket = self.live_filter_slot.begin();
+        let ticket = self.tasks.live_filter_slot.begin();
         let seq = ticket.generation;
         let cancel_for_worker = ticket.cancel.clone();
-        self.sheet_tile_slot.cancel();
-        self.view_accel_slot.cancel();
+        self.tasks.sheet_tile_slot.cancel();
+        self.tasks.view_accel_slot.cancel();
         self.kernel.interrupt_ui();
 
-        self.sheet_viewport_top_row = 0;
-        self.sheet_viewport_sub_px = 0.0;
-        self.selection_anchor = None;
-        self.selection_focus = None;
-        self.highlighted_sheet_row = None;
-        self.first_row_fx_slot.cancel();
+        self.sheet.sheet_viewport_top_row = 0;
+        self.sheet.sheet_viewport_sub_px = 0.0;
+        self.sheet.selection_anchor = None;
+        self.sheet.selection_focus = None;
+        self.sheet.highlighted_sheet_row = None;
+        self.tasks.first_row_fx_slot.cancel();
 
-        self.live_filter = Some(LiveGlobalFilterState {
+        self.sheet.live_filter = Some(LiveGlobalFilterState {
             seq,
             query: query.clone(),
             rows: Vec::new(),
@@ -781,7 +781,7 @@ impl AurryWorkspace {
                     .await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        if let Some(ref mut lf) = this.live_filter
+                        if let Some(ref mut lf) = this.sheet.live_filter
                             && lf.seq == seq
                             && lf.scanning
                         {
@@ -809,7 +809,7 @@ impl AurryWorkspace {
                 }
                 let mut finished = false;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if !this.live_filter_slot.is_current(seq) {
+                    if !this.tasks.live_filter_slot.is_current(seq) {
                         finished = true;
                         return;
                     }
@@ -820,7 +820,7 @@ impl AurryWorkspace {
                                 total_matched,
                             } => {
                                 let mut trigger_first_row_fx = false;
-                                if let Some(ref mut lf) = this.live_filter
+                                if let Some(ref mut lf) = this.sheet.live_filter
                                     && lf.seq == seq
                                 {
                                     let was_empty = lf.rows.is_empty();
@@ -833,24 +833,24 @@ impl AurryWorkspace {
                                 }
                                 if trigger_first_row_fx && !this.snapshot.settings.reduced_motion {
                                     // 首行抵达瞬间触发首行聚焦动效，860ms 后自动消隐
-                                    let fx_gen = this.first_row_fx_slot.begin().generation;
+                                    let fx_gen = this.tasks.first_row_fx_slot.begin().generation;
                                     let fx_task = cx.spawn(async move |this, cx| {
                                         cx.background_executor()
                                             .timer(Duration::from_millis(860))
                                             .await;
                                         let _ = this.update(cx, |this, cx| {
-                                            if this.first_row_fx_slot.is_current(fx_gen) {
-                                                this.first_row_fx_slot.finish(fx_gen);
+                                            if this.tasks.first_row_fx_slot.is_current(fx_gen) {
+                                                this.tasks.first_row_fx_slot.finish(fx_gen);
                                                 cx.notify();
                                             }
                                         });
                                     });
-                                    this.first_row_fx_slot.attach(fx_gen, fx_task);
+                                    this.tasks.first_row_fx_slot.attach(fx_gen, fx_task);
                                 }
                                 cx.notify();
                             }
                             LiveGlobalFilterEvent::Progress { total_matched } => {
-                                if let Some(ref mut lf) = this.live_filter
+                                if let Some(ref mut lf) = this.sheet.live_filter
                                     && lf.seq == seq
                                 {
                                     lf.total_matched = total_matched;
@@ -869,9 +869,9 @@ impl AurryWorkspace {
                                 cancelled,
                             } => {
                                 finished = true;
-                                this.live_filter_slot.finish(seq);
+                                this.tasks.live_filter_slot.finish(seq);
                                 let mut adopted_rows: Option<Vec<Vec<Option<String>>>> = None;
-                                if let Some(ref mut lf) = this.live_filter
+                                if let Some(ref mut lf) = this.sheet.live_filter
                                     && lf.seq == seq
                                 {
                                     lf.scanning = false;
@@ -919,8 +919,8 @@ impl AurryWorkspace {
                             }
                             LiveGlobalFilterEvent::Error(msg) => {
                                 finished = true;
-                                this.live_filter_slot.finish(seq);
-                                this.live_filter = None;
+                                this.tasks.live_filter_slot.finish(seq);
+                                this.sheet.live_filter = None;
                                 this.show_ephemeral_toast(format!("全表筛选失败：{}", msg), cx);
                                 cx.notify();
                             }
@@ -932,7 +932,7 @@ impl AurryWorkspace {
                 }
             }
         });
-        self.live_filter_slot.attach(seq, stream_task);
+        self.tasks.live_filter_slot.attach(seq, stream_task);
     }
 
     /// 首行抵达瞬间触发的「科幻光学放大镜聚焦 + 横向光子扫描刃」120Hz GPU 动效叠加层（非阻塞，820ms 自动消隐，零永久高亮）
@@ -941,7 +941,7 @@ impl AurryWorkspace {
         row_h_px: f32,
         pal: InkPalette,
     ) -> impl IntoElement {
-        let fx_epoch = self.first_row_fx_slot.generation();
+        let fx_epoch = self.tasks.first_row_fx_slot.generation();
         let scan = pal.scan();
         let cyan = scan.beam;
         let ice = scan.ice;

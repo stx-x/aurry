@@ -1737,10 +1737,10 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selection_anchor = None;
-        self.selection_focus = None;
-        self.column_profile = None;
-        self.open_filter_column = None;
+        self.sheet.selection_anchor = None;
+        self.sheet.selection_focus = None;
+        self.sheet.column_profile = None;
+        self.sheet.open_filter_column = None;
         self.apply_action(
             WorkbenchAction::FocusTable { table: table_ref },
             "用户",
@@ -1787,7 +1787,7 @@ impl AurryWorkspace {
                     .on_click(move |_, win, cx| {
                         let tbl = r2.clone();
                         v2.update(cx, |this, cx| {
-                            this.sql_pane_open = true;
+                            this.sheet.sql_pane_open = true;
                             this.open_table_from_folio(tbl, win, cx);
                         });
                     }),

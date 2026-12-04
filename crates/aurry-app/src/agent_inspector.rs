@@ -35,7 +35,7 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_tab = self.agent_right_tab;
+        let active_tab = self.agent.agent_right_tab;
         let has_artifact = selected_turn.as_ref().is_some_and(|t| {
             !t.execution_steps.is_empty() || t.artifact.is_some() || t.chart.is_some()
         });
@@ -132,7 +132,7 @@ impl AurryWorkspace {
                                         })
                                         .hover(|s| s.text_color(pal.ink_primary))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.agent_right_tab = tab;
+                                            this.agent.agent_right_tab = tab;
                                             cx.notify();
                                         }))
                                         .child(vec_icon(
@@ -220,7 +220,7 @@ impl AurryWorkspace {
             pal.accent
         };
 
-        let search_q = self.agent_lens_search_input.read(cx).value().to_string();
+        let search_q = self.agent.agent_lens_search_input.read(cx).value().to_string();
         let total_cards = self.snapshot.folio_cards.len();
         let filtered_cards: Vec<_> = self
             .snapshot
@@ -431,7 +431,7 @@ impl AurryWorkspace {
                                             .text_size(px(10.5))
                                             .text_color(pal.ink_secondary)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ai_excluded_tables.clear();
+                                                this.agent.ai_excluded_tables.clear();
                                                 cx.notify();
                                             }))
                                             .child("全部开放"),
@@ -452,7 +452,7 @@ impl AurryWorkspace {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.accent)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.ai_excluded_tables = this
+                                                    this.agent.ai_excluded_tables = this
                                                         .snapshot
                                                         .folio_cards
                                                         .iter()
@@ -469,7 +469,7 @@ impl AurryWorkspace {
                     .when(total_cards >= 4, |el| {
                         el.child(render_precision_search_box(
                             "lens-search",
-                            &self.agent_lens_search_input,
+                            &self.agent.agent_lens_search_input,
                             pal.accent,
                             if search_q.trim().is_empty() {
                                 None
@@ -500,7 +500,7 @@ impl AurryWorkspace {
                             })
                             .children(filtered_cards.into_iter().enumerate().map(|(i, card)| {
                                 let qual = card.table_ref.qualified_sql();
-                                let is_visible = !self.ai_excluded_tables.contains(&qual);
+                                let is_visible = !self.agent.ai_excluded_tables.contains(&qual);
                                 let is_focused = focused_tbl_key.as_deref() == Some(qual.as_str());
                                 let secret_n = card.preview_secret.iter().filter(|&&b| b).count();
                                 let has_secret = card.has_secret_columns;
@@ -519,8 +519,8 @@ impl AurryWorkspace {
                                     .justify_between()
                                     .gap(px(10.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.ai_excluded_tables.remove(&toggle_qual) {
-                                            this.ai_excluded_tables.insert(toggle_qual.clone());
+                                        if !this.agent.ai_excluded_tables.remove(&toggle_qual) {
+                                            this.agent.ai_excluded_tables.insert(toggle_qual.clone());
                                         }
                                         cx.notify();
                                     }))
@@ -756,11 +756,11 @@ impl AurryWorkspace {
         }
 
         let code_font = resolve_editor_font_family(&self.snapshot.settings.editor_font_family);
-        let chart_mode = self.agent_chart_mode;
+        let chart_mode = self.agent.agent_chart_mode;
         let turn_id = turn.id;
         let steps = &turn.execution_steps;
         let selected_step_opt = self
-            .selected_artifact_step
+            .agent.selected_artifact_step
             .get(&turn_id)
             .copied()
             .flatten()
@@ -904,7 +904,7 @@ impl AurryWorkspace {
                                     })
                                     .text_size(px(10.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_artifact_step.insert(turn_id, None);
+                                        this.agent.selected_artifact_step.insert(turn_id, None);
                                         cx.notify();
                                     }))
                                     .child(format!("全部过程 ({})", steps.len()))
@@ -950,7 +950,7 @@ impl AurryWorkspace {
                                     .gap(px(4.5))
                                     .text_size(px(10.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_artifact_step.insert(turn_id, Some(si));
+                                        this.agent.selected_artifact_step.insert(turn_id, Some(si));
                                         cx.notify();
                                     }))
                                     .child(div().size(px(5.0)).rounded_full().bg(dot_col))
@@ -1147,7 +1147,7 @@ impl AurryWorkspace {
                                     .text_size(px(10.0))
                                     .text_color(pal.accent)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_artifact_step
+                                        this.agent.selected_artifact_step
                                             .insert(turn_id, Some(step_idx));
                                         cx.notify();
                                     }))
@@ -1795,7 +1795,7 @@ impl AurryWorkspace {
                                         pal.ink_muted
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.agent_chart_mode = m;
+                                        this.agent.agent_chart_mode = m;
                                         cx.notify();
                                     }))
                                     .child(lbl)
@@ -2279,7 +2279,7 @@ impl AurryWorkspace {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(pal.accent)
                     .on_click(cx.listener(|this, _, win, cx| {
-                        this.security_subtab = crate::control_view::SecuritySubTab::Simulator;
+                        this.control.security_subtab = crate::control_view::SecuritySubTab::Simulator;
                         this.open_preferences_section(ControlSection::Security, win, cx);
                     }))
                     .child(vec_icon(IconName::Sparkles, 12.0, pal.accent))

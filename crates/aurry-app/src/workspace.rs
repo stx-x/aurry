@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use aurry_agent::{AgentRuntime, AgentSessionState};
+use aurry_agent::AgentRuntime;
 use aurry_core::{KernelEvent, KernelHandle, WorkbenchSnapshot};
 use aurry_proto::{
-    AirlockDiffReport, AppSettings, AssetClassificationItem, ColumnProfile, ContextualChip,
-    ExportFormat, FocusContext, LlmProbeReport, SchemaCompletionItem, SheetPage, SpatialStage,
-    TableRef, TemporalGranularity, ThemePreference, WorkbenchAction,
+    AppSettings, ExportFormat, FocusContext, SpatialStage, TableRef, TemporalGranularity,
+    ThemePreference, WorkbenchAction,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
@@ -22,7 +21,7 @@ use moka::sync::Cache;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_view::{AgentRightTab, AgentSessionRecord, AgentTurnRecord, ArtifactChartMode};
+use crate::agent_view::{AgentRightTab, ArtifactChartMode};
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
 use crate::latest_task::LatestTask;
@@ -32,6 +31,9 @@ use crate::sql_lsp::{
     apply_ruff_python_diagnostics, clear_duckdb_diagnostics,
 };
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
+use crate::workspace_state::{
+    AgentDomainState, ControlDomainState, IoTransferState, SheetDomainState, WorkspaceTasks,
+};
 use crate::{
     CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, RunActiveSql,
     ToggleAgentSpace, ToggleSqlChamber, ToggleSqlComment,
@@ -93,211 +95,40 @@ pub(crate) struct LiveGlobalFilterState {
     pub elapsed_ms: u64,
 }
 
+/// 顶层 Shell 路由工作区（所有领域状态已归组为 5 大高内聚子结构，顶层字段严格 <= 24）
 pub struct AurryWorkspace {
     pub(crate) kernel: KernelHandle,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) focus_handle: FocusHandle,
 
-    /// 全屏画卷当前选中的 Schema 过滤（`None` 表示全部）与虚拟滚动/快搜状态
+    /// 全屏画卷 Schema 过滤、列表滚动与快搜输入
     pub(crate) selected_schema_filter: Option<(String, String)>,
     pub(crate) folio_list_scroll_handle: UniformListScrollHandle,
     pub(crate) folio_search_input: Entity<InputState>,
     /// 左上角数据库切换面板开关
     pub(crate) db_menu_open: bool,
 
-    /// 唯一稳定业务基准页（永远只记录 Folio 或 Sheet，彻底消灭 设置⇄沉浸 互相卡死死循环）
+    /// 唯一稳定业务基准页（永远只记录 Folio 或 Sheet，杜绝设置⇄沉浸死循环）
     pub(crate) base_stage: SpatialStage,
 
-    /// 全屏沉浸式与悬浮对话流（星轨协同 v2 真流式 Agent Harness + 跨重启持久化多会话）
-    pub(crate) agent_runtime: Arc<AgentRuntime>,
-    pub(crate) agent_session_state: Arc<Mutex<AgentSessionState>>,
-    pub(crate) active_agent_session_uid: String,
-    pub(crate) active_agent_session_ws_key: String,
-    pub(crate) active_agent_session_ws_label: String,
-    pub(crate) agent_turns: Vec<AgentTurnRecord>,
-    pub(crate) agent_sessions: Vec<AgentSessionRecord>,
-    pub(crate) next_agent_session_id: usize,
-    pub(crate) agent_session_menu_open: bool,
-    pub(crate) selected_agent_turn: Option<usize>,
-    pub(crate) agent_streaming_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) agent_floating_bubble_open: bool,
-    pub(crate) agent_thinking_expanded: HashSet<usize>,
-    pub(crate) agent_right_tab: AgentRightTab,
-    pub(crate) agent_right_pane_open: bool,
-    pub(crate) agent_chart_mode: ArtifactChartMode,
-    pub(crate) agent_resizable_state: Entity<ResizableState>,
-    pub(crate) agent_scroll_handle: ScrollHandle,
-    /// 智能跟随滚动（流式输出自动吸底；用户主动上滚立即暂停，滑回底部或点回底键恢复）
-    pub(crate) agent_auto_follow: bool,
-    pub(crate) agent_scroll_show_bottom_pill: bool,
-    /// 指令舱上方悬浮回复框独立滚动句柄与智能吸底态
-    pub(crate) hud_reply_scroll_handle: ScrollHandle,
-    pub(crate) hud_reply_auto_follow: bool,
-    /// 右侧「过程与产物」按 turn_id 记忆的当前查看步骤（`None` = 全过程时间线总览，`Some(idx)` = 单步精看）
-    pub(crate) selected_artifact_step: HashMap<usize, Option<usize>>,
-    pub(crate) ai_excluded_tables: HashSet<String>,
-    pub(crate) agent_lens_search_input: Entity<InputState>,
-    /// 当前视线聚焦列（供隐式指代与情境灵光胶囊使用）
-    pub(crate) focused_sheet_column: Option<String>,
-    /// 悬浮指令舱上方动态 AI 建议缓存（按库/舞台/表/列上下文键值索引）
-    pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
-    pub(crate) ai_suggestions_loading_key: Option<String>,
-
-    /// SQL 编辑器工作舱状态
-    pub(crate) sql_pane_open: bool,
-    pub(crate) last_sql_error: Option<String>,
-    pub(crate) completion_items_shared: Arc<Mutex<Vec<SchemaCompletionItem>>>,
-
-    /// 列头漏斗筛选浮窗状态 `(列名, 水平锚点 px)` + 输入框实体 + 错误提示
-    pub(crate) open_filter_column: Option<(String, f32)>,
-    pub(crate) column_filter_input: Entity<InputState>,
-    pub(crate) filter_error_msg: Option<String>,
-
-    /// 双击表头弹出的右侧列分布透视舱
-    pub(crate) column_profile: Option<ColumnProfile>,
-    pub(crate) profile_loading_col: Option<String>,
-    pub(crate) profile_temporal_granularity: TemporalGranularity,
-
-    /// 双击复制单元格微光反馈
-    pub(crate) copied_flash_cell: Option<(usize, usize)>,
-    pub(crate) copied_flash_slot: LatestTask,
-
-    /// 千万行 64 位双向虚拟表格状态（零 f32 精度溢出 + moka W-TinyLFU 缓存 + 无锁只读通道）
-    pub(crate) col_widths: HashMap<String, f32>,
-    pub(crate) resizing_col: Option<(String, f32, f32)>,
-    pub(crate) selection_anchor: Option<(usize, usize)>,
-    pub(crate) selection_focus: Option<(usize, usize)>,
-    /// 点击行号列 / 表头高亮整行或整列（支持交叉十字焦点）
-    pub(crate) highlighted_sheet_row: Option<u64>,
-    pub(crate) highlighted_sheet_col: Option<usize>,
-    /// 极光统一筛选与找列浮窗（由左上角 `#` 入口或 ⌘F 唤起，回车执行筛选后自动收起）
-    pub(crate) column_spotlight_open: bool,
-    pub(crate) column_spotlight_input: Entity<InputState>,
-    pub(crate) sheet_search_open: bool,
-    pub(crate) sheet_search_input: Entity<InputState>,
-    /// 每次从关闭态唤起浮窗递增，用于驱动 120Hz 光学放大镜弹出动效
-    pub(crate) spotlight_anim_epoch: u64,
-    /// 流式全表筛选实时态与首行科幻光学放大镜动效
-    pub(crate) live_filter: Option<LiveGlobalFilterState>,
-    pub(crate) live_filter_slot: LatestTask,
-    pub(crate) first_row_fx_slot: LatestTask,
-    pub(crate) sheet_viewport_top_row: u64,
-    pub(crate) sheet_viewport_sub_px: f32,
-    pub(crate) sheet_viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
-    pub(crate) sheet_vtrack_bounds: Arc<Mutex<Bounds<Pixels>>>,
-    pub(crate) sheet_vscroll_dragging: Option<f32>,
-    pub(crate) sheet_h_scroll_handle: ScrollHandle,
-    pub(crate) diff_scroll_handle: UniformListScrollHandle,
-    pub(crate) diff_h_scroll_handle: ScrollHandle,
-    /// 2D 瓦片缓存 `(row_block_idx, col_chunk_idx)` -> `rows × chunk_cols`（200 列宽表仅投影可视 24 列，16× 提速）
-    pub(crate) sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>>,
-    /// 单通道串行最新优先取数器状态（彻底根除多任务抢锁与 512 行断流卡死）
-    pub(crate) sheet_fetch_in_flight: bool,
-    pub(crate) sheet_desired_tiles: Vec<(u64, usize)>,
-    pub(crate) sheet_cached_col_widths: Vec<f32>,
-    pub(crate) sheet_cached_col_widths_epoch: u64,
-    pub(crate) sheet_epoch: u64,
-    pub(crate) sheet_fetch_cancel: CancellationToken,
-
-    /// 偏好页分模块导航、滑块、本机字体选择器、涉密治理中心 v2 与智能助手专业控制面
-    pub(crate) control_section: ControlSection,
-    pub(crate) security_subtab: SecuritySubTab,
-    pub(crate) asset_radar_items: Vec<AssetClassificationItem>,
-    pub(crate) asset_radar_search_input: Entity<InputState>,
-    pub(crate) airlock_sim_input: Entity<TextareaState>,
-    pub(crate) airlock_sim_entities: Vec<(String, String)>,
-    pub(crate) airlock_sim_cache: Mutex<Option<(String, AirlockDiffReport, bool)>>,
-    pub(crate) selected_audit_log_id: Option<i64>,
-    pub(crate) session_airlock_diffs: Vec<(String, AirlockDiffReport)>,
-    pub(crate) ui_font_slider: Entity<SliderState>,
-    pub(crate) editor_font_slider: Entity<SliderState>,
-    pub(crate) chat_font_slider: Entity<SliderState>,
-    pub(crate) llm_temp_slider: Entity<SliderState>,
-    pub(crate) llm_custom_prompt_input: Entity<InputState>,
-    pub(crate) intranet_cidr_input: Entity<InputState>,
-    pub(crate) font_search_input: Entity<InputState>,
-    pub(crate) font_picker_open: bool,
-    pub(crate) vault_label_input: Entity<InputState>,
-    pub(crate) vault_password_input: Entity<InputState>,
-    pub(crate) llm_custom_name_input: Entity<InputState>,
-    pub(crate) llm_base_url_input: Entity<InputState>,
-    pub(crate) llm_model_input: Entity<InputState>,
-    pub(crate) llm_api_key_input: Entity<InputState>,
-    pub(crate) llm_test_status: Option<(bool, String)>,
-    pub(crate) llm_probe_report: Option<LlmProbeReport>,
-    pub(crate) llm_testing: bool,
-    pub(crate) agent_model_menu_open: bool,
-    pub(crate) secret_term_input: Entity<InputState>,
-    pub(crate) memory_title_input: Entity<InputState>,
-    pub(crate) memory_content_input: Entity<InputState>,
-    pub(crate) skill_trigger_input: Entity<InputState>,
-    pub(crate) skill_prompt_input: Entity<InputState>,
-
-    /// M3：零向导导入暂存输入与导出选择浮窗状态
-    pub(crate) import_table_name_input: Entity<InputState>,
-    pub(crate) import_header_row_input: Entity<InputState>,
-    pub(crate) import_merged_name_input: Entity<InputState>,
-    pub(crate) import_new_schema_input: Entity<InputState>,
-    pub(crate) import_schema_popover_open: bool,
-    pub(crate) import_password_input: Entity<InputState>,
-    pub(crate) import_remember_password: bool,
-    pub(crate) import_inspect_scroll_handle: UniformListScrollHandle,
-    pub(crate) import_inspect_h_scroll_handle: ScrollHandle,
-    pub(crate) export_popover_open: bool,
-    pub(crate) export_mask_secret: bool,
-    pub(crate) sheet_export_full_table: bool,
-    pub(crate) folio_export_popover_open: bool,
-    pub(crate) folio_export_selected: HashSet<TableRef>,
-    pub(crate) folio_export_format: ExportFormat,
-    pub(crate) folio_export_excel_per_file: bool,
-    pub(crate) folio_export_list_scroll_handle: UniformListScrollHandle,
-    pub(crate) folio_export_search_input: Entity<InputState>,
-    /// 对偶批量导出工作台实时预览状态（与批量导入严格对称）
-    pub(crate) export_inspected_table: Option<TableRef>,
-    pub(crate) export_inspect_page: Option<SheetPage>,
-    pub(crate) export_inspect_scroll_handle: UniformListScrollHandle,
-    pub(crate) export_inspect_h_scroll_handle: ScrollHandle,
-    pub(crate) export_schema_filter: Option<(String, String)>,
-
+    /// 底部常驻单行/多行自适应悬浮指令舱
+    pub(crate) omni_input: Entity<TextareaState>,
     /// 动态 ASCII 锦鲤池塘引擎与独立渲染视图实体（30 FPS 仅刷新池塘实体，零外层工作区重绘）
     pub(crate) pond: Arc<Mutex<AsciiPondEngine>>,
     pub(crate) pond_view: Entity<AmbientPondView>,
 
-    /// 全屏拖拽文件入场力场响应状态
+    /// 全屏拖拽文件入场力场、内存库关闭确认与轻提示状态
     pub(crate) external_drag_hover: bool,
-
-    /// 内存工作台非空关闭时的全屏暗场退场确认开关
     pub(crate) close_confirm_open: bool,
     pub(crate) allow_immediate_close: Arc<Mutex<bool>>,
-
-    /// 底部常驻单行/多行自适应悬浮指令舱 + SQL/Python 双引擎编辑器实体
-    pub(crate) omni_input: Entity<TextareaState>,
-    pub(crate) code_chamber_mode: CodeChamberMode,
-    pub(crate) sql_editor: Entity<EditorState>,
-    pub(crate) python_editor: Entity<EditorState>,
-    pub(crate) last_python_output: Option<PythonEditorRunResult>,
-    pub(crate) python_running: bool,
-    pub(crate) python_started_at: Option<Instant>,
-    pub(crate) python_cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) status_toast: Option<String>,
-    pub(crate) toast_slot: LatestTask,
 
-    /// 统一并发宪章 · 结构化 GPUI Task 槽位（全部瞬态异步任务均收口至 `LatestTask`，零孤儿任务泄露）
-    pub(crate) action_slot: LatestTask,
-    pub(crate) import_slot: LatestTask,
-    pub(crate) view_accel_slot: LatestTask,
-    pub(crate) sheet_tile_slot: LatestTask,
-    pub(crate) profile_slot: LatestTask,
-    pub(crate) export_slot: LatestTask,
-    pub(crate) agent_slot: LatestTask,
-    pub(crate) agent_snap_refresh_slot: LatestTask,
-    pub(crate) agent_stream_ticker_slot: LatestTask,
-    pub(crate) agent_turn_started_at: Option<Instant>,
-    pub(crate) ai_suggestions_slot: LatestTask,
-    pub(crate) python_slot: LatestTask,
-    pub(crate) heavy_op_slot: LatestTask,
-    pub(crate) active_heavy_op: Option<ActiveHeavyOp>,
-    pub(crate) _kernel_event_task: Task<()>,
+    /// 5 大高内聚领域状态舱（表格 / 智能助手 / 设置治理 / 导入导出 / 异步任务槽）
+    pub(crate) sheet: SheetDomainState,
+    pub(crate) agent: AgentDomainState,
+    pub(crate) control: ControlDomainState,
+    pub(crate) io: IoTransferState,
+    pub(crate) tasks: WorkspaceTasks,
 }
 
 impl AurryWorkspace {
@@ -548,7 +379,7 @@ impl AurryWorkspace {
                     this.apply_open_column_filter(&expr, window, cx);
                 }
                 InputEvent::Change => {
-                    this.filter_error_msg = None;
+                    this.sheet.filter_error_msg = None;
                     cx.notify();
                 }
                 _ => {}
@@ -787,7 +618,7 @@ impl AurryWorkspace {
                         .and_then(|s| s.locked_files.first())
                         .map(|l| l.id.clone())
                     {
-                        let rem = this.import_remember_password;
+                        let rem = this.io.import_remember_password;
                         this.apply_action(
                             WorkbenchAction::UnlockLockedImportFile {
                                 locked_id: first_id,
@@ -1073,159 +904,169 @@ impl AurryWorkspace {
             folio_search_input,
             db_menu_open: false,
             base_stage: initial_base,
-            agent_runtime: Arc::new(AgentRuntime::new()),
-            agent_session_state: init_state,
-            active_agent_session_uid: init_uid,
-            active_agent_session_ws_key: init_ws_key,
-            active_agent_session_ws_label: init_ws_label,
-            agent_turns: init_turns,
-            agent_sessions: init_archived,
-            next_agent_session_id: next_sid,
-            agent_session_menu_open: false,
-            selected_agent_turn: init_selected_turn,
-            agent_streaming_cancel: None,
-            agent_floating_bubble_open: false,
-            agent_thinking_expanded: HashSet::new(),
-            agent_right_tab: AgentRightTab::ContextLens,
-            agent_right_pane_open: true,
-            agent_chart_mode: ArtifactChartMode::Auto,
-            agent_resizable_state,
-            agent_scroll_handle: ScrollHandle::new(),
-            agent_auto_follow: true,
-            agent_scroll_show_bottom_pill: false,
-            hud_reply_scroll_handle: ScrollHandle::new(),
-            hud_reply_auto_follow: true,
-            selected_artifact_step: HashMap::new(),
-            ai_excluded_tables: HashSet::new(),
-            agent_lens_search_input,
-            focused_sheet_column: None,
-            ai_suggestions_cache: HashMap::new(),
-            ai_suggestions_loading_key: None,
-            sql_pane_open: false,
-            last_sql_error: None,
-            completion_items_shared,
-            open_filter_column: None,
-            column_filter_input,
-            filter_error_msg: None,
-            column_profile: None,
-            profile_loading_col: None,
-            profile_temporal_granularity: TemporalGranularity::Auto,
-            copied_flash_cell: None,
-            copied_flash_slot: LatestTask::new(),
-            col_widths: HashMap::new(),
-            resizing_col: None,
-            selection_anchor: None,
-            selection_focus: None,
-            highlighted_sheet_row: None,
-            highlighted_sheet_col: None,
-            column_spotlight_open: false,
-            column_spotlight_input,
-            sheet_search_open: false,
-            sheet_search_input,
-            spotlight_anim_epoch: 0,
-            live_filter: None,
-            live_filter_slot: LatestTask::new(),
-            first_row_fx_slot: LatestTask::new(),
-            sheet_viewport_top_row: 0,
-            sheet_viewport_sub_px: 0.0,
-            sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
-            sheet_vtrack_bounds: Arc::new(Mutex::new(Bounds::default())),
-            sheet_vscroll_dragging: None,
-            sheet_h_scroll_handle: ScrollHandle::new(),
-            diff_scroll_handle: UniformListScrollHandle::new(),
-            diff_h_scroll_handle: ScrollHandle::new(),
-            sheet_tile_cache,
-            sheet_fetch_in_flight: false,
-            sheet_desired_tiles: Vec::new(),
-            sheet_cached_col_widths: Vec::new(),
-            sheet_cached_col_widths_epoch: 0,
-            sheet_epoch: 1,
-            sheet_fetch_cancel: CancellationToken::new(),
-            control_section: ControlSection::General,
-            security_subtab: SecuritySubTab::Overview,
-            asset_radar_items: Vec::new(),
-            asset_radar_search_input,
-            airlock_sim_input,
-            airlock_sim_entities: Vec::new(),
-            airlock_sim_cache: Mutex::new(None),
-            selected_audit_log_id: None,
-            session_airlock_diffs: Vec::new(),
-            ui_font_slider,
-            editor_font_slider,
-            chat_font_slider,
-            llm_temp_slider,
-            llm_custom_prompt_input,
-            intranet_cidr_input,
-            font_search_input,
-            font_picker_open: false,
-            vault_label_input,
-            vault_password_input,
-            llm_custom_name_input,
-            llm_base_url_input,
-            llm_model_input,
-            llm_api_key_input,
-            llm_test_status: None,
-            llm_probe_report: None,
-            llm_testing: false,
-            agent_model_menu_open: false,
-            secret_term_input,
-            memory_title_input,
-            memory_content_input,
-            skill_trigger_input,
-            skill_prompt_input,
-            import_table_name_input,
-            import_header_row_input,
-            import_merged_name_input,
-            import_new_schema_input,
-            import_schema_popover_open: false,
-            import_password_input,
-            import_remember_password: true,
-            import_inspect_scroll_handle: UniformListScrollHandle::new(),
-            import_inspect_h_scroll_handle: ScrollHandle::new(),
-            export_popover_open: false,
-            export_mask_secret: false,
-            sheet_export_full_table: false,
-            folio_export_popover_open: false,
-            folio_export_selected: HashSet::new(),
-            folio_export_format: ExportFormat::Xlsx,
-            folio_export_excel_per_file: false,
-            folio_export_list_scroll_handle: UniformListScrollHandle::new(),
-            folio_export_search_input,
-            export_inspected_table: None,
-            export_inspect_page: None,
-            export_inspect_scroll_handle: UniformListScrollHandle::new(),
-            export_inspect_h_scroll_handle: ScrollHandle::new(),
-            export_schema_filter: None,
+            omni_input,
             pond,
             pond_view,
             external_drag_hover: false,
             close_confirm_open: false,
             allow_immediate_close,
-            omni_input,
-            code_chamber_mode: CodeChamberMode::Sql,
-            sql_editor,
-            python_editor,
-            last_python_output: None,
-            python_running: false,
-            python_started_at: None,
-            python_cancel_flag: None,
             status_toast,
-            toast_slot: LatestTask::new(),
-            action_slot: LatestTask::new(),
-            import_slot: LatestTask::new(),
-            view_accel_slot: LatestTask::new(),
-            sheet_tile_slot: LatestTask::new(),
-            profile_slot: LatestTask::new(),
-            export_slot: LatestTask::new(),
-            agent_slot: LatestTask::new(),
-            agent_snap_refresh_slot: LatestTask::new(),
-            agent_stream_ticker_slot: LatestTask::new(),
-            agent_turn_started_at: None,
-            ai_suggestions_slot: LatestTask::new(),
-            python_slot: LatestTask::new(),
-            heavy_op_slot: LatestTask::new(),
-            active_heavy_op: None,
-            _kernel_event_task: kernel_event_task,
+            sheet: SheetDomainState {
+                focused_sheet_column: None,
+                sql_pane_open: false,
+                code_chamber_mode: CodeChamberMode::Sql,
+                sql_editor,
+                python_editor,
+                last_sql_error: None,
+                last_python_output: None,
+                python_running: false,
+                python_started_at: None,
+                python_cancel_flag: None,
+                completion_items_shared,
+                open_filter_column: None,
+                column_filter_input,
+                filter_error_msg: None,
+                column_profile: None,
+                profile_loading_col: None,
+                profile_temporal_granularity: TemporalGranularity::Auto,
+                copied_flash_cell: None,
+                col_widths: HashMap::new(),
+                resizing_col: None,
+                selection_anchor: None,
+                selection_focus: None,
+                highlighted_sheet_row: None,
+                highlighted_sheet_col: None,
+                column_spotlight_open: false,
+                column_spotlight_input,
+                sheet_search_open: false,
+                sheet_search_input,
+                spotlight_anim_epoch: 0,
+                live_filter: None,
+                sheet_viewport_top_row: 0,
+                sheet_viewport_sub_px: 0.0,
+                sheet_viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
+                sheet_vtrack_bounds: Arc::new(Mutex::new(Bounds::default())),
+                sheet_vscroll_dragging: None,
+                sheet_h_scroll_handle: ScrollHandle::new(),
+                diff_scroll_handle: UniformListScrollHandle::new(),
+                diff_h_scroll_handle: ScrollHandle::new(),
+                sheet_tile_cache,
+                sheet_fetch_in_flight: false,
+                sheet_desired_tiles: Vec::new(),
+                sheet_cached_col_widths: Vec::new(),
+                sheet_cached_col_widths_epoch: 0,
+                sheet_epoch: 1,
+                sheet_fetch_cancel: CancellationToken::new(),
+            },
+            agent: AgentDomainState {
+                agent_runtime: Arc::new(AgentRuntime::new()),
+                agent_session_state: init_state,
+                active_agent_session_uid: init_uid,
+                active_agent_session_ws_key: init_ws_key,
+                active_agent_session_ws_label: init_ws_label,
+                agent_turns: init_turns,
+                agent_sessions: init_archived,
+                next_agent_session_id: next_sid,
+                agent_session_menu_open: false,
+                selected_agent_turn: init_selected_turn,
+                agent_streaming_cancel: None,
+                agent_floating_bubble_open: false,
+                agent_thinking_expanded: HashSet::new(),
+                agent_right_tab: AgentRightTab::ContextLens,
+                agent_right_pane_open: true,
+                agent_chart_mode: ArtifactChartMode::Auto,
+                agent_resizable_state,
+                agent_scroll_handle: ScrollHandle::new(),
+                agent_auto_follow: true,
+                agent_scroll_show_bottom_pill: false,
+                hud_reply_scroll_handle: ScrollHandle::new(),
+                hud_reply_auto_follow: true,
+                selected_artifact_step: HashMap::new(),
+                ai_excluded_tables: HashSet::new(),
+                agent_lens_search_input,
+                ai_suggestions_cache: HashMap::new(),
+                ai_suggestions_loading_key: None,
+                agent_model_menu_open: false,
+                agent_turn_started_at: None,
+            },
+            control: ControlDomainState {
+                control_section: ControlSection::General,
+                security_subtab: SecuritySubTab::Overview,
+                asset_radar_items: Vec::new(),
+                asset_radar_search_input,
+                airlock_sim_input,
+                airlock_sim_entities: Vec::new(),
+                airlock_sim_cache: Mutex::new(None),
+                selected_audit_log_id: None,
+                session_airlock_diffs: Vec::new(),
+                ui_font_slider,
+                editor_font_slider,
+                chat_font_slider,
+                llm_temp_slider,
+                llm_custom_prompt_input,
+                intranet_cidr_input,
+                font_search_input,
+                font_picker_open: false,
+                vault_label_input,
+                vault_password_input,
+                llm_custom_name_input,
+                llm_base_url_input,
+                llm_model_input,
+                llm_api_key_input,
+                llm_test_status: None,
+                llm_probe_report: None,
+                llm_testing: false,
+                secret_term_input,
+                memory_title_input,
+                memory_content_input,
+                skill_trigger_input,
+                skill_prompt_input,
+            },
+            io: IoTransferState {
+                import_table_name_input,
+                import_header_row_input,
+                import_merged_name_input,
+                import_new_schema_input,
+                import_schema_popover_open: false,
+                import_password_input,
+                import_remember_password: true,
+                import_inspect_scroll_handle: UniformListScrollHandle::new(),
+                import_inspect_h_scroll_handle: ScrollHandle::new(),
+                export_popover_open: false,
+                export_mask_secret: false,
+                sheet_export_full_table: false,
+                folio_export_popover_open: false,
+                folio_export_selected: HashSet::new(),
+                folio_export_format: ExportFormat::Xlsx,
+                folio_export_excel_per_file: false,
+                folio_export_list_scroll_handle: UniformListScrollHandle::new(),
+                folio_export_search_input,
+                export_inspected_table: None,
+                export_inspect_page: None,
+                export_inspect_scroll_handle: UniformListScrollHandle::new(),
+                export_inspect_h_scroll_handle: ScrollHandle::new(),
+                export_schema_filter: None,
+            },
+            tasks: WorkspaceTasks {
+                action_slot: LatestTask::new(),
+                import_slot: LatestTask::new(),
+                view_accel_slot: LatestTask::new(),
+                sheet_tile_slot: LatestTask::new(),
+                profile_slot: LatestTask::new(),
+                export_slot: LatestTask::new(),
+                agent_slot: LatestTask::new(),
+                agent_snap_refresh_slot: LatestTask::new(),
+                agent_stream_ticker_slot: LatestTask::new(),
+                ai_suggestions_slot: LatestTask::new(),
+                python_slot: LatestTask::new(),
+                heavy_op_slot: LatestTask::new(),
+                live_filter_slot: LatestTask::new(),
+                first_row_fx_slot: LatestTask::new(),
+                copied_flash_slot: LatestTask::new(),
+                toast_slot: LatestTask::new(),
+                active_heavy_op: None,
+                _kernel_event_task: kernel_event_task,
+            },
         }
     }
 
@@ -1235,8 +1076,8 @@ impl AurryWorkspace {
         kind: HeavyOpKind,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let op_id = self.heavy_op_slot.begin().generation;
-        self.active_heavy_op = Some(ActiveHeavyOp {
+        let op_id = self.tasks.heavy_op_slot.begin().generation;
+        self.tasks.active_heavy_op = Some(ActiveHeavyOp {
             id: op_id,
             label: label.into(),
             started_at: Instant::now(),
@@ -1251,24 +1092,24 @@ impl AurryWorkspace {
                     .await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        let Some(op) = this.active_heavy_op.as_ref() else {
+                        let Some(op) = this.tasks.active_heavy_op.as_ref() else {
                             return false;
                         };
-                        if op.id != op_id || !this.heavy_op_slot.is_current(op_id) {
+                        if op.id != op_id || !this.tasks.heavy_op_slot.is_current(op_id) {
                             return false;
                         }
                         if op.kind == HeavyOpKind::Write
                             && !this.kernel.has_pending_write_jobs()
                             && op.started_at.elapsed() >= Duration::from_millis(250)
                         {
-                            this.active_heavy_op = None;
-                            this.heavy_op_slot.finish(op_id);
+                            this.tasks.active_heavy_op = None;
+                            this.tasks.heavy_op_slot.finish(op_id);
                             cx.notify();
                             return false;
                         }
-                        if op.kind == HeavyOpKind::Python && !this.python_running {
-                            this.active_heavy_op = None;
-                            this.heavy_op_slot.finish(op_id);
+                        if op.kind == HeavyOpKind::Python && !this.sheet.python_running {
+                            this.tasks.active_heavy_op = None;
+                            this.tasks.heavy_op_slot.finish(op_id);
                             cx.notify();
                             return false;
                         }
@@ -1281,40 +1122,40 @@ impl AurryWorkspace {
                 }
             }
         });
-        self.heavy_op_slot.attach(op_id, task);
+        self.tasks.heavy_op_slot.attach(op_id, task);
         cx.notify();
         op_id
     }
 
     pub(crate) fn end_heavy_op(&mut self, op_id: u64, cx: &mut Context<Self>) {
-        if self.active_heavy_op.as_ref().is_some_and(|op| op.id == op_id) {
-            self.active_heavy_op = None;
-            self.heavy_op_slot.cancel();
+        if self.tasks.active_heavy_op.as_ref().is_some_and(|op| op.id == op_id) {
+            self.tasks.active_heavy_op = None;
+            self.tasks.heavy_op_slot.cancel();
             cx.notify();
         }
     }
 
     /// 顶栏「停止」按钮：一键跨线程物理中断当前运行中的 DuckDB 导出、Python 剧本或重型建表/SQL 算子
     pub(crate) fn cancel_active_heavy_op(&mut self, cx: &mut Context<Self>) {
-        if let Some(op) = self.active_heavy_op.take() {
-            self.heavy_op_slot.cancel();
+        if let Some(op) = self.tasks.active_heavy_op.take() {
+            self.tasks.heavy_op_slot.cancel();
             match op.kind {
                 HeavyOpKind::Export => {
                     self.kernel.interrupt_export();
-                    self.export_slot.cancel();
+                    self.tasks.export_slot.cancel();
                 }
                 HeavyOpKind::Write => {
-                    if let Some(ref flag) = self.python_cancel_flag {
+                    if let Some(ref flag) = self.sheet.python_cancel_flag {
                         flag.store(true, Ordering::Relaxed);
                     }
                     self.kernel.interrupt_write();
                     self.kernel.interrupt_agent();
                     self.kernel.interrupt_ui();
-                    self.action_slot.cancel();
-                    self.import_slot.cancel();
+                    self.tasks.action_slot.cancel();
+                    self.tasks.import_slot.cancel();
                 }
                 HeavyOpKind::Python => {
-                    if let Some(ref flag) = self.python_cancel_flag {
+                    if let Some(ref flag) = self.sheet.python_cancel_flag {
                         flag.store(true, Ordering::Relaxed);
                     }
                     self.kernel.interrupt_write();
@@ -1375,7 +1216,7 @@ impl AurryWorkspace {
             ThemePreference::ObsidianDark => ThemeMode::Dark,
         };
         let pal = InkPalette::for_theme(settings.theme);
-        let ts = TypeScale::from_sizes(settings.ui_font_size, settings.editor_font_size);
+        let ts = TypeScale::from_settings(settings);
         let editor_font = resolve_editor_font_family(&settings.editor_font_family);
 
         Theme::change(mode, None, cx);
@@ -1460,20 +1301,20 @@ impl AurryWorkspace {
         duration: Duration,
         cx: &mut Context<Self>,
     ) {
-        let gen_id = self.toast_slot.begin().generation;
+        let gen_id = self.tasks.toast_slot.begin().generation;
         self.status_toast = Some(msg.into());
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |this, cx| {
-                if this.toast_slot.is_current(gen_id) {
-                    this.toast_slot.finish(gen_id);
+                if this.tasks.toast_slot.is_current(gen_id) {
+                    this.tasks.toast_slot.finish(gen_id);
                     this.status_toast = None;
                     cx.notify();
                 }
             });
         });
-        self.toast_slot.attach(gen_id, task);
+        self.tasks.toast_slot.attach(gen_id, task);
     }
 
     pub(crate) fn flash_copied_cell(
@@ -1482,22 +1323,22 @@ impl AurryWorkspace {
         col: usize,
         cx: &mut Context<Self>,
     ) {
-        let gen_id = self.copied_flash_slot.begin().generation;
-        self.copied_flash_cell = Some((row, col));
+        let gen_id = self.tasks.copied_flash_slot.begin().generation;
+        self.sheet.copied_flash_cell = Some((row, col));
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(900))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied_flash_slot.is_current(gen_id) {
-                    this.copied_flash_slot.finish(gen_id);
-                    this.copied_flash_cell = None;
+                if this.tasks.copied_flash_slot.is_current(gen_id) {
+                    this.tasks.copied_flash_slot.finish(gen_id);
+                    this.sheet.copied_flash_cell = None;
                     cx.notify();
                 }
             });
         });
-        self.copied_flash_slot.attach(gen_id, task);
+        self.tasks.copied_flash_slot.attach(gen_id, task);
     }
 
     /// 纯 UI 导航与外观偏好 0ms 乐观快路（严格遵守统一并发宪章）：
@@ -1527,9 +1368,9 @@ impl AurryWorkspace {
                     self.base_stage = next_stage.clone();
                 }
                 self.db_menu_open = false;
-                self.export_popover_open = false;
-                self.folio_export_popover_open = false;
-                self.import_schema_popover_open = false;
+                self.io.export_popover_open = false;
+                self.io.folio_export_popover_open = false;
+                self.io.import_schema_popover_open = false;
                 let st_clone = next_stage.clone();
                 self.kernel.patch_latest_snapshot(move |s| {
                     s.stage = st_clone.clone();
@@ -1642,8 +1483,8 @@ impl AurryWorkspace {
             Self::sync_gpui_theme(&self.snapshot.settings, cx);
         }
         if clears_ai_suggest {
-            self.ai_suggestions_cache.clear();
-            self.ai_suggestions_loading_key = None;
+            self.agent.ai_suggestions_cache.clear();
+            self.agent.ai_suggestions_loading_key = None;
         }
 
         let action_owned = action.clone();
@@ -1675,7 +1516,7 @@ impl AurryWorkspace {
         }
 
         // 若本地 Python 剧本正在运行中，阻止中途切换数据库（避免半截脚本写入到新库或排队卡住），明确提示先点「停止」
-        if self.python_running
+        if self.sheet.python_running
             && matches!(
                 action,
                 WorkbenchAction::OpenMemoryWorkspace
@@ -1783,22 +1624,22 @@ impl AurryWorkspace {
             _ => None,
         };
 
-        let seq = self.action_slot.begin().generation;
+        let seq = self.tasks.action_slot.begin().generation;
         let heavy_op_id = heavy_label.map(|lbl| self.begin_heavy_op(lbl, HeavyOpKind::Write, cx));
 
         // 统一并发宪章铁律 1 & 2：全部 Action 一律异步发往单写者 KernelActor，UI 主线程 0 阻塞锁！
         let kernel = self.kernel.clone();
         let actor_owned = actor.to_string();
-        self.action_slot.attach_current(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.action_slot.attach_current(cx.spawn_in(window, async move |this, cx| {
             let res = kernel.dispatch_and_snapshot(action, actor_owned).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(op_id) = heavy_op_id {
                     this.end_heavy_op(op_id, cx);
                 }
-                if !this.action_slot.is_current(seq) {
+                if !this.tasks.action_slot.is_current(seq) {
                     return;
                 }
-                this.action_slot.finish(seq);
+                this.tasks.action_slot.finish(seq);
                 this.finish_apply_action(
                     res.map(|(snap, _pool)| snap),
                     resets_scroll,
@@ -1855,18 +1696,18 @@ impl AurryWorkspace {
                 }
 
                 if updates_completions {
-                    *self.completion_items_shared.lock() = next_snap.completions.clone();
+                    *self.sheet.completion_items_shared.lock() = next_snap.completions.clone();
                 }
 
                 if clears_profile {
-                    self.column_profile = None;
-                    self.profile_loading_col = None;
-                    self.profile_temporal_granularity = TemporalGranularity::Auto;
-                    self.open_filter_column = None;
-                    self.sheet_export_full_table = false;
-                    self.focused_sheet_column = None;
-                    self.sheet_search_open = false;
-                    self.sheet_search_input
+                    self.sheet.column_profile = None;
+                    self.sheet.profile_loading_col = None;
+                    self.sheet.profile_temporal_granularity = TemporalGranularity::Auto;
+                    self.sheet.open_filter_column = None;
+                    self.io.sheet_export_full_table = false;
+                    self.sheet.focused_sheet_column = None;
+                    self.sheet.sheet_search_open = false;
+                    self.sheet.sheet_search_input
                         .update(cx, |inp, cx| inp.set_value("", window, cx));
                 }
 
@@ -1879,7 +1720,7 @@ impl AurryWorkspace {
 
                 if let Some(ref preview) = next_snap.pending_mutation {
                     let sql_copy = preview.sql.clone();
-                    self.sql_editor.update(cx, |ed, cx| {
+                    self.sheet.sql_editor.update(cx, |ed, cx| {
                         ed.set_value(sql_copy, window, cx);
                         clear_duckdb_diagnostics(ed, cx);
                     });
@@ -1887,22 +1728,22 @@ impl AurryWorkspace {
                     && let Some(ref page) = next_snap.sheet_page
                 {
                     let sql_copy = page.sql.clone();
-                    self.sql_editor.update(cx, |ed, cx| {
+                    self.sheet.sql_editor.update(cx, |ed, cx| {
                         ed.set_value(sql_copy, window, cx);
                         clear_duckdb_diagnostics(ed, cx);
                     });
                 }
 
-                self.last_sql_error = None;
+                self.sheet.last_sql_error = None;
                 self.snapshot = next_snap;
                 self.db_menu_open = false;
-                self.export_popover_open = false;
-                self.folio_export_popover_open = false;
-                self.import_schema_popover_open = false;
+                self.io.export_popover_open = false;
+                self.io.folio_export_popover_open = false;
+                self.io.import_schema_popover_open = false;
                 self.sync_import_inputs_from_snapshot(window, cx);
                 if clears_ai_suggest_cache {
-                    self.ai_suggestions_cache.clear();
-                    self.ai_suggestions_loading_key = None;
+                    self.agent.ai_suggestions_cache.clear();
+                    self.agent.ai_suggestions_loading_key = None;
                 }
                 if triggers_ai_suggest {
                     self.request_ai_suggestions(false, cx);
@@ -1911,10 +1752,10 @@ impl AurryWorkspace {
             }
             Err(err) => {
                 let msg = format!("{}", err);
-                if self.sql_pane_open {
-                    self.last_sql_error = Some(msg.clone());
+                if self.sheet.sql_pane_open {
+                    self.sheet.last_sql_error = Some(msg.clone());
                     let err_for_diag = msg.clone();
-                    self.sql_editor.update(cx, |ed, cx| {
+                    self.sheet.sql_editor.update(cx, |ed, cx| {
                         apply_duckdb_diagnostic(ed, &err_for_diag, cx);
                     });
                 }
@@ -1937,23 +1778,23 @@ impl AurryWorkspace {
             .and_then(|id| session.tables.iter().find(|t| t.id == id))
             .or_else(|| session.tables.first());
         if let Some(staged) = active_staged {
-            let cur_val = self.import_table_name_input.read(cx).value().to_string();
+            let cur_val = self.io.import_table_name_input.read(cx).value().to_string();
             if cur_val != staged.target_table_name {
                 let target_nm = staged.target_table_name.clone();
-                self.import_table_name_input
+                self.io.import_table_name_input
                     .update(cx, |s, cx| s.set_value(target_nm, window, cx));
             }
             let expected_hdr = format!("{}", staged.header_row_idx + 1);
-            let cur_hdr = self.import_header_row_input.read(cx).value().to_string();
+            let cur_hdr = self.io.import_header_row_input.read(cx).value().to_string();
             if cur_hdr != expected_hdr {
-                self.import_header_row_input
+                self.io.import_header_row_input
                     .update(cx, |s, cx| s.set_value(expected_hdr, window, cx));
             }
         }
-        let cur_merged = self.import_merged_name_input.read(cx).value().to_string();
+        let cur_merged = self.io.import_merged_name_input.read(cx).value().to_string();
         if cur_merged != session.merged_table_name {
             let m_nm = session.merged_table_name.clone();
-            self.import_merged_name_input
+            self.io.import_merged_name_input
                 .update(cx, |s, cx| s.set_value(m_nm, window, cx));
         }
     }
@@ -1975,7 +1816,7 @@ impl AurryWorkspace {
             .cloned();
         if let Some(staged) = active_staged {
             let edited_name = self
-                .import_table_name_input
+                .io.import_table_name_input
                 .read(cx)
                 .value()
                 .trim()
@@ -1986,7 +1827,7 @@ impl AurryWorkspace {
                 None
             };
             let hdr_opt = if staged.supports_header_adjust {
-                self.import_header_row_input
+                self.io.import_header_row_input
                     .read(cx)
                     .value()
                     .trim()
@@ -2019,7 +1860,7 @@ impl AurryWorkspace {
         }
         if session.merge_into_single {
             let edited_merge = self
-                .import_merged_name_input
+                .io.import_merged_name_input
                 .read(cx)
                 .value()
                 .trim()
@@ -2114,10 +1955,10 @@ impl AurryWorkspace {
             return;
         }
         self.db_menu_open = false;
-        self.export_popover_open = false;
-        self.folio_export_popover_open = false;
-        self.open_filter_column = None;
-        self.export_schema_filter = self.selected_schema_filter.clone();
+        self.io.export_popover_open = false;
+        self.io.folio_export_popover_open = false;
+        self.sheet.open_filter_column = None;
+        self.io.export_schema_filter = self.selected_schema_filter.clone();
 
         let valid_refs: HashSet<TableRef> = self
             .snapshot
@@ -2125,27 +1966,27 @@ impl AurryWorkspace {
             .iter()
             .map(|c| c.table_ref.clone())
             .collect();
-        self.folio_export_selected
+        self.io.folio_export_selected
             .retain(|t| valid_refs.contains(t));
-        if self.folio_export_selected.is_empty() {
+        if self.io.folio_export_selected.is_empty() {
             for card in &self.snapshot.folio_cards {
-                let matches_filter = match &self.export_schema_filter {
+                let matches_filter = match &self.io.export_schema_filter {
                     None => true,
                     Some((cat, sc)) => {
                         &card.table_ref.catalog == cat && &card.table_ref.schema == sc
                     }
                 };
                 if matches_filter {
-                    self.folio_export_selected.insert(card.table_ref.clone());
+                    self.io.folio_export_selected.insert(card.table_ref.clone());
                 }
             }
-            if self.folio_export_selected.is_empty() {
-                self.folio_export_selected = valid_refs;
+            if self.io.folio_export_selected.is_empty() {
+                self.io.folio_export_selected = valid_refs;
             }
         }
 
         let first_inspect = self
-            .export_inspected_table
+            .io.export_inspected_table
             .as_ref()
             .filter(|t| {
                 self.snapshot
@@ -2158,7 +1999,7 @@ impl AurryWorkspace {
                 self.snapshot
                     .folio_cards
                     .iter()
-                    .find(|c| self.folio_export_selected.contains(&c.table_ref))
+                    .find(|c| self.io.folio_export_selected.contains(&c.table_ref))
                     .map(|c| c.table_ref.clone())
             })
             .or_else(|| {
@@ -2181,7 +2022,7 @@ impl AurryWorkspace {
 
     /// 切换批量导出工作台右侧实时预览的数据表（异步零阻塞读取前 500 行及精准列密级）
     pub(crate) fn inspect_export_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
-        self.export_inspected_table = Some(table.clone());
+        self.io.export_inspected_table = Some(table.clone());
         let kernel = self.kernel.clone();
         let target = table.clone();
         cx.notify();
@@ -2193,19 +2034,19 @@ impl AurryWorkspace {
                 .await
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if this.export_inspected_table.as_ref() != Some(&target) {
+                if this.io.export_inspected_table.as_ref() != Some(&target) {
                     return;
                 }
                 match page_res {
                     Ok(page) => {
-                        this.export_inspect_page = Some(page);
-                        this.export_inspect_scroll_handle
+                        this.io.export_inspect_page = Some(page);
+                        this.io.export_inspect_scroll_handle
                             .scroll_to_item(0, ScrollStrategy::Top);
-                        this.export_inspect_h_scroll_handle
+                        this.io.export_inspect_h_scroll_handle
                             .set_offset(point(px(0.0), px(0.0)));
                     }
                     Err(err) => {
-                        this.export_inspect_page = None;
+                        this.io.export_inspect_page = None;
                         this.show_ephemeral_toast(format!("预览表失败：{}", err), cx);
                     }
                 }
@@ -2221,16 +2062,16 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.agent_floating_bubble_open = false;
+        self.agent.agent_floating_bubble_open = false;
         if self.snapshot.stage == SpatialStage::AgentSpace {
             let target = self.safe_base_stage();
             self.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
         } else {
             self.db_menu_open = false;
-            self.export_popover_open = false;
-            self.folio_export_popover_open = false;
-            self.open_filter_column = None;
-            self.font_picker_open = false;
+            self.io.export_popover_open = false;
+            self.io.folio_export_popover_open = false;
+            self.sheet.open_filter_column = None;
+            self.control.font_picker_open = false;
             self.apply_action(
                 WorkbenchAction::SwitchStage(SpatialStage::AgentSpace),
                 "用户",
@@ -2249,14 +2090,14 @@ impl AurryWorkspace {
     ) {
         if self.snapshot.stage == SpatialStage::Control {
             let target = self.safe_base_stage();
-            self.font_picker_open = false;
+            self.control.font_picker_open = false;
             self.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
         } else {
             self.db_menu_open = false;
-            self.export_popover_open = false;
-            self.folio_export_popover_open = false;
-            self.open_filter_column = None;
-            if self.control_section == ControlSection::Security {
+            self.io.export_popover_open = false;
+            self.io.folio_export_popover_open = false;
+            self.sheet.open_filter_column = None;
+            if self.control.control_section == ControlSection::Security {
                 self.refresh_asset_radar(cx);
             }
             self.apply_action(
@@ -2275,12 +2116,12 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.control_section = section;
+        self.control.control_section = section;
         self.db_menu_open = false;
-        self.export_popover_open = false;
-        self.folio_export_popover_open = false;
-        self.open_filter_column = None;
-        self.font_picker_open = false;
+        self.io.export_popover_open = false;
+        self.io.folio_export_popover_open = false;
+        self.sheet.open_filter_column = None;
+        self.control.font_picker_open = false;
         if section == ControlSection::Security {
             self.refresh_asset_radar(cx);
         }
@@ -2310,9 +2151,9 @@ impl AurryWorkspace {
             if let Ok((items_opt, ents)) = res {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(items) = items_opt {
-                        this.asset_radar_items = items;
+                        this.control.asset_radar_items = items;
                     }
-                    this.airlock_sim_entities = ents;
+                    this.control.airlock_sim_entities = ents;
                     cx.notify();
                 });
             }
@@ -2341,9 +2182,9 @@ impl AurryWorkspace {
             })
             .unwrap_or_default();
 
-        self.open_filter_column = Some((col_name, anchor_x));
-        self.filter_error_msg = None;
-        self.column_filter_input.update(cx, |st, cx| {
+        self.sheet.open_filter_column = Some((col_name, anchor_x));
+        self.sheet.filter_error_msg = None;
+        self.sheet.column_filter_input.update(cx, |st, cx| {
             st.set_value(existing_expr, window, cx);
             st.focus(window, cx);
         });
@@ -2356,7 +2197,7 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((col_name, _)) = self.open_filter_column.clone() else {
+        let Some((col_name, _)) = self.sheet.open_filter_column.clone() else {
             return;
         };
         let trimmed = raw_expr.trim().to_string();
@@ -2370,7 +2211,7 @@ impl AurryWorkspace {
         };
         let op_id = self.begin_heavy_op("正在应用筛选…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
             let res = kernel.dispatch_and_snapshot(action, "用户").await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.end_heavy_op(op_id, cx);
@@ -2379,22 +2220,22 @@ impl AurryWorkspace {
                         this.reset_sheet_viewport(next_snap.sheet_page.as_ref(), cx);
                         if let Some(ref page) = next_snap.sheet_page {
                             let sql_copy = page.sql.clone();
-                            this.sql_editor.update(cx, |ed, cx| {
+                            this.sheet.sql_editor.update(cx, |ed, cx| {
                                 ed.set_value(sql_copy, window, cx);
                             });
                         }
                         this.snapshot = next_snap;
-                        this.open_filter_column = None;
-                        this.filter_error_msg = None;
-                        if let Some(ref prof) = this.column_profile {
+                        this.sheet.open_filter_column = None;
+                        this.sheet.filter_error_msg = None;
+                        if let Some(ref prof) = this.sheet.column_profile {
                             let cname = prof.column_name.clone();
-                            let gran = this.profile_temporal_granularity;
+                            let gran = this.sheet.profile_temporal_granularity;
                             this.request_column_profile_with_granularity(cname, gran, cx);
                         }
                         cx.notify();
                     }
                     Err(err) => {
-                        this.filter_error_msg = Some(format!("{}", err));
+                        this.sheet.filter_error_msg = Some(format!("{}", err));
                         cx.notify();
                     }
                 }
@@ -2412,13 +2253,13 @@ impl AurryWorkspace {
         granularity: TemporalGranularity,
         cx: &mut Context<Self>,
     ) {
-        self.profile_loading_col = Some(col_name.clone());
-        self.profile_temporal_granularity = granularity;
+        self.sheet.profile_loading_col = Some(col_name.clone());
+        self.sheet.profile_temporal_granularity = granularity;
         let kernel = self.kernel.clone();
         let target_col = col_name.clone();
         cx.notify();
 
-        let gen_id = self.profile_slot.begin().generation;
+        let gen_id = self.tasks.profile_slot.begin().generation;
         let task = cx.spawn(async move |this, cx| {
             let res = kernel
                 .call(move |k| k.profile_column(&target_col, granularity))
@@ -2426,14 +2267,14 @@ impl AurryWorkspace {
                 .and_then(|r| r);
 
             let _ = this.update(cx, |this, cx| {
-                if !this.profile_slot.is_current(gen_id) {
+                if !this.tasks.profile_slot.is_current(gen_id) {
                     return;
                 }
-                this.profile_slot.finish(gen_id);
-                this.profile_loading_col = None;
+                this.tasks.profile_slot.finish(gen_id);
+                this.sheet.profile_loading_col = None;
                 match res {
                     Ok(profile) => {
-                        this.column_profile = Some(profile);
+                        this.sheet.column_profile = Some(profile);
                     }
                     Err(e) => {
                         this.show_ephemeral_toast(format!("列分布计算失败：{}", e), cx);
@@ -2442,7 +2283,7 @@ impl AurryWorkspace {
                 cx.notify();
             });
         });
-        self.profile_slot.attach(gen_id, task);
+        self.tasks.profile_slot.attach(gen_id, task);
     }
 
     /// 构建实时焦点态势快照（支撑隐式视线指代：当前库/表/聚焦列/框选范围/活跃筛选排序）
@@ -2494,12 +2335,12 @@ impl AurryWorkspace {
             is_in_memory: self.snapshot.workspace_kind.is_in_memory(),
             stage_label,
             active_table: self.snapshot.focused_table.clone(),
-            focused_column: self.focused_sheet_column.clone(),
+            focused_column: self.sheet.focused_sheet_column.clone(),
             selected_row_range,
             selected_columns,
             active_filters,
             active_sorts,
-            excluded_tables: self.ai_excluded_tables.iter().cloned().collect(),
+            excluded_tables: self.agent.ai_excluded_tables.iter().cloned().collect(),
         }
     }
 
@@ -2519,7 +2360,7 @@ impl AurryWorkspace {
             .as_ref()
             .map(|t| format!("{}.{}", t.schema, t.name))
             .unwrap_or_default();
-        let col = self.focused_sheet_column.as_deref().unwrap_or("");
+        let col = self.sheet.focused_sheet_column.as_deref().unwrap_or("");
         format!(
             "{}|{}|{}|{}|{}",
             self.snapshot.workspace_kind.display_title(),
@@ -2569,28 +2410,28 @@ impl AurryWorkspace {
 
         let key = self.suggestion_context_key();
         if !force
-            && (self.ai_suggestions_cache.contains_key(&key)
-                || self.ai_suggestions_loading_key.as_deref() == Some(key.as_str()))
+            && (self.agent.ai_suggestions_cache.contains_key(&key)
+                || self.agent.ai_suggestions_loading_key.as_deref() == Some(key.as_str()))
         {
             return;
         }
 
-        let seq = self.ai_suggestions_slot.begin().generation;
-        self.ai_suggestions_loading_key = Some(key.clone());
+        let seq = self.tasks.ai_suggestions_slot.begin().generation;
+        self.agent.ai_suggestions_loading_key = Some(key.clone());
         let focus = self.build_focus_context();
         let kernel = self.kernel.clone();
-        let runtime = self.agent_runtime.clone();
+        let runtime = self.agent.agent_runtime.clone();
         let delay_ms = if force { 10 } else { 360 };
         cx.notify();
 
-        self.ai_suggestions_slot.attach_current(cx.spawn(async move |this, cx| {
+        self.tasks.ai_suggestions_slot.attach_current(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay_ms))
                 .await;
 
             // 若防抖窗口内上下文已切换则静默取消本次请求
             let still_current = this
-                .update(cx, |this, _| this.ai_suggestions_slot.is_current(seq))
+                .update(cx, |this, _| this.tasks.ai_suggestions_slot.is_current(seq))
                 .unwrap_or(false);
             if !still_current {
                 return;
@@ -2600,15 +2441,15 @@ impl AurryWorkspace {
             match rx.await {
                 Ok(result) => {
                     let _ = this.update(cx, |this, cx| {
-                        if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
-                            this.ai_suggestions_loading_key = None;
+                        if this.agent.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
+                            this.agent.ai_suggestions_loading_key = None;
                         }
                         match result {
                             Ok(chips) if !chips.is_empty() => {
-                                if this.ai_suggestions_cache.len() >= 24 {
-                                    this.ai_suggestions_cache.clear();
+                                if this.agent.ai_suggestions_cache.len() >= 24 {
+                                    this.agent.ai_suggestions_cache.clear();
                                 }
-                                this.ai_suggestions_cache.insert(key.clone(), chips);
+                                this.agent.ai_suggestions_cache.insert(key.clone(), chips);
                             }
                             Err(err) if force => {
                                 this.show_ephemeral_toast(
@@ -2623,8 +2464,8 @@ impl AurryWorkspace {
                 }
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
-                        if this.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
-                            this.ai_suggestions_loading_key = None;
+                        if this.agent.ai_suggestions_loading_key.as_deref() == Some(key.as_str()) {
+                            this.agent.ai_suggestions_loading_key = None;
                             cx.notify();
                         }
                     });
@@ -2763,10 +2604,7 @@ impl AurryWorkspace {
 impl Render for AurryWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = InkPalette::for_theme(self.snapshot.settings.theme);
-        let ts = TypeScale::from_sizes(
-            self.snapshot.settings.ui_font_size,
-            self.snapshot.settings.editor_font_size,
-        );
+        let ts = TypeScale::from_settings(&self.snapshot.settings);
 
         let is_dragging_files = self.external_drag_hover && cx.has_active_drag();
         if !cx.has_active_drag() && self.external_drag_hover {
@@ -2826,14 +2664,14 @@ impl Render for AurryWorkspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleSqlChamber, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet {
-                    this.sql_pane_open = !this.sql_pane_open;
-                    if this.sql_pane_open {
-                        match this.code_chamber_mode {
+                    this.sheet.sql_pane_open = !this.sheet.sql_pane_open;
+                    if this.sheet.sql_pane_open {
+                        match this.sheet.code_chamber_mode {
                             CodeChamberMode::Sql => {
-                                this.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                                this.sheet.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
                             }
                             CodeChamberMode::Python => {
-                                this.python_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                                this.sheet.python_editor.update(cx, |ed, cx| ed.focus(window, cx));
                             }
                         }
                     }
@@ -2841,7 +2679,7 @@ impl Render for AurryWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSqlComment, window, cx| {
-                if this.snapshot.stage == SpatialStage::Sheet && this.sql_pane_open {
+                if this.snapshot.stage == SpatialStage::Sheet && this.sheet.sql_pane_open {
                     this.toggle_active_editor_comments(window, cx);
                 }
             }))
@@ -2849,12 +2687,12 @@ impl Render for AurryWorkspace {
                 this.toggle_preferences_stage(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RunActiveSql, window, cx| {
-                if this.snapshot.stage == SpatialStage::Sheet && this.sql_pane_open {
+                if this.snapshot.stage == SpatialStage::Sheet && this.sheet.sql_pane_open {
                     this.run_active_code_editor(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CopySelectionTsv, _window, cx| {
-                if this.snapshot.stage == SpatialStage::Sheet && this.selection_anchor.is_some() {
+                if this.snapshot.stage == SpatialStage::Sheet && this.sheet.selection_anchor.is_some() {
                     this.copy_selection_to_clipboard(cx);
                 }
             }))
@@ -2870,49 +2708,49 @@ impl Render for AurryWorkspace {
                 if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
-                } else if this.sheet_search_open || this.column_spotlight_open {
+                } else if this.sheet.sheet_search_open || this.sheet.column_spotlight_open {
                     this.close_sheet_search(cx);
-                } else if this.live_filter.as_ref().is_some_and(|lf| lf.scanning) {
+                } else if this.sheet.live_filter.as_ref().is_some_and(|lf| lf.scanning) {
                     this.stop_live_global_filter_keep_rows(cx);
-                } else if this.agent_model_menu_open {
-                    this.agent_model_menu_open = false;
+                } else if this.agent.agent_model_menu_open {
+                    this.agent.agent_model_menu_open = false;
                     cx.notify();
-                } else if this.agent_session_menu_open {
-                    this.agent_session_menu_open = false;
+                } else if this.agent.agent_session_menu_open {
+                    this.agent.agent_session_menu_open = false;
                     cx.notify();
-                } else if this.agent_floating_bubble_open {
-                    this.agent_floating_bubble_open = false;
+                } else if this.agent.agent_floating_bubble_open {
+                    this.agent.agent_floating_bubble_open = false;
                     cx.notify();
-                } else if this.export_popover_open
-                    || this.folio_export_popover_open
-                    || this.import_schema_popover_open
+                } else if this.io.export_popover_open
+                    || this.io.folio_export_popover_open
+                    || this.io.import_schema_popover_open
                 {
-                    this.export_popover_open = false;
-                    this.folio_export_popover_open = false;
-                    this.import_schema_popover_open = false;
+                    this.io.export_popover_open = false;
+                    this.io.folio_export_popover_open = false;
+                    this.io.import_schema_popover_open = false;
                     cx.notify();
-                } else if this.font_picker_open {
-                    this.font_picker_open = false;
+                } else if this.control.font_picker_open {
+                    this.control.font_picker_open = false;
                     cx.notify();
-                } else if this.column_spotlight_open {
-                    this.column_spotlight_open = false;
+                } else if this.sheet.column_spotlight_open {
+                    this.sheet.column_spotlight_open = false;
                     cx.notify();
-                } else if this.open_filter_column.is_some() {
-                    this.open_filter_column = None;
-                    this.filter_error_msg = None;
+                } else if this.sheet.open_filter_column.is_some() {
+                    this.sheet.open_filter_column = None;
+                    this.sheet.filter_error_msg = None;
                     cx.notify();
                 } else if this.db_menu_open {
                     this.db_menu_open = false;
                     cx.notify();
-                } else if this.column_profile.is_some() {
-                    this.column_profile = None;
+                } else if this.sheet.column_profile.is_some() {
+                    this.sheet.column_profile = None;
                     cx.notify();
                 } else if this.snapshot.stage == SpatialStage::Sheet
-                    && (this.highlighted_sheet_row.is_some()
-                        || this.highlighted_sheet_col.is_some())
+                    && (this.sheet.highlighted_sheet_row.is_some()
+                        || this.sheet.highlighted_sheet_col.is_some())
                 {
-                    this.highlighted_sheet_row = None;
-                    this.highlighted_sheet_col = None;
+                    this.sheet.highlighted_sheet_row = None;
+                    this.sheet.highlighted_sheet_col = None;
                     cx.notify();
                 } else if this.snapshot.pending_mutation.is_some() {
                     this.apply_action(
@@ -2949,19 +2787,19 @@ impl Render for AurryWorkspace {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if let Some((ref col_name, start_x, start_w)) = this.resizing_col {
+                if let Some((ref col_name, start_x, start_w)) = this.sheet.resizing_col {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        this.resizing_col = None;
+                        this.sheet.resizing_col = None;
                         return;
                     }
                     let delta = f32::from(ev.position.x) - start_x;
-                    this.col_widths
+                    this.sheet.col_widths
                         .insert(col_name.clone(), (start_w + delta).clamp(84.0, 580.0));
-                    this.sheet_cached_col_widths_epoch = 0;
+                    this.sheet.sheet_cached_col_widths_epoch = 0;
                     cx.notify();
-                } else if let Some(grab_offset_y) = this.sheet_vscroll_dragging {
+                } else if let Some(grab_offset_y) = this.sheet.sheet_vscroll_dragging {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        this.sheet_vscroll_dragging = None;
+                        this.sheet.sheet_vscroll_dragging = None;
                         return;
                     }
                     this.drag_sheet_vscroll_to_mouse_y(f32::from(ev.position.y), grab_offset_y, cx);
@@ -2971,10 +2809,10 @@ impl Render for AurryWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut changed = false;
-                    if this.resizing_col.take().is_some() {
+                    if this.sheet.resizing_col.take().is_some() {
                         changed = true;
                     }
-                    if this.sheet_vscroll_dragging.take().is_some() {
+                    if this.sheet.sheet_vscroll_dragging.take().is_some() {
                         changed = true;
                     }
                     if changed {

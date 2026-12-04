@@ -14,7 +14,7 @@ use crate::workspace::{AurryWorkspace, CodeChamberMode, HeavyOpKind, PythonEdito
 impl AurryWorkspace {
     /// 统一运行当前激活的代码舱（SQL 模式跑 DuckDB，Python 模式跑内置 RustPython Workbench 沙箱）
     pub(crate) fn run_active_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.code_chamber_mode {
+        match self.sheet.code_chamber_mode {
             CodeChamberMode::Sql => self.run_sql_editor_contents(window, cx),
             CodeChamberMode::Python => self.run_python_editor_contents(window, cx),
         }
@@ -26,7 +26,7 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.code_chamber_mode {
+        match self.sheet.code_chamber_mode {
             CodeChamberMode::Sql => self.toggle_sql_line_comments(window, cx),
             CodeChamberMode::Python => self.toggle_python_line_comments(window, cx),
         }
@@ -38,12 +38,12 @@ impl AurryWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.python_running {
+        if self.sheet.python_running {
             self.show_ephemeral_toast("Python 剧本正在运行中，请稍候…", cx);
             return;
         }
         let code = {
-            let ed = self.python_editor.read(cx);
+            let ed = self.sheet.python_editor.read(cx);
             let sel = ed.selected_text().to_string();
             if !sel.trim().is_empty() {
                 sel
@@ -58,10 +58,10 @@ impl AurryWorkspace {
         }
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.python_running = true;
-        self.python_started_at = Some(Instant::now());
-        self.python_cancel_flag = Some(cancel_flag.clone());
-        self.last_python_output = None;
+        self.sheet.python_running = true;
+        self.sheet.python_started_at = Some(Instant::now());
+        self.sheet.python_cancel_flag = Some(cancel_flag.clone());
+        self.sheet.last_python_output = None;
         let op_id = self.begin_heavy_op("正在运行 Python 剧本…", HeavyOpKind::Python, cx);
 
         let kernel = self.kernel.clone();
@@ -83,7 +83,7 @@ impl AurryWorkspace {
                 let _ = tx.send(res);
             });
 
-        self.python_slot.replace(cx.spawn(async move |this, cx| {
+        self.tasks.python_slot.replace(cx.spawn(async move |this, cx| {
             match rx.await {
                 Ok(res) => {
                     let next_snap = if res.as_ref().is_ok_and(|o| o.snapshot_mutated) {
@@ -92,9 +92,9 @@ impl AurryWorkspace {
                         None
                     };
                     let _ = this.update(cx, |this, cx| {
-                        this.python_running = false;
-                        this.python_started_at = None;
-                        this.python_cancel_flag = None;
+                        this.sheet.python_running = false;
+                        this.sheet.python_started_at = None;
+                        this.sheet.python_cancel_flag = None;
                         this.end_heavy_op(op_id, cx);
                         match res {
                             Ok(out) => {
@@ -123,7 +123,7 @@ impl AurryWorkspace {
                                     "Python 剧本完成（{}ms · {}）",
                                     out.elapsed_ms, summary
                                 );
-                                this.last_python_output = Some(PythonEditorRunResult {
+                                this.sheet.last_python_output = Some(PythonEditorRunResult {
                                     ok: true,
                                     elapsed_ms: out.elapsed_ms,
                                     summary,
@@ -133,7 +133,7 @@ impl AurryWorkspace {
                                     charts_count: out.charts.len(),
                                 });
                                 if let Some(snap) = next_snap {
-                                    *this.completion_items_shared.lock() =
+                                    *this.sheet.completion_items_shared.lock() =
                                         snap.completions.clone();
                                     this.reset_sheet_viewport(snap.sheet_page.as_ref(), cx);
                                     this.snapshot = snap;
@@ -142,7 +142,7 @@ impl AurryWorkspace {
                             }
                             Err(e) => {
                                 let msg = format!("{}", e);
-                                this.last_python_output = Some(PythonEditorRunResult {
+                                this.sheet.last_python_output = Some(PythonEditorRunResult {
                                     ok: false,
                                     elapsed_ms: 0,
                                     summary: "执行报错".into(),
@@ -158,11 +158,11 @@ impl AurryWorkspace {
                 }
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.python_running = false;
-                        this.python_started_at = None;
-                        this.python_cancel_flag = None;
+                        this.sheet.python_running = false;
+                        this.sheet.python_started_at = None;
+                        this.sheet.python_cancel_flag = None;
                         this.end_heavy_op(op_id, cx);
-                        this.last_python_output = Some(PythonEditorRunResult {
+                        this.sheet.last_python_output = Some(PythonEditorRunResult {
                             ok: false,
                             elapsed_ms: 0,
                             summary: "沙箱线程异常退出".into(),
@@ -260,7 +260,7 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.python_editor.update(cx, |ed, cx| {
+        self.sheet.python_editor.update(cx, |ed, cx| {
             let text = ed.value().to_string();
             let sel = ed.selected_range();
             let len = text.len();
@@ -320,7 +320,7 @@ impl AurryWorkspace {
 
     pub(crate) fn run_sql_editor_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (target_sql, is_partial) = {
-            let ed = self.sql_editor.read(cx);
+            let ed = self.sheet.sql_editor.read(cx);
             let sel = ed.selected_text().to_string();
             if !sel.trim().is_empty() {
                 (sel, true)
@@ -345,7 +345,7 @@ impl AurryWorkspace {
     }
 
     pub(crate) fn toggle_sql_line_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sql_editor.update(cx, |ed, cx| {
+        self.sheet.sql_editor.update(cx, |ed, cx| {
             let text = ed.value().to_string();
             let sel = ed.selected_range();
             let len = text.len();

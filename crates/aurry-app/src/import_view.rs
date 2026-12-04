@@ -970,7 +970,7 @@ impl AurryWorkspace {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.ink_primary)
                                                     .child(
-                                                        Input::new(&self.import_merged_name_input)
+                                                        Input::new(&self.io.import_merged_name_input)
                                                             .appearance(false),
                                                     ),
                                             ),
@@ -1061,7 +1061,7 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let locked_id = lf.id.clone();
-        let remember = self.import_remember_password;
+        let remember = self.io.import_remember_password;
 
         div()
             .id(("imp-rail-locked", idx))
@@ -1100,7 +1100,7 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .text_color(pal.ink_primary)
-                    .child(Input::new(&self.import_password_input).appearance(false)),
+                    .child(Input::new(&self.io.import_password_input).appearance(false)),
             )
             .child(
                 div()
@@ -1118,7 +1118,7 @@ impl AurryWorkspace {
                             .text_size(px(10.5))
                             .text_color(pal.ink_secondary)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_remember_password = !this.import_remember_password;
+                                this.io.import_remember_password = !this.io.import_remember_password;
                                 cx.notify();
                             }))
                             .child(Self::render_micro_switch(remember, pal.amber_warn, pal))
@@ -1140,8 +1140,8 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.on_amber())
                             .on_click(cx.listener(move |this, _, win, cx| {
-                                let pwd = this.import_password_input.read(cx).value().to_string();
-                                let rem = this.import_remember_password;
+                                let pwd = this.io.import_password_input.read(cx).value().to_string();
+                                let rem = this.io.import_remember_password;
                                 this.apply_action(
                                     WorkbenchAction::UnlockLockedImportFile {
                                         locked_id: locked_id.clone(),
@@ -1152,7 +1152,7 @@ impl AurryWorkspace {
                                     win,
                                     cx,
                                 );
-                                this.import_password_input
+                                this.io.import_password_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
                             }))
                             .child("解锁"),
@@ -1248,7 +1248,7 @@ impl AurryWorkspace {
                 .schemas
                 .iter()
                 .any(|s| !s.is_external && s.name == staged.target_schema);
-        let schema_pop_open = self.import_schema_popover_open;
+        let schema_pop_open = self.io.import_schema_popover_open;
 
         let selected_count = session.tables.iter().filter(|t| t.selected).count();
         let merge_active = session.merge_into_single && selected_count >= 2 && staged.selected;
@@ -1274,7 +1274,7 @@ impl AurryWorkspace {
         let cols_total_w: f32 = col_px_widths.iter().sum::<f32>();
         let sb_size = Scrollbar::width();
 
-        let h_handle_for_rows = self.import_inspect_h_scroll_handle.clone();
+        let h_handle_for_rows = self.io.import_inspect_h_scroll_handle.clone();
         let cols_for_rows = cols.clone();
         let widths_for_rows = col_px_widths.clone();
         let row_hover_tint = pal.grid().row_hover;
@@ -1348,7 +1348,7 @@ impl AurryWorkspace {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.ink_primary)
                                             .child(
-                                                Input::new(&self.import_table_name_input)
+                                                Input::new(&self.io.import_table_name_input)
                                                     .appearance(false),
                                             ),
                                     ),
@@ -1385,10 +1385,10 @@ impl AurryWorkspace {
                                         Tooltip::new("选择已有分区或新建目标分区").build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, win, cx| {
-                                        this.import_schema_popover_open =
-                                            !this.import_schema_popover_open;
-                                        if this.import_schema_popover_open {
-                                            this.import_new_schema_input
+                                        this.io.import_schema_popover_open =
+                                            !this.io.import_schema_popover_open;
+                                        if this.io.import_schema_popover_open {
+                                            this.io.import_new_schema_input
                                                 .update(cx, |s, cx| s.focus(win, cx));
                                         }
                                         cx.notify();
@@ -1566,7 +1566,7 @@ impl AurryWorkspace {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(pal.ink_primary)
                                                 .child(
-                                                    Input::new(&self.import_header_row_input)
+                                                    Input::new(&self.io.import_header_row_input)
                                                         .appearance(false),
                                                 ),
                                         )
@@ -1740,11 +1740,11 @@ impl AurryWorkspace {
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                         let delta = ev.delta.pixel_delta(ts.row_height);
                         if delta.x.abs() > px(0.5) {
-                            let cur = this.import_inspect_h_scroll_handle.offset();
-                            let max_x = this.import_inspect_h_scroll_handle.max_offset().x;
+                            let cur = this.io.import_inspect_h_scroll_handle.offset();
+                            let max_x = this.io.import_inspect_h_scroll_handle.max_offset().x;
                             let next_x = (cur.x + delta.x).clamp(-max_x, px(0.0));
                             if (next_x - cur.x).abs() > px(0.1) {
-                                this.import_inspect_h_scroll_handle
+                                this.io.import_inspect_h_scroll_handle
                                     .set_offset(point(next_x, px(0.0)));
                                 cx.notify();
                             }
@@ -1784,7 +1784,7 @@ impl AurryWorkspace {
                                     .min_w_0()
                                     .h_full()
                                     .overflow_x_scroll()
-                                    .track_scroll(&self.import_inspect_h_scroll_handle)
+                                    .track_scroll(&self.io.import_inspect_h_scroll_handle)
                                     .child(
                                         div()
                                             .w(px(cols_total_w))
@@ -1977,7 +1977,7 @@ impl AurryWorkspace {
                                             .collect()
                                     },
                                 )
-                                .track_scroll(&self.import_inspect_scroll_handle)
+                                .track_scroll(&self.io.import_inspect_scroll_handle)
                                 .size_full(),
                             ),
                     )
@@ -2004,7 +2004,7 @@ impl AurryWorkspace {
                             .border_l_1()
                             .border_color(pal.hairline)
                             .child(
-                                Scrollbar::vertical(&self.import_inspect_scroll_handle)
+                                Scrollbar::vertical(&self.io.import_inspect_scroll_handle)
                                     .viewport_from_layout()
                                     .mode(ScrollbarMode::Always)
                                     .max_fps(120),
@@ -2022,7 +2022,7 @@ impl AurryWorkspace {
                             .border_t_1()
                             .border_color(pal.hairline)
                             .child(
-                                Scrollbar::horizontal(&self.import_inspect_h_scroll_handle)
+                                Scrollbar::horizontal(&self.io.import_inspect_h_scroll_handle)
                                     .viewport_from_layout()
                                     .mode(ScrollbarMode::Always)
                                     .max_fps(120),
@@ -2112,7 +2112,7 @@ impl AurryWorkspace {
                             .into_any_element()
                     }),
             )
-            .when(self.import_schema_popover_open, |el| {
+            .when(self.io.import_schema_popover_open, |el| {
                 el.child(self.render_import_schema_popover(session, staged, pal, ts, cx))
             })
     }
@@ -2159,7 +2159,7 @@ impl AurryWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.import_schema_popover_open = false;
+                    this.io.import_schema_popover_open = false;
                     cx.notify();
                 }),
             )
@@ -2366,7 +2366,7 @@ impl AurryWorkspace {
                                             .text_size(ts.caption)
                                             .text_color(pal.ink_primary)
                                             .child(
-                                                Input::new(&self.import_new_schema_input)
+                                                Input::new(&self.io.import_new_schema_input)
                                                     .appearance(false),
                                             ),
                                     ),
@@ -2398,7 +2398,7 @@ impl AurryWorkspace {
                                                 .text_color(pal.ink_secondary)
                                                 .on_click(cx.listener(|this, _, win, cx| {
                                                     let raw = this
-                                                        .import_new_schema_input
+                                                        .io.import_new_schema_input
                                                         .read(cx)
                                                         .value()
                                                         .trim()
@@ -2407,7 +2407,7 @@ impl AurryWorkspace {
                                                         this.apply_import_target_schema(
                                                             raw, true, win, cx,
                                                         );
-                                                        this.import_new_schema_input.update(
+                                                        this.io.import_new_schema_input.update(
                                                             cx,
                                                             |s, cx| s.set_value("", win, cx),
                                                         );
@@ -2432,7 +2432,7 @@ impl AurryWorkspace {
                                             .text_color(pal.accent_fg)
                                             .on_click(cx.listener(move |this, _, win, cx| {
                                                 let raw = this
-                                                    .import_new_schema_input
+                                                    .io.import_new_schema_input
                                                     .read(cx)
                                                     .value()
                                                     .trim()
@@ -2444,7 +2444,7 @@ impl AurryWorkspace {
                                                         win,
                                                         cx,
                                                     );
-                                                    this.import_new_schema_input.update(
+                                                    this.io.import_new_schema_input.update(
                                                         cx,
                                                         |s, cx| s.set_value("", win, cx),
                                                     );

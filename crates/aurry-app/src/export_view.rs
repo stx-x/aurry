@@ -34,7 +34,7 @@ impl AurryWorkspace {
             .snapshot
             .folio_cards
             .iter()
-            .filter(|c| self.folio_export_selected.contains(&c.table_ref))
+            .filter(|c| self.io.folio_export_selected.contains(&c.table_ref))
             .map(|c| c.table_ref.clone())
             .collect();
         let sel_cnt = selected_tables.len();
@@ -42,12 +42,12 @@ impl AurryWorkspace {
             .snapshot
             .folio_cards
             .iter()
-            .filter(|c| self.folio_export_selected.contains(&c.table_ref))
+            .filter(|c| self.io.folio_export_selected.contains(&c.table_ref))
             .map(|c| c.row_count)
             .sum();
 
-        let cur_fmt = self.folio_export_format;
-        let excel_per_file = self.folio_export_excel_per_file;
+        let cur_fmt = self.io.folio_export_format;
+        let excel_per_file = self.io.folio_export_excel_per_file;
         let is_workbook = sel_cnt >= 2 && cur_fmt == ExportFormat::Xlsx && !excel_per_file;
 
         let commit_label = if sel_cnt == 0 {
@@ -192,8 +192,8 @@ impl AurryWorkspace {
                                     if selected_tables.is_empty() {
                                         return;
                                     }
-                                    let mask = this.export_mask_secret;
-                                    let fmt = this.folio_export_format;
+                                    let mask = this.io.export_mask_secret;
+                                    let fmt = this.io.folio_export_format;
                                     if selected_tables.len() == 1 {
                                         let tbl = &selected_tables[0];
                                         let sql = format!("SELECT * FROM {}", tbl.qualified_sql());
@@ -206,7 +206,7 @@ impl AurryWorkspace {
                                             cx,
                                         );
                                     } else if fmt == ExportFormat::Xlsx
-                                        && !this.folio_export_excel_per_file
+                                        && !this.io.folio_export_excel_per_file
                                     {
                                         this.pick_and_export_tables_workbook(
                                             selected_tables.clone(),
@@ -255,7 +255,7 @@ impl AurryWorkspace {
         }
 
         let active_card = self
-            .export_inspected_table
+            .io.export_inspected_table
             .as_ref()
             .and_then(|t| self.snapshot.folio_cards.iter().find(|c| &c.table_ref == t))
             .or_else(|| self.snapshot.folio_cards.first())
@@ -266,7 +266,7 @@ impl AurryWorkspace {
             .into_any_element();
 
         let right_pane: AnyElement = if let (Some(card), Some(page)) =
-            (active_card, self.export_inspect_page.clone())
+            (active_card, self.io.export_inspect_page.clone())
         {
             self.render_export_live_sheet_pane(&card, page, pal, ts, cx)
                 .into_any_element()
@@ -323,11 +323,11 @@ impl AurryWorkspace {
         let total_count = all_cards.len();
         let selected_count = all_cards
             .iter()
-            .filter(|c| self.folio_export_selected.contains(&c.table_ref))
+            .filter(|c| self.io.folio_export_selected.contains(&c.table_ref))
             .count();
 
         let search_kw = self
-            .folio_export_search_input
+            .io.folio_export_search_input
             .read(cx)
             .value()
             .trim()
@@ -336,7 +336,7 @@ impl AurryWorkspace {
         let filtered_cards: Arc<Vec<FolioTableCard>> = Arc::new(
             all_cards
                 .iter()
-                .filter(|c| match &self.export_schema_filter {
+                .filter(|c| match &self.io.export_schema_filter {
                     None => true,
                     Some((cat, sc)) => &c.table_ref.catalog == cat && &c.table_ref.schema == sc,
                 })
@@ -352,7 +352,7 @@ impl AurryWorkspace {
         let visible_all_selected = filtered_cnt > 0
             && filtered_cards
                 .iter()
-                .all(|c| self.folio_export_selected.contains(&c.table_ref));
+                .all(|c| self.io.folio_export_selected.contains(&c.table_ref));
         let visible_refs: Vec<TableRef> =
             filtered_cards.iter().map(|c| c.table_ref.clone()).collect();
 
@@ -363,9 +363,9 @@ impl AurryWorkspace {
                 .iter()
                 .any(|s| s.name != "main" || s.is_external);
 
-        let cur_fmt = self.folio_export_format;
-        let excel_per_file = self.folio_export_excel_per_file;
-        let mask_on = self.export_mask_secret;
+        let cur_fmt = self.io.folio_export_format;
+        let excel_per_file = self.io.folio_export_excel_per_file;
+        let mask_on = self.io.export_mask_secret;
         let active_ref_owned = active_ref.cloned();
         let cards_for_vlist = filtered_cards.clone();
 
@@ -443,24 +443,24 @@ impl AurryWorkspace {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if visible_all_selected {
                                             for r in &visible_refs {
-                                                this.folio_export_selected.remove(r);
+                                                this.io.folio_export_selected.remove(r);
                                             }
                                         } else {
                                             for r in &visible_refs {
-                                                this.folio_export_selected.insert(r.clone());
+                                                this.io.folio_export_selected.insert(r.clone());
                                             }
                                         }
                                         cx.notify();
                                     }))
                                     .child(if visible_all_selected {
-                                        if search_kw.is_empty() && self.export_schema_filter.is_none()
+                                        if search_kw.is_empty() && self.io.export_schema_filter.is_none()
                                         {
                                             "清空"
                                         } else {
                                             "取消可见"
                                         }
                                     } else if search_kw.is_empty()
-                                        && self.export_schema_filter.is_none()
+                                        && self.io.export_schema_filter.is_none()
                                     {
                                         "全选"
                                     } else {
@@ -471,7 +471,7 @@ impl AurryWorkspace {
                     // 精工毛玻璃搜索仪（百表/千表秒级过滤）
                     .child(render_precision_search_box(
                         "export-search",
-                        &self.folio_export_search_input,
+                        &self.io.folio_export_search_input,
                         pal.jade_ok,
                         if search_kw.is_empty() {
                             None
@@ -484,7 +484,7 @@ impl AurryWorkspace {
                     ))
                     // 分区过滤胶囊（多分区时展示）
                     .when(show_schema_pills, |el| {
-                        let all_sc = self.export_schema_filter.is_none();
+                        let all_sc = self.io.export_schema_filter.is_none();
                         el.child(
                             div()
                                 .w_full()
@@ -513,8 +513,8 @@ impl AurryWorkspace {
                                         })
                                         .text_size(px(10.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_schema_filter = None;
-                                            this.folio_export_list_scroll_handle
+                                            this.io.export_schema_filter = None;
+                                            this.io.folio_export_list_scroll_handle
                                                 .scroll_to_item(0, ScrollStrategy::Top);
                                             cx.notify();
                                         }))
@@ -524,7 +524,7 @@ impl AurryWorkspace {
                                     |(si, sc)| {
                                         let key = (sc.catalog.clone(), sc.name.clone());
                                         let active =
-                                            self.export_schema_filter.as_ref() == Some(&key);
+                                            self.io.export_schema_filter.as_ref() == Some(&key);
                                         let label = sc.display_name();
                                         div()
                                             .id(("exp-sc-pill", si))
@@ -551,8 +551,8 @@ impl AurryWorkspace {
                                             })
                                             .text_size(px(10.0))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.export_schema_filter = Some(key.clone());
-                                                this.folio_export_list_scroll_handle
+                                                this.io.export_schema_filter = Some(key.clone());
+                                                this.io.folio_export_list_scroll_handle
                                                     .scroll_to_item(0, ScrollStrategy::Top);
                                                 cx.notify();
                                             }))
@@ -599,7 +599,7 @@ impl AurryWorkspace {
                                         let tref_pick = card.table_ref.clone();
                                         let tref_toggle = card.table_ref.clone();
                                         let is_sel =
-                                            this.folio_export_selected.contains(&card.table_ref);
+                                            this.io.folio_export_selected.contains(&card.table_ref);
                                         let is_active =
                                             cur_active.as_ref() == Some(&card.table_ref);
                                         let schema_tag = if card.table_ref.is_external {
@@ -730,17 +730,17 @@ impl AurryWorkspace {
                                                                         move |this, _, _, cx| {
                                                                             cx.stop_propagation();
                                                                             if this
-                                                                                .folio_export_selected
+                                                                                .io.folio_export_selected
                                                                                 .contains(
                                                                                     &tref_toggle,
                                                                                 )
                                                                             {
-                                                                                this.folio_export_selected
+                                                                                this.io.folio_export_selected
                                                                                     .remove(
                                                                                         &tref_toggle,
                                                                                     );
                                                                             } else {
-                                                                                this.folio_export_selected
+                                                                                this.io.folio_export_selected
                                                                                     .insert(
                                                                                         tref_toggle
                                                                                             .clone(),
@@ -861,7 +861,7 @@ impl AurryWorkspace {
                                     .collect()
                             }),
                         )
-                        .track_scroll(&self.folio_export_list_scroll_handle)
+                        .track_scroll(&self.io.folio_export_list_scroll_handle)
                         .size_full()
                         .into_any_element()
                     })
@@ -874,7 +874,7 @@ impl AurryWorkspace {
                                 .bottom(px(4.0))
                                 .w(px(9.0))
                                 .child(
-                                    Scrollbar::vertical(&self.folio_export_list_scroll_handle)
+                                    Scrollbar::vertical(&self.io.folio_export_list_scroll_handle)
                                         .viewport_from_layout()
                                         .mode(ScrollbarMode::Always)
                                         .max_fps(120),
@@ -953,7 +953,7 @@ impl AurryWorkspace {
                                                 .justify_center()
                                                 .text_size(px(11.0))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.folio_export_format = fmt;
+                                                    this.io.folio_export_format = fmt;
                                                     cx.notify();
                                                 }))
                                                 .child(fmt.short_name())
@@ -997,7 +997,7 @@ impl AurryWorkspace {
                                         .justify_center()
                                         .text_size(px(10.5))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.folio_export_excel_per_file = false;
+                                            this.io.folio_export_excel_per_file = false;
                                             cx.notify();
                                         }))
                                         .child("合并工作簿 (多Sheet)"),
@@ -1025,7 +1025,7 @@ impl AurryWorkspace {
                                         .justify_center()
                                         .text_size(px(10.5))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.folio_export_excel_per_file = true;
+                                            this.io.folio_export_excel_per_file = true;
                                             cx.notify();
                                         }))
                                         .child("每表独立文件"),
@@ -1056,7 +1056,7 @@ impl AurryWorkspace {
                             .justify_between()
                             .gap(px(10.0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_mask_secret = !this.export_mask_secret;
+                                this.io.export_mask_secret = !this.io.export_mask_secret;
                                 cx.notify();
                             }))
                             .child(
@@ -1107,16 +1107,16 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mask_on = self.export_mask_secret;
-        let cur_fmt = self.folio_export_format;
-        let excel_per_file = self.folio_export_excel_per_file;
+        let mask_on = self.io.export_mask_secret;
+        let cur_fmt = self.io.folio_export_format;
+        let excel_per_file = self.io.folio_export_excel_per_file;
         let sel_cnt = self
             .snapshot
             .folio_cards
             .iter()
-            .filter(|c| self.folio_export_selected.contains(&c.table_ref))
+            .filter(|c| self.io.folio_export_selected.contains(&c.table_ref))
             .count();
-        let is_selected_for_export = self.folio_export_selected.contains(&card.table_ref);
+        let is_selected_for_export = self.io.folio_export_selected.contains(&card.table_ref);
 
         let cols = page.columns.clone();
         let rows = Arc::new(page.rows.clone());
@@ -1314,11 +1314,11 @@ impl AurryWorkspace {
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                         let delta = ev.delta.pixel_delta(ts.row_height);
                         if delta.x.abs() > px(0.5) {
-                            let cur = this.export_inspect_h_scroll_handle.offset();
-                            let max_x = this.export_inspect_h_scroll_handle.max_offset().x;
+                            let cur = this.io.export_inspect_h_scroll_handle.offset();
+                            let max_x = this.io.export_inspect_h_scroll_handle.max_offset().x;
                             let next_x = (cur.x + delta.x).clamp(-max_x, px(0.0));
                             if (next_x - cur.x).abs() > px(0.1) {
-                                this.export_inspect_h_scroll_handle
+                                this.io.export_inspect_h_scroll_handle
                                     .set_offset(point(next_x, px(0.0)));
                                 cx.notify();
                             }
@@ -1358,7 +1358,7 @@ impl AurryWorkspace {
                                     .min_w_0()
                                     .h_full()
                                     .overflow_x_scroll()
-                                    .track_scroll(&self.export_inspect_h_scroll_handle)
+                                    .track_scroll(&self.io.export_inspect_h_scroll_handle)
                                     .child(
                                         div()
                                             .w(px(cols_total_w))
@@ -1438,7 +1438,7 @@ impl AurryWorkspace {
                                     preview_row_cnt.max(1),
                                     cx.processor(move |this, range: Range<usize>, _win, _cx| {
                                         let scroll_x =
-                                            this.export_inspect_h_scroll_handle.offset().x;
+                                            this.io.export_inspect_h_scroll_handle.offset().x;
                                         if rows_for_list.is_empty() {
                                             return vec![
                                                 div()
@@ -1603,7 +1603,7 @@ impl AurryWorkspace {
                                             .collect()
                                     }),
                                 )
-                                .track_scroll(&self.export_inspect_scroll_handle)
+                                .track_scroll(&self.io.export_inspect_scroll_handle)
                                 .size_full(),
                             ),
                     )
@@ -1630,7 +1630,7 @@ impl AurryWorkspace {
                             .border_l_1()
                             .border_color(pal.hairline)
                             .child(
-                                Scrollbar::vertical(&self.export_inspect_scroll_handle)
+                                Scrollbar::vertical(&self.io.export_inspect_scroll_handle)
                                     .viewport_from_layout()
                                     .mode(ScrollbarMode::Always)
                                     .max_fps(120),
@@ -1648,7 +1648,7 @@ impl AurryWorkspace {
                             .border_t_1()
                             .border_color(pal.hairline)
                             .child(
-                                Scrollbar::horizontal(&self.export_inspect_h_scroll_handle)
+                                Scrollbar::horizontal(&self.io.export_inspect_h_scroll_handle)
                                     .viewport_from_layout()
                                     .mode(ScrollbarMode::Always)
                                     .max_fps(120),

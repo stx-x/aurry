@@ -103,6 +103,7 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         | WorkbenchAction::SetChatFontSize(_)
         | WorkbenchAction::SetAmbientPondEnabled(_)
         | WorkbenchAction::SetReducedMotion(_)
+        | WorkbenchAction::SetUiDensity(_)
         | WorkbenchAction::SetFolioViewMode(_)
         | WorkbenchAction::SetSecurityPosture(_) => KernelEvent::SettingsChanged,
     }
@@ -659,6 +660,14 @@ impl KernelHandle {
         );
         self.emit_event(KernelEvent::ExportCompleted);
         Ok(receipt)
+    }
+
+    /// 离线导出空气锁合规审计报告至桌面（MD / JSON，含实时 SHA-256 链校验结论；供 GPUI 后台线程同步调用）
+    pub fn export_airlock_audit_report_to_desktop_blocking(
+        &self,
+        format: aurry_proto::AuditReportFormat,
+    ) -> Result<aurry_proto::AuditReportReceipt> {
+        self.call_blocking(move |k| k.export_airlock_audit_report_to_desktop(format))?
     }
 
     /// 异步持久化单条沉浸式 Agent 对话（即发即忘，零 UI 阻塞）

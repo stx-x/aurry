@@ -111,7 +111,7 @@ impl AurryWorkspace {
             prompt: Some("选择一个或多个协同数据库（.duckdb / .sqlite）".into()),
         });
         let kernel = self.kernel.clone();
-        self.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.action_slot.replace(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && !paths.is_empty()
             {
@@ -272,7 +272,7 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("正在解析表格文件并做智能体检…", cx);
         let op_id = self.begin_heavy_op("正在解析导入文件…", HeavyOpKind::Write, cx);
         let kernel = self.kernel.clone();
-        let gen_id = self.import_slot.begin().generation;
+        let gen_id = self.tasks.import_slot.begin().generation;
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = kernel
                 .dispatch_and_snapshot(WorkbenchAction::StageImportFiles { paths }, "用户")
@@ -280,10 +280,10 @@ impl AurryWorkspace {
 
             let _ = this.update_in(cx, |this, window, cx| {
                 this.end_heavy_op(op_id, cx);
-                if !this.import_slot.is_current(gen_id) {
+                if !this.tasks.import_slot.is_current(gen_id) {
                     return;
                 }
-                this.import_slot.finish(gen_id);
+                this.tasks.import_slot.finish(gen_id);
                 match res {
                     Ok((snap, _pool)) => {
                         let table_cnt = snap
@@ -304,12 +304,12 @@ impl AurryWorkspace {
                         }
                         this.snapshot = snap;
                         this.db_menu_open = false;
-                        this.export_popover_open = false;
-                        this.folio_export_popover_open = false;
-                        this.import_schema_popover_open = false;
-                        this.agent_floating_bubble_open = false;
-                        this.sheet_search_open = false;
-                        this.column_spotlight_open = false;
+                        this.io.export_popover_open = false;
+                        this.io.folio_export_popover_open = false;
+                        this.io.import_schema_popover_open = false;
+                        this.agent.agent_floating_bubble_open = false;
+                        this.sheet.sheet_search_open = false;
+                        this.sheet.column_spotlight_open = false;
                         this.close_confirm_open = false;
                         this.sync_import_inputs_from_snapshot(window, cx);
                         if locked_cnt > 0 && table_cnt == 0 {
@@ -333,7 +333,7 @@ impl AurryWorkspace {
                 }
             });
         });
-        self.import_slot.attach(gen_id, task);
+        self.tasks.import_slot.attach(gen_id, task);
     }
 
     /// M3：唤起系统原生保存框，通过独立零写锁 `export_conn` 单遍流式导出当前查询/单表结果
@@ -347,8 +347,8 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.export_popover_open = false;
-        self.folio_export_popover_open = false;
+        self.io.export_popover_open = false;
+        self.io.folio_export_popover_open = false;
         let dir = dirs::desktop_dir()
             .or_else(dirs::document_dir)
             .or_else(dirs::home_dir)
@@ -358,7 +358,7 @@ impl AurryWorkspace {
         let kernel = self.kernel.clone();
         let focused_table = self.snapshot.focused_table.clone();
 
-        self.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut target_path))) = rx.await {
                 if target_path.extension().is_none() {
                     target_path.set_extension(format.extension());
@@ -450,7 +450,7 @@ impl AurryWorkspace {
         if tables.is_empty() {
             return;
         }
-        self.folio_export_popover_open = false;
+        self.io.folio_export_popover_open = false;
         let dir = dirs::desktop_dir()
             .or_else(dirs::document_dir)
             .or_else(dirs::home_dir)
@@ -460,7 +460,7 @@ impl AurryWorkspace {
         let kernel = self.kernel.clone();
         let tbl_count = tables.len();
 
-        self.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut target_path))) = rx.await {
                 if target_path.extension().is_none() {
                     target_path.set_extension("xlsx");
@@ -535,7 +535,7 @@ impl AurryWorkspace {
         if tables.is_empty() {
             return;
         }
-        self.folio_export_popover_open = false;
+        self.io.folio_export_popover_open = false;
         let tbl_count = tables.len();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -548,7 +548,7 @@ impl AurryWorkspace {
         });
         let kernel = self.kernel.clone();
 
-        self.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(target_dir) = paths.into_iter().next()
             {

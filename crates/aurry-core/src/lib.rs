@@ -10,11 +10,12 @@ pub mod actor;
 pub use actor::{KernelEvent, KernelHandle};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings,
-    AssetClassificationItem, AttachedDatabaseInfo, ColumnProfile, ExportReceipt, FolioTableCard,
-    ImportConflictPolicy, ImportSession, ImportStorageMode, MutationKind, MutationPreview,
-    PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb, SchemaCompletionItem,
-    SchemaSection, SecurityPosture, SensitivityLevel, SheetPage, SpatialStage, TableRef,
-    TemporalGranularity, VaultPasswordItem, WorkbenchAction, WorkspaceKind, WorkspaceMemoryItem,
+    AssetClassificationItem, AttachedDatabaseInfo, AuditReportFormat, AuditReportReceipt,
+    ColumnProfile, ExportReceipt, FolioTableCard, ImportConflictPolicy, ImportSession,
+    ImportStorageMode, MutationKind, MutationPreview, PersistedAgentSessionRecord, ProceduralSkill,
+    RecentUserDb, SchemaCompletionItem, SchemaSection, SecurityPosture, SensitivityLevel,
+    SheetPage, SpatialStage, TableRef, TemporalGranularity, VaultPasswordItem, WorkbenchAction,
+    WorkspaceKind, WorkspaceMemoryItem,
 };
 use aurry_storage::{
     DiscoveredImportSource, DuckReadConnections, DuckStore, EphemeralSecret, MetaStore,
@@ -2088,6 +2089,10 @@ impl WorkbenchKernel {
                 self.meta.patch_reduced_motion(enabled)?;
                 self.invalidate_meta_settings();
             }
+            WorkbenchAction::SetUiDensity(density) => {
+                self.meta.patch_ui_density(density)?;
+                self.invalidate_meta_settings();
+            }
             WorkbenchAction::SetFolioViewMode(mode) => {
                 self.meta.patch_folio_view_mode(mode)?;
                 self.invalidate_meta_settings();
@@ -2345,6 +2350,55 @@ impl WorkbenchKernel {
         self.meta
             .list_airlock_audit_logs(limit)
             .unwrap_or_else(|_| (Vec::new(), true))
+    }
+
+    /// 离线导出空气锁出境合规审计报告至指定目录（含实时 SHA-256 防篡改链校验结论，零涉密明文）
+    pub fn export_airlock_audit_report_to_dir(
+        &self,
+        target_dir: &Path,
+        format: AuditReportFormat,
+    ) -> Result<AuditReportReceipt> {
+        let settings = self.meta.load_settings()?;
+        let label = match self.duck.kind() {
+            WorkspaceKind::InMemory => "临时内存工作台".to_string(),
+            WorkspaceKind::UserFile(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("本地数据库")
+                .to_string(),
+        };
+        let receipt = self.meta.export_airlock_audit_report(
+            target_dir,
+            &label,
+            settings.security_posture,
+            format,
+        )?;
+        self.log_telemetry(
+            AgentTelemetryKind::SecurityPosture,
+            "用户",
+            &format!(
+                "导出{}（{} 笔记录，链校验：{}）",
+                format.label(),
+                receipt.record_count,
+                if receipt.chain_intact { "完整" } else { "异常" }
+            ),
+            None,
+            None,
+            Some(receipt.record_count as u64),
+            None,
+        );
+        Ok(receipt)
+    }
+
+    /// 离线导出空气锁出境合规审计报告至桌面（坚守仅允许导出至桌面的安全边界）
+    pub fn export_airlock_audit_report_to_desktop(
+        &self,
+        format: AuditReportFormat,
+    ) -> Result<AuditReportReceipt> {
+        let desktop = dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.export_airlock_audit_report_to_dir(&desktop, format)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3963,6 +4017,72 @@ mod tests {
             );
         });
         handle.shutdown_graceful();
+        Ok(())
+    }
+
+    #[test]
+    fn ui_density_and_airlock_audit_report_export_and_tamper_verdict() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta_path = dir.path().join("meta.sqlite");
+        let export_dir = dir.path().join("reports");
+        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+        // 1. 界面密度切换与持久化
+        assert_eq!(kernel.snapshot()?.settings.ui_density, aurry_proto::UiDensity::Comfortable);
+        kernel.dispatch(WorkbenchAction::SetUiDensity(aurry_proto::UiDensity::Compact), "用户")?;
+        assert_eq!(kernel.snapshot()?.settings.ui_density, aurry_proto::UiDensity::Compact);
+
+        // 2. 写入两笔已脱敏出境审计记录并导出 Markdown + JSON 合规报告
+        kernel.record_airlock_audit(
+            "OpenAI",
+            "gpt-5",
+            SecurityPosture::PublicAirlock,
+            "https://api.openai.com/v1/chat/completions",
+            false,
+            None,
+            3,
+            2,
+            "统计 ⟨人名_01⟩ 的汇总",
+        )?;
+        kernel.record_airlock_audit(
+            "DeepSeek",
+            "deepseek-reasoner",
+            SecurityPosture::PublicAirlock,
+            "https://api.deepseek.com/v1/chat/completions",
+            false,
+            None,
+            1,
+            4,
+            "核查 ⟨密数_01⟩ 异常",
+        )?;
+
+        let md_rec = kernel.export_airlock_audit_report_to_dir(&export_dir, AuditReportFormat::Markdown)?;
+        assert_eq!(md_rec.record_count, 2);
+        assert!(md_rec.chain_intact);
+        assert_eq!(md_rec.total_fpe, 4);
+        assert_eq!(md_rec.total_entity, 6);
+        let md_body = std::fs::read_to_string(&md_rec.path)?;
+        assert!(md_body.contains("SHA-256 PASS"));
+        assert!(md_body.contains("⟨人名_01⟩"));
+        assert!(md_body.contains("⟨密数_01⟩"));
+
+        let json_rec = kernel.export_airlock_audit_report_to_dir(&export_dir, AuditReportFormat::Json)?;
+        assert!(json_rec.chain_intact);
+        let json_body = std::fs::read_to_string(&json_rec.path)?;
+        assert!(json_body.contains("\"verdict\": \"PASS\""));
+
+        // 3. 模拟外部篡改磁盘 SQLite 后再次导出，报告必须如实签发 TAMPER_DETECTED
+        let raw_conn = rusqlite::Connection::open(&meta_path)?;
+        raw_conn.execute(
+            "UPDATE airlock_outbound_logs SET masked_payload_preview = 'TAMPERED' WHERE id = 1",
+            [],
+        )?;
+        drop(raw_conn);
+
+        let tamper_rec = kernel.export_airlock_audit_report_to_dir(&export_dir, AuditReportFormat::Json)?;
+        assert!(!tamper_rec.chain_intact);
+        let tamper_body = std::fs::read_to_string(&tamper_rec.path)?;
+        assert!(tamper_body.contains("\"verdict\": \"TAMPER_DETECTED\""));
         Ok(())
     }
 }

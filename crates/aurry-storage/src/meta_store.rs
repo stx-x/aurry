@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
-    AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, FolioViewMode,
-    FontScale, LlmConfig, PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb,
-    SecurityPosture, SensitivityLevel, SkillKind, TableRef, ThemePreference, VaultPasswordItem,
-    WorkspaceMemoryItem,
+    AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, AuditReportFormat,
+    AuditReportReceipt, FolioViewMode, FontScale, LlmConfig, PersistedAgentSessionRecord,
+    ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel, SkillKind, TableRef,
+    ThemePreference, UiDensity, VaultPasswordItem, WorkspaceMemoryItem,
 };
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -284,6 +284,13 @@ impl MetaStore {
     pub fn patch_reduced_motion(&self, enabled: bool) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
         s.reduced_motion = enabled;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_ui_density(&self, density: UiDensity) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.ui_density = density;
         self.save_settings(&s)?;
         Ok(s)
     }
@@ -1176,6 +1183,134 @@ impl MetaStore {
     pub fn clear_airlock_audit_logs(&self) -> Result<()> {
         self.conn.execute("DELETE FROM airlock_outbound_logs", [])?;
         Ok(())
+    }
+
+    /// 离线导出空气锁出境合规审计报告（仅包含已脱敏的网卡出境留痕与实时 SHA-256 哈希链核验结论，零明文落盘）
+    pub fn export_airlock_audit_report(
+        &self,
+        target_dir: &Path,
+        workspace_label: &str,
+        posture: SecurityPosture,
+        format: AuditReportFormat,
+    ) -> Result<AuditReportReceipt> {
+        let (mut records, chain_intact) = self.list_airlock_audit_logs(2_000)?;
+        // list_airlock_audit_logs 按最新在前返回；合规报告按时间正序排列便于自 GENESIS 逐笔核对
+        records.reverse();
+
+        let total_fpe: usize = records.iter().map(|r| r.fpe_count).sum();
+        let total_entity: usize = records.iter().map(|r| r.entity_count).sum();
+        let blocked_count: usize = records.iter().filter(|r| r.blocked).count();
+        let head_hash = records
+            .first()
+            .map(|r| r.entry_hash.clone())
+            .unwrap_or_else(|| "GENESIS".to_string());
+        let tail_hash = records
+            .last()
+            .map(|r| r.entry_hash.clone())
+            .unwrap_or_else(|| "GENESIS".to_string());
+
+        std::fs::create_dir_all(target_dir)
+            .with_context(|| format!("创建审计报告目录失败：{}", target_dir.display()))?;
+        let now = Local::now();
+        let ts_slug = now.format("%Y%m%d_%H%M%S");
+        let file_name = format!(
+            "Aurry_空气锁合规审计报告_{}.{}",
+            ts_slug,
+            format.extension()
+        );
+        let target_path = target_dir.join(file_name);
+
+        let content = match format {
+            AuditReportFormat::Markdown => {
+                let mut md = String::with_capacity(4096);
+                let verdict = if chain_intact {
+                    "完整无篡改 (SHA-256 PASS)"
+                } else {
+                    "警告：检测到链断裂或外部篡改 (TAMPER_DETECTED)"
+                };
+                md.push_str("# Aurry 空气锁出境合规审计报告\n\n");
+                md.push_str(&format!("- **生成时间**：{}\n", now.format("%Y-%m-%d %H:%M:%S %:z")));
+                md.push_str(&format!("- **当前工作区**：{}\n", workspace_label));
+                md.push_str(&format!("- **当前安全态势**：{}\n", posture.badge_label()));
+                md.push_str(&format!("- **哈希链实时核验**：{}\n", verdict));
+                md.push_str(&format!(
+                    "- **出境留痕统计**：共 {} 笔（阻断 {} 笔 · FF1 保格式置换 {} 处 · 实体代号置换 {} 处）\n",
+                    records.len(),
+                    blocked_count,
+                    total_fpe,
+                    total_entity
+                ));
+                md.push_str(&format!("- **起始摘要 (Head)**：`{}`\n", head_hash));
+                md.push_str(&format!("- **末端摘要 (Tail)**：`{}`\n", tail_hash));
+                md.push_str("- **声明**：本报告仅记录出境脱敏后的实际网络载荷摘要与链式哈希，不包含任何涉密原始明文。\n\n");
+
+                if records.is_empty() {
+                    md.push_str("_当前审计库尚无出境网络记录。_\n");
+                } else {
+                    md.push_str("## 出境明细（按时间正序）\n\n");
+                    md.push_str("| # | 时间 | 态势 | 状态 | 供应商 / 模型 | FF1 | 代号 | 链式 SHA-256（前 16 位） | 脱敏出境摘要 |\n");
+                    md.push_str("| ---: | --- | --- | --- | --- | ---: | ---: | --- | --- |\n");
+                    for r in &records {
+                        let dt = DateTime::<Utc>::from_timestamp(r.ts, 0)
+                            .map(|u| u.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                            .unwrap_or_else(|| r.ts.to_string());
+                        let status = if r.blocked { "已阻断" } else { "已放行(脱敏)" };
+                        let short_hash: String = r.entry_hash.chars().take(16).collect();
+                        let preview_clean = r
+                            .masked_payload_preview
+                            .replace(['\r', '\n'], " ")
+                            .replace('|', "\\|");
+                        let preview_clip: String = preview_clean.chars().take(90).collect();
+                        md.push_str(&format!(
+                            "| {} | {} | {} | {} | {} / {} | {} | {} | `{}` | {} |\n",
+                            r.id,
+                            dt,
+                            r.posture.badge_label(),
+                            status,
+                            r.provider.replace('|', "\\|"),
+                            r.model.replace('|', "\\|"),
+                            r.fpe_count,
+                            r.entity_count,
+                            short_hash,
+                            preview_clip,
+                        ));
+                    }
+                }
+                md
+            }
+            AuditReportFormat::Json => {
+                let payload = serde_json::json!({
+                    "schema": "aurry.airlock.audit_report.v1",
+                    "generated_at": now.to_rfc3339(),
+                    "workspace": workspace_label,
+                    "current_posture": posture,
+                    "chain_intact": chain_intact,
+                    "verdict": if chain_intact { "PASS" } else { "TAMPER_DETECTED" },
+                    "summary": {
+                        "record_count": records.len(),
+                        "blocked_count": blocked_count,
+                        "total_fpe_masked": total_fpe,
+                        "total_entity_masked": total_entity,
+                        "head_hash": head_hash,
+                        "tail_hash": tail_hash,
+                    },
+                    "records": records,
+                });
+                serde_json::to_string_pretty(&payload)?
+            }
+        };
+
+        std::fs::write(&target_path, content)
+            .with_context(|| format!("写入合规审计报告失败：{}", target_path.display()))?;
+
+        Ok(AuditReportReceipt {
+            path: target_path,
+            format,
+            record_count: records.len(),
+            chain_intact,
+            total_fpe,
+            total_entity,
+        })
     }
 
     // ===== Phase 3：多 `.duckdb` 协同工作区挂载关系持久化 =====

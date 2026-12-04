@@ -1290,6 +1290,64 @@ pub struct ContextualChip {
     pub local_fast_path: bool,
 }
 
+/// 界面信息密度偏好（紧凑模式适合审计/财务大表高频浏览，舒适模式留白更从容）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+impl UiDensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "紧凑",
+            Self::Comfortable => "舒适",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Compact => "压缩表行高约 22%，同屏展示更多记录",
+            Self::Comfortable => "标准呼吸行高与留白，适合长时间阅览",
+        }
+    }
+}
+
+/// 空气锁出境合规审计报告导出格式（离线导出至桌面，含实时 SHA-256 哈希链校验结论）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditReportFormat {
+    Markdown,
+    Json,
+}
+
+impl AuditReportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown 合规报告",
+            Self::Json => "JSON 结构化凭证",
+        }
+    }
+}
+
+/// 空气锁合规审计报告导出回执
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditReportReceipt {
+    pub path: PathBuf,
+    pub format: AuditReportFormat,
+    pub record_count: usize,
+    pub chain_intact: bool,
+    pub total_fpe: usize,
+    pub total_entity: usize,
+}
+
 /// 应用偏好设置快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1308,6 +1366,9 @@ pub struct AppSettings {
     /// 减弱动态效果（关闭背景池塘帧循环与浮层/首行弹性过渡，适合长时间分析或远程桌面）
     #[serde(default)]
     pub reduced_motion: bool,
+    /// 界面信息密度（紧凑 / 舒适）
+    #[serde(default)]
+    pub ui_density: UiDensity,
     #[serde(default)]
     pub folio_view_mode: FolioViewMode,
     pub security_posture: SecurityPosture,
@@ -1330,6 +1391,7 @@ impl Default for AppSettings {
             chat_font_size: default_chat_font_size(),
             ambient_pond_enabled: default_ambient_pond(),
             reduced_motion: false,
+            ui_density: UiDensity::Comfortable,
             folio_view_mode: FolioViewMode::MatrixCard,
             security_posture: SecurityPosture::PublicAirlock,
             last_user_db: None,
@@ -1758,6 +1820,7 @@ pub enum WorkbenchAction {
     SetChatFontSize(f32),
     SetAmbientPondEnabled(bool),
     SetReducedMotion(bool),
+    SetUiDensity(UiDensity),
     SetFolioViewMode(FolioViewMode),
     SetSecurityPosture(SecurityPosture),
 }

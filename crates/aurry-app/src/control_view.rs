@@ -1,4 +1,6 @@
-use aurry_proto::{FolioViewMode, SecurityPosture, SpatialStage, ThemePreference, WorkbenchAction};
+use aurry_proto::{
+    FolioViewMode, SecurityPosture, SpatialStage, ThemePreference, UiDensity, WorkbenchAction,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
@@ -78,7 +80,7 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.font_picker_open = false;
+                                this.control.font_picker_open = false;
                                 this.apply_action(
                                     WorkbenchAction::SwitchStage(return_target.clone()),
                                     "用户",
@@ -113,7 +115,7 @@ impl AurryWorkspace {
                             .text_size(ts.caption)
                             .text_color(pal.ink_muted)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.font_picker_open = false;
+                                this.control.font_picker_open = false;
                                 this.apply_action(
                                     WorkbenchAction::SwitchStage(SpatialStage::Folio),
                                     "用户",
@@ -150,7 +152,7 @@ impl AurryWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_sec = self.control_section;
+        let active_sec = self.control.control_section;
         let pond_on = self.snapshot.settings.ambient_pond_enabled;
 
         div()
@@ -429,8 +431,8 @@ impl AurryWorkspace {
                                     pal.ink_muted
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.control_section = sec;
-                                    this.font_picker_open = false;
+                                    this.control.control_section = sec;
+                                    this.control.font_picker_open = false;
                                     if sec == ControlSection::Security {
                                         this.refresh_asset_radar(cx);
                                     }
@@ -464,6 +466,7 @@ impl AurryWorkspace {
         let cur_view = settings.folio_view_mode;
         let pond_on = settings.ambient_pond_enabled;
         let reduced_motion = settings.reduced_motion;
+        let cur_density = settings.ui_density;
         let ui_sz = settings.ui_font_size;
         let chat_sz = settings.chat_font_size;
         let ed_sz = settings.editor_font_size;
@@ -472,12 +475,12 @@ impl AurryWorkspace {
 
         let all_fonts = local_font_families();
         let font_query = self
-            .font_search_input
+            .control.font_search_input
             .read(cx)
             .value()
             .trim()
             .to_ascii_lowercase();
-        let filtered_fonts: Vec<String> = if self.font_picker_open {
+        let filtered_fonts: Vec<String> = if self.control.font_picker_open {
             all_fonts
                 .iter()
                 .filter(|f| font_query.is_empty() || f.to_ascii_lowercase().contains(&font_query))
@@ -584,7 +587,7 @@ impl AurryWorkspace {
                                                         .text_color(pal.ink_muted)
                                                         .hover(|s| s.text_color(pal.accent))
                                                         .on_click(cx.listener(|this, _, win, cx| {
-                                                            this.ui_font_slider.update(
+                                                            this.control.ui_font_slider.update(
                                                                 cx,
                                                                 |s, cx| s.set_value(13.0, win, cx),
                                                             );
@@ -630,7 +633,7 @@ impl AurryWorkspace {
                                             .text_color(pal.ink_faint)
                                             .child("11"),
                                     )
-                                    .child(div().flex_1().child(Slider::new(&self.ui_font_slider)))
+                                    .child(div().flex_1().child(Slider::new(&self.control.ui_font_slider)))
                                     .child(
                                         div()
                                             .font_features(tabular_nums())
@@ -687,7 +690,7 @@ impl AurryWorkspace {
                                                         .text_color(pal.ink_muted)
                                                         .hover(|s| s.text_color(pal.pulse))
                                                         .on_click(cx.listener(|this, _, win, cx| {
-                                                            this.chat_font_slider.update(
+                                                            this.control.chat_font_slider.update(
                                                                 cx,
                                                                 |s, cx| s.set_value(14.5, win, cx),
                                                             );
@@ -733,7 +736,7 @@ impl AurryWorkspace {
                                             .text_color(pal.ink_faint)
                                             .child("12"),
                                     )
-                                    .child(div().flex_1().child(Slider::new(&self.chat_font_slider)))
+                                    .child(div().flex_1().child(Slider::new(&self.control.chat_font_slider)))
                                     .child(
                                         div()
                                             .font_features(tabular_nums())
@@ -918,6 +921,49 @@ impl AurryWorkspace {
                                     ),
                             )
                             .child(Self::render_micro_switch(reduced_motion, pal.accent, pal)),
+                    )
+                    .child(crate::ds::ui::hairline_divider(pal))
+                    .child(
+                        div()
+                            .px(px(24.0))
+                            .py(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .child(div().text_size(ts.body).font_weight(FontWeight::MEDIUM).text_color(pal.ink_primary).child("表格与界面信息密度"))
+                                    .child(div().text_size(ts.micro).text_color(pal.ink_muted).child(cur_density.subtitle())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children([UiDensity::Compact, UiDensity::Comfortable].into_iter().map(|d| {
+                                        let active = cur_density == d;
+                                        div()
+                                            .id(SharedString::from(format!("pref-density-{:?}", d)))
+                                            .cursor_pointer()
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded_full()
+                                            .bg(if active { pal.accent_soft } else { pal.glass_pill })
+                                            .border_1()
+                                            .border_color(if active { pal.accent_border } else { pal.glass_border })
+                                            .text_size(ts.micro)
+                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .text_color(if active { pal.accent } else { pal.ink_secondary })
+                                            .on_click(cx.listener(move |this, _, win, cx| {
+                                                this.apply_action(WorkbenchAction::SetUiDensity(d), "用户", win, cx);
+                                            }))
+                                            .child(d.label())
+                                    })),
+                            ),
                     ),
             )
             // ── 玻璃舱 2：SQL 代码工坊排版 ───────────────────────────────────────
@@ -974,7 +1020,7 @@ impl AurryWorkspace {
                                             .rounded(px(9.5))
                                             .bg(pal.glass_pill)
                                             .border_1()
-                                            .border_color(if self.font_picker_open {
+                                            .border_color(if self.control.font_picker_open {
                                                 pal.accent
                                             } else {
                                                 pal.glass_border
@@ -984,9 +1030,9 @@ impl AurryWorkspace {
                                             .items_center()
                                             .gap(px(8.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
-                                                this.font_picker_open = !this.font_picker_open;
-                                                if this.font_picker_open {
-                                                    this.font_search_input
+                                                this.control.font_picker_open = !this.control.font_picker_open;
+                                                if this.control.font_picker_open {
+                                                    this.control.font_search_input
                                                         .update(cx, |s, cx| s.focus(win, cx));
                                                 }
                                                 cx.notify();
@@ -1000,7 +1046,7 @@ impl AurryWorkspace {
                                                     .child(ed_font_display.clone()),
                                             )
                                             .child(vec_icon(
-                                                if self.font_picker_open {
+                                                if self.control.font_picker_open {
                                                     IconName::ChevronUp
                                                 } else {
                                                     IconName::ChevronDown
@@ -1010,7 +1056,7 @@ impl AurryWorkspace {
                                             )),
                                     ),
                             )
-                            .when(self.font_picker_open, |el| {
+                            .when(self.control.font_picker_open, |el| {
                                 let active_name = ed_font_display.clone();
                                 let filtered_n = filtered_fonts.len();
                                 el.child(
@@ -1026,7 +1072,7 @@ impl AurryWorkspace {
                                         .gap(px(9.0))
                                         .child(render_precision_search_box(
                                             "font-search",
-                                            &self.font_search_input,
+                                            &self.control.font_search_input,
                                             pal.accent,
                                             if font_query.is_empty() {
                                                 None
@@ -1065,7 +1111,7 @@ impl AurryWorkspace {
                                                             .justify_between()
                                                             .on_click(cx.listener(
                                                                 move |this, _, win, cx| {
-                                                                    this.font_picker_open = false;
+                                                                    this.control.font_picker_open = false;
                                                                     this.apply_action(
                                                                         WorkbenchAction::SetEditorFontFamily(
                                                                             pick_name.clone(),
@@ -1174,7 +1220,7 @@ impl AurryWorkspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .child(Slider::new(&self.editor_font_slider)),
+                                            .child(Slider::new(&self.control.editor_font_slider)),
                                     )
                                     .child(
                                         div()

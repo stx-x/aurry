@@ -33,8 +33,8 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if let Some(ref loading_name) = self.profile_loading_col
-            && self.column_profile.as_ref().map(|p| p.column_name.as_str())
+        if let Some(ref loading_name) = self.sheet.profile_loading_col
+            && self.sheet.column_profile.as_ref().map(|p| p.column_name.as_str())
                 != Some(loading_name.as_str())
         {
             return div()
@@ -57,7 +57,7 @@ impl AurryWorkspace {
                 .into_any_element();
         }
 
-        let Some(profile) = self.column_profile.clone() else {
+        let Some(profile) = self.sheet.column_profile.clone() else {
             return div().size_full().into_any_element();
         };
 
@@ -171,8 +171,8 @@ impl AurryWorkspace {
                                     .rounded(px(5.0))
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.column_profile = None;
-                                        this.profile_loading_col = None;
+                                        this.sheet.column_profile = None;
+                                        this.sheet.profile_loading_col = None;
                                         cx.notify();
                                     }))
                                     .child(vec_icon(IconName::X, 13.0, pal.ink_muted)),

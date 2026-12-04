@@ -2,15 +2,13 @@ use std::time::Duration;
 
 use aurry_proto::{
     AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, InlineTweakSpan,
-    LlmProviderPreset, ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel,
-    WorkbenchAction, format_token_count_short,
+    ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel, WorkbenchAction,
+    format_token_count_short,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -196,422 +194,12 @@ pub(crate) struct AgentTurnRecord {
     pub(crate) pending_l2: Option<(String, String, u64)>,
     pub(crate) pending_decision: Option<PendingUserDecision>,
     pub(crate) airlock_badge: Option<(usize, usize, SecurityPosture)>,
+    pub(crate) current_phase: aurry_agent::HarnessPhase,
 }
 
-/// 标准化流式/成品 Markdown 文本：
-/// 1. 统一换行符与清理异常零宽控制符，防止中文标点与标题折行异常
-/// 2. 流式输出遇到尚未闭合的代码围栏（奇数个 ``` 行）时自动补全临时闭环，杜绝流式渲染错乱
-pub(crate) fn normalize_markdown_for_display(raw: &str, is_streaming: bool) -> String {
-    let mut cleaned = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if cleaned.contains('\u{200B}') || cleaned.contains('\u{FEFF}') {
-        cleaned = cleaned.replace(['\u{200B}', '\u{FEFF}'], "");
-    }
-    if is_streaming {
-        let fence_count = cleaned
-            .lines()
-            .filter(|line| line.trim_start().starts_with("```"))
-            .count();
-        if fence_count % 2 == 1 {
-            if !cleaned.ends_with('\n') {
-                cleaned.push('\n');
-            }
-            cleaned.push_str("```");
-        }
-    }
-    cleaned
-}
-
-/// 构建博物馆级编辑感 GFM Markdown 排版样式（双主题原生代码高亮 + 独立对话字号 + 自适应横向滚动表格）
-pub(crate) fn build_editorial_markdown_style(
-    chat_px: f32,
-    pal: InkPalette,
-    code_font: SharedString,
-) -> TextViewStyle {
-    let base_px = chat_px.clamp(12.0, 20.0);
-    let code_px = (base_px - 1.5).clamp(11.0, 17.5);
-
-    let mut code_block = StyleRefinement::default()
-        .bg(pal.glass_panel_soft)
-        .border_1()
-        .border_color(pal.glass_border)
-        .rounded(px(11.0))
-        .px(px(14.0))
-        .py(px(12.0))
-        .font_family(code_font.clone())
-        .text_size(px(code_px))
-        .line_height(relative(1.62));
-    code_block.overflow.x = Some(Overflow::Scroll);
-
-    let mut table = StyleRefinement::default()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(pal.glass_border)
-        .bg(pal.glass_panel_soft);
-    table.overflow.x = Some(Overflow::Scroll);
-
-    let table_head = StyleRefinement::default()
-        .bg(pal.surface_subtle)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(pal.ink_primary);
-
-    let table_cell = StyleRefinement::default()
-        .px(px(11.0))
-        .py(px(6.5))
-        .text_size(px((base_px - 1.0).max(11.5)));
-
-    let inline_code = HighlightStyle {
-        color: Some(pal.code_inline()),
-        background_color: Some(pal.accent_soft),
-        ..Default::default()
-    };
-
-    let mut style = TextViewStyle::default()
-        .paragraph_gap(rems(0.76))
-        .heading_font_size(move |level, _base| {
-            let mult = match level {
-                1 => 1.42,
-                2 => 1.24,
-                3 => 1.12,
-                4 => 1.04,
-                _ => 1.0,
-            };
-            px((base_px * mult).round())
-        })
-        .code_block(code_block)
-        .inline_code(inline_code)
-        .table(table)
-        .table_head(table_head)
-        .table_cell(table_cell);
-
-    style.heading_base_font_size = px(base_px);
-    style.is_dark = pal.is_dark;
-    style.highlight_theme = if pal.is_dark {
-        HighlightTheme::default_dark()
-    } else {
-        HighlightTheme::default_light()
-    };
-    style
-}
-
-/// 构建具备顶级质感、全选复制、代码块一键复制与表格 TSV 一键复制的富文本 Markdown 视图
-pub(crate) fn render_editorial_markdown(
-    id: impl Into<ElementId>,
-    raw_md: &str,
-    is_streaming: bool,
-    chat_px: f32,
-    pal: InkPalette,
-    code_font: SharedString,
-    workspace_entity: Entity<AurryWorkspace>,
-) -> impl IntoElement {
-    let base_px = chat_px.clamp(12.0, 20.0);
-    let md_clean = normalize_markdown_for_display(raw_md, is_streaming);
-    let tv_style = build_editorial_markdown_style(base_px, pal, code_font.clone());
-
-    let inline_code_ref = StyleRefinement::default()
-        .font_family(code_font)
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(5.0))
-        .bg(pal.accent_soft)
-        .border_1()
-        .border_color(pal.accent_border.opacity(0.45));
-
-    let blockquote_ref = StyleRefinement::default()
-        .pl(px(14.0))
-        .pr(px(12.0))
-        .py(px(8.0))
-        .rounded_r(px(9.0))
-        .bg(pal.glass_panel_soft)
-        .border_l_3()
-        .border_color(pal.pulse.opacity(0.68))
-        .text_color(pal.ink_secondary);
-
-    let list_ref = StyleRefinement::default().text_color(pal.accent);
-
-    let ws_code = workspace_entity.clone();
-    let ws_tbl = workspace_entity;
-
-    div()
-        .w_full()
-        .text_size(px(base_px))
-        .line_height(relative(1.74))
-        .text_color(pal.ink_primary)
-        .child(
-            TextView::markdown(id, md_clean)
-                .style(tv_style)
-                .inline_code_style(inline_code_ref)
-                .blockquote_style(blockquote_ref)
-                .list_style(list_ref)
-                .selectable(true)
-                .stream_fade(false)
-                .code_block_actions(move |block, _window, _cx| {
-                    let lang_raw = block.lang().map(|s| s.to_string()).unwrap_or_default();
-                    let lang_label = if lang_raw.trim().is_empty() {
-                        "CODE".to_string()
-                    } else {
-                        lang_raw.trim().to_ascii_uppercase()
-                    };
-                    let is_sql = matches!(
-                        lang_raw.trim().to_ascii_lowercase().as_str(),
-                        "sql" | "duckdb" | "sqlite" | "postgresql" | "postgres"
-                    );
-                    let is_py = matches!(
-                        lang_raw.trim().to_ascii_lowercase().as_str(),
-                        "python" | "py" | "python3"
-                    );
-                    let code_for_copy = block.code().to_string();
-                    let code_for_sql = code_for_copy.clone();
-                    let code_for_py = code_for_copy.clone();
-                    let ws_copy = ws_code.clone();
-                    let ws_run = ws_code.clone();
-                    let ws_run_py = ws_code.clone();
-
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .px(px(6.5))
-                                .py(px(1.5))
-                                .rounded_full()
-                                .bg(pal.glass_pill)
-                                .border_1()
-                                .border_color(pal.glass_border)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.5))
-                                .text_color(pal.ink_faint)
-                                .child(lang_label),
-                        )
-                        .when(is_sql, |row| {
-                            row.child(
-                                div()
-                                    .id("md-code-load-sql")
-                                    .cursor_pointer()
-                                    .px(px(7.5))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(pal.accent_soft)
-                                    .border_1()
-                                    .border_color(pal.accent_border)
-                                    .hover(|s| s.opacity(0.88))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent)
-                                    .on_click(move |_, win, cx| {
-                                        let sql = code_for_sql.clone();
-                                        ws_run.update(cx, |this, cx| {
-                                            this.load_sql_into_editor_and_open(sql, win, cx);
-                                        });
-                                    })
-                                    .child(vec_icon(IconName::Play, 9.5, pal.accent))
-                                    .child("载入 SQL"),
-                            )
-                        })
-                        .when(is_py, |row| {
-                            row.child(
-                                div()
-                                    .id("md-code-load-py")
-                                    .cursor_pointer()
-                                    .px(px(7.5))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(pal.pulse_soft)
-                                    .border_1()
-                                    .border_color(pal.pulse.opacity(0.6))
-                                    .hover(|s| s.opacity(0.88))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.pulse)
-                                    .on_click(move |_, win, cx| {
-                                        let py = code_for_py.clone();
-                                        ws_run_py.update(cx, |this, cx| {
-                                            this.load_python_into_editor_and_open(py, win, cx);
-                                        });
-                                    })
-                                    .child(vec_icon(IconName::Play, 9.5, pal.pulse))
-                                    .child("载入 Python"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("md-code-copy")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(pal.glass_pill)
-                                .border_1()
-                                .border_color(pal.glass_border)
-                                .hover(|s| {
-                                    s.border_color(pal.accent_border)
-                                        .text_color(pal.ink_primary)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.ink_secondary)
-                                .on_click(move |_, _win, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code_for_copy.clone(),
-                                    ));
-                                    ws_copy.update(cx, |this, cx| {
-                                        this.show_ephemeral_toast("已复制代码块", cx);
-                                    });
-                                })
-                                .child(vec_icon(IconName::Copy, 10.0, pal.ink_muted))
-                                .child("复制代码"),
-                        )
-                })
-                .table_actions(move |tbl, _window, _cx| {
-                    let tsv = format_table_tsv(&tbl.headers, &tbl.rows);
-                    let ws_copy = ws_tbl.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("md-table-copy-tsv")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(pal.glass_pill)
-                                .border_1()
-                                .border_color(pal.glass_border)
-                                .hover(|s| {
-                                    s.border_color(pal.accent_border)
-                                        .text_color(pal.ink_primary)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.ink_secondary)
-                                .on_click(move |_, _win, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(tsv.clone()));
-                                    ws_copy.update(cx, |this, cx| {
-                                        this.show_ephemeral_toast("已复制表格 (可直接粘贴至 Excel)", cx);
-                                    });
-                                })
-                                .child(vec_icon(IconName::Copy, 10.0, pal.ink_muted))
-                                .child("复制表格"),
-                        )
-                }),
-        )
-}
-
-pub(crate) fn format_table_tsv(headers: &[String], rows: &[Vec<String>]) -> String {
-    let mut out = String::new();
-    if !headers.is_empty() {
-        out.push_str(&headers.join("\t"));
-        out.push('\n');
-    }
-    for row in rows {
-        out.push_str(&row.join("\t"));
-        out.push('\n');
-    }
-    out
-}
-
-/// 将某轮所有工具执行步骤拼接为完整可复刻脚本（按步骤编号有序输出 SQL / Python / 参数）
-pub(crate) fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
-    let mut out = format!("-- Aurry 星轨复刻脚本 · 对话 #{:02}\n-- 提问：{}\n\n", turn.id, turn.prompt.replace('\n', " "));
-    if turn.execution_steps.is_empty() {
-        if let Some(ref art) = turn.artifact {
-            match art {
-                AgentArtifact::SqlResult { sql, .. } => {
-                    out.push_str("-- SQL 产物\n");
-                    out.push_str(sql.trim());
-                    out.push_str(";\n");
-                }
-                AgentArtifact::PythonCleanResult {
-                    table_name, script, ..
-                } => {
-                    out.push_str(&format!("# Python 清洗脚本 -> {}\n", table_name));
-                    out.push_str(script.trim());
-                    out.push('\n');
-                }
-                AgentArtifact::PythonWorkbenchResult {
-                    title,
-                    script,
-                    action_summaries,
-                    ..
-                } => {
-                    out.push_str(&format!("# Python Workbench 剧本 · {}\n", title));
-                    if !action_summaries.is_empty() {
-                        out.push_str(&format!("# 执行动作：{}\n", action_summaries.join("；")));
-                    }
-                    out.push_str(script.trim());
-                    out.push('\n');
-                }
-            }
-        }
-        return out;
-    }
-
-    for step in &turn.execution_steps {
-        let elapsed_str = step
-            .elapsed_ms
-            .map(|ms| format!(" ({}ms)", ms))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "-- ══════════════════════════════════════════════\n-- 步骤 {} · {} [{}]{}\n-- 说明：{}\n",
-            step.step_no,
-            step.label,
-            step.tool_name,
-            elapsed_str,
-            step.detail.replace('\n', " ")
-        ));
-        if let Some(ref art) = step.artifact {
-            match art {
-                AgentArtifact::SqlResult { sql, .. } => {
-                    out.push_str(sql.trim());
-                    if !sql.trim().ends_with(';') {
-                        out.push(';');
-                    }
-                    out.push_str("\n\n");
-                }
-                AgentArtifact::PythonCleanResult {
-                    table_name, script, ..
-                } => {
-                    out.push_str(&format!("# 目标产物表：{}\n{}\n\n", table_name, script.trim()));
-                }
-                AgentArtifact::PythonWorkbenchResult {
-                    title,
-                    script,
-                    action_summaries,
-                    ..
-                } => {
-                    out.push_str(&format!("# Python 剧本：{}\n", title));
-                    if !action_summaries.is_empty() {
-                        out.push_str(&format!("# 桥接轨迹：{}\n", action_summaries.join("；")));
-                    }
-                    out.push_str(script.trim());
-                    out.push_str("\n\n");
-                }
-            }
-        } else if let Some(ref code) = step.input_code {
-            out.push_str(code.trim());
-            out.push_str("\n\n");
-        } else {
-            out.push('\n');
-        }
-    }
-    out
-}
+pub(crate) use crate::agent_markdown::{
+    build_turn_repro_script, format_table_tsv, render_editorial_markdown,
+};
 
 /// 轻量悬浮多会话星轨线程记录（按需呼出切换，跨关闭/重启完整保留多轮大脑状态、图表产物与所属工作区标签）
 #[derive(Clone)]
@@ -626,7 +214,7 @@ pub(crate) struct AgentSessionRecord {
     pub(crate) session_state: std::sync::Arc<parking_lot::Mutex<aurry_agent::AgentSessionState>>,
 }
 
-fn reasoning_effort_color(effort: ReasoningEffort, pal: InkPalette) -> Hsla {
+pub(crate) fn reasoning_effort_color(effort: ReasoningEffort, pal: InkPalette) -> Hsla {
     match effort {
         ReasoningEffort::Off => pal.ink_muted,
         ReasoningEffort::Low => pal.accent,
@@ -655,12 +243,12 @@ impl AurryWorkspace {
         let effort_col = reasoning_effort_color(effort, pal);
         let ctx_tag = format_token_count_short(llm_cfg.effective_context_window());
         let model_badge = format!("{} · {} · {}", llm_cfg.active_display_name(), llm_cfg.model, ctx_tag);
-        let is_streaming = self.agent_streaming_cancel.is_some();
-        let right_open = self.agent_right_pane_open;
-        let sess_open = self.agent_session_menu_open;
-        let total_sessions = self.agent_sessions.len() + if self.agent_turns.is_empty() { 0 } else { 1 };
+        let is_streaming = self.agent.agent_streaming_cancel.is_some();
+        let right_open = self.agent.agent_right_pane_open;
+        let sess_open = self.agent.agent_session_menu_open;
+        let total_sessions = self.agent.agent_sessions.len() + if self.agent.agent_turns.is_empty() { 0 } else { 1 };
         let current_session_label = self
-            .agent_turns
+            .agent.agent_turns
             .first()
             .map(|t| {
                 let s: String = t.prompt.chars().take(14).collect();
@@ -704,7 +292,7 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.agent_session_menu_open = false;
+                                this.agent.agent_session_menu_open = false;
                                 this.apply_action(
                                     WorkbenchAction::SwitchStage(return_target.clone()),
                                     "用户",
@@ -752,7 +340,7 @@ impl AurryWorkspace {
                                 Tooltip::new("切换或管理本次工作台的多条星轨会话").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent_session_menu_open = !this.agent_session_menu_open;
+                                this.agent.agent_session_menu_open = !this.agent.agent_session_menu_open;
                                 cx.notify();
                             }))
                             .child(div().size(px(5.0)).rounded_full().bg(pal.pulse))
@@ -892,8 +480,8 @@ impl AurryWorkspace {
                                 Tooltip::new("快捷切换大模型引擎 / 探测模型清单").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent_model_menu_open = !this.agent_model_menu_open;
-                                this.agent_session_menu_open = false;
+                                this.agent.agent_model_menu_open = !this.agent.agent_model_menu_open;
+                                this.agent.agent_session_menu_open = false;
                                 cx.notify();
                             }))
                             .child(
@@ -935,7 +523,7 @@ impl AurryWorkspace {
                                     .tooltip(|window, cx| Tooltip::new("减小对话与 Markdown 字号").build(window, cx))
                                     .on_click(cx.listener(move |this, _, win, cx| {
                                         let next = (this.snapshot.settings.chat_font_size - 0.5).clamp(12.0, 20.0);
-                                        this.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
                                         this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
                                     }))
                                     .child("A-"),
@@ -965,7 +553,7 @@ impl AurryWorkspace {
                                     .tooltip(|window, cx| Tooltip::new("增大对话与 Markdown 字号").build(window, cx))
                                     .on_click(cx.listener(move |this, _, win, cx| {
                                         let next = (this.snapshot.settings.chat_font_size + 0.5).clamp(12.0, 20.0);
-                                        this.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
                                         this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
                                     }))
                                     .child("A+"),
@@ -1006,7 +594,7 @@ impl AurryWorkspace {
                                 Tooltip::new("展开/收起右侧全息视界舱").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent_right_pane_open = !this.agent_right_pane_open;
+                                this.agent.agent_right_pane_open = !this.agent.agent_right_pane_open;
                                 cx.notify();
                             }))
                             .child(vec_icon(
@@ -1033,23 +621,23 @@ impl AurryWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let turns = self.agent_turns.clone();
+        let turns = self.agent.agent_turns.clone();
         let active_idx = self
-            .selected_agent_turn
+            .agent.selected_agent_turn
             .filter(|&i| i < turns.len())
             .or_else(|| turns.len().checked_sub(1));
         let selected_turn = active_idx.and_then(|i| turns.get(i).cloned());
         let pond_on = self.snapshot.settings.ambient_pond_enabled;
-        let right_open = self.agent_right_pane_open;
-        let sess_menu_open = self.agent_session_menu_open;
+        let right_open = self.agent.agent_right_pane_open;
+        let sess_menu_open = self.agent.agent_session_menu_open;
 
         let center_stage: AnyElement = if turns.is_empty() {
             self.render_agent_standby_canvas(pal, ts, cx)
                 .into_any_element()
         } else {
             let active_i = active_idx.unwrap_or(0);
-            let show_bottom_pill = self.agent_scroll_show_bottom_pill;
-            let is_streaming_now = self.agent_streaming_cancel.is_some();
+            let show_bottom_pill = self.agent.agent_scroll_show_bottom_pill;
+            let is_streaming_now = self.agent.agent_streaming_cancel.is_some();
             div()
                 .size_full()
                 .relative()
@@ -1149,7 +737,7 @@ impl AurryWorkspace {
                     .h_full()
                     .child(
                         h_resizable("agent-stellar-split")
-                            .with_state(&self.agent_resizable_state)
+                            .with_state(&self.agent.agent_resizable_state)
                             .child(
                                 resizable_panel()
                                     .size_range(px(460.0)..Pixels::MAX)
@@ -1170,755 +758,14 @@ impl AurryWorkspace {
                 el.child(self.render_agent_session_popover(pal, ts, cx))
             })
             // 按需呼出的悬浮毛玻璃快捷切模型浮窗
-            .when(self.agent_model_menu_open, |el| {
+            .when(self.agent.agent_model_menu_open, |el| {
                 el.child(self.render_agent_model_switcher_popover(pal, ts, cx))
             })
             .into_any_element()
     }
 
-    /// 沉浸式对话顶栏「快捷切模型」悬浮毛玻璃浮窗（支持一键切换预设、自定义接口与探测出的可用模型）
-    fn render_agent_model_switcher_popover(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let cfg = self.snapshot.settings.llm_config.clone();
-        let active_custom_id = cfg.active_custom_endpoint_id.clone();
-        let cur_preset = cfg.provider;
-        let cur_model = cfg.model.clone();
-        let probed_models = self
-            .llm_probe_report
-            .as_ref()
-            .map(|r| r.available_models.clone())
-            .unwrap_or_default();
-        let custom_eps = cfg.custom_endpoints.clone();
-        let testing = self.llm_testing;
-
-        div()
-            .id("agent-model-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.agent_model_menu_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("agent-model-popover")
-                    .occlude()
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(140.0))
-                    .w(px(336.0))
-                    .max_h(px(460.0))
-                    .rounded(px(14.0))
-                    .bg(pal.glass_panel)
-                    .border_1()
-                    .border_color(pal.glass_border)
-                    .shadow(pal.glass_panel_shadow(Some(pal.pulse)))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(11.0))
-                            .border_b_1()
-                            .border_color(pal.hairline)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(vec_icon(IconName::Sparkles, 12.5, pal.pulse))
-                                    .child(
-                                        div()
-                                            .text_size(ts.caption)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .child("切换推理模型"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("agent-quick-probe-btn")
-                                    .cursor_pointer()
-                                    .px(px(8.5))
-                                    .py(px(3.0))
-                                    .rounded_full()
-                                    .bg(pal.pulse_soft)
-                                    .hover(|s| s.opacity(0.85))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.pulse)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !this.llm_testing {
-                                            this.run_llm_connectivity_test(win, cx);
-                                        }
-                                    }))
-                                    .child(if testing { "探测中…" } else { "探测模型" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("agent-model-popover-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .max_h(px(356.0))
-                            .overflow_y_scrollbar()
-                            .p(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .when(!probed_models.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .px(px(4.0))
-                                                .text_size(px(10.0))
-                                                .text_color(pal.ink_faint)
-                                                .child(format!(
-                                                    "当前接口探测模型 ({})",
-                                                    probed_models.len()
-                                                )),
-                                        )
-                                        .children(probed_models.into_iter().take(24).enumerate().map(
-                                            |(mi, info)| {
-                                                let active =
-                                                    info.id.eq_ignore_ascii_case(&cur_model);
-                                                let ctx_s = info.context_window.map(|c| {
-                                                    format_token_count_short(c as usize)
-                                                });
-                                                let info_c = info.clone();
-                                                div()
-                                                    .id(("quick-probed-m", mi))
-                                                    .cursor_pointer()
-                                                    .px(px(9.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(if active {
-                                                        pal.pulse_soft
-                                                    } else {
-                                                        Hsla::transparent_black()
-                                                    })
-                                                    .hover(|s| s.bg(pal.surface_hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, win, cx| {
-                                                            this.select_probed_llm_model(
-                                                                info_c.clone(),
-                                                                win,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .whitespace_nowrap()
-                                                            .text_ellipsis()
-                                                            .font_family(mono_font_family())
-                                                            .text_size(px(11.0))
-                                                            .font_weight(if active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if active {
-                                                                pal.pulse
-                                                            } else {
-                                                                pal.ink_primary
-                                                            })
-                                                            .child(info.id),
-                                                    )
-                                                    .when_some(ctx_s, |d, cs| {
-                                                        d.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .font_family(mono_font_family())
-                                                                .text_size(px(9.5))
-                                                                .text_color(pal.ink_faint)
-                                                                .child(cs),
-                                                        )
-                                                    })
-                                            },
-                                        )),
-                                )
-                            })
-                            .when(!custom_eps.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .px(px(4.0))
-                                                .text_size(px(10.0))
-                                                .text_color(pal.ink_faint)
-                                                .child("自定义接口"),
-                                        )
-                                        .children(custom_eps.into_iter().enumerate().map(|(ci, ep)| {
-                                            let is_on = active_custom_id.as_deref() == Some(&ep.id);
-                                            let ep_id = ep.id.clone();
-                                            div()
-                                                .id(("quick-custom-ep", ci))
-                                                .cursor_pointer()
-                                                .px(px(9.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(if is_on {
-                                                    pal.accent_soft
-                                                } else {
-                                                    Hsla::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(pal.surface_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .on_click(cx.listener(move |this, _, win, cx| {
-                                                    this.agent_model_menu_open = false;
-                                                    this.select_custom_llm_endpoint(
-                                                        ep_id.clone(),
-                                                        win,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_size(ts.caption)
-                                                        .font_weight(if is_on {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if is_on {
-                                                            pal.accent
-                                                        } else {
-                                                            pal.ink_primary
-                                                        })
-                                                        .child(ep.name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family(mono_font_family())
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.ink_faint)
-                                                        .child(ep.model),
-                                                )
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .px(px(4.0))
-                                            .text_size(px(10.0))
-                                            .text_color(pal.ink_faint)
-                                            .child("内置引擎预设"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(5.0))
-                                            .children(LlmProviderPreset::ALL.into_iter().enumerate().map(
-                                                |(pi, p)| {
-                                                    let is_on = active_custom_id.is_none()
-                                                        && cur_preset == p;
-                                                    div()
-                                                        .id(("quick-preset-m", pi))
-                                                        .cursor_pointer()
-                                                        .px(px(9.0))
-                                                        .py(px(4.5))
-                                                        .rounded_full()
-                                                        .border_1()
-                                                        .border_color(if is_on {
-                                                            pal.pulse
-                                                        } else {
-                                                            pal.border
-                                                        })
-                                                        .bg(if is_on {
-                                                            pal.pulse_soft
-                                                        } else {
-                                                            pal.surface_subtle
-                                                        })
-                                                        .hover(|s| s.border_color(pal.accent_border))
-                                                        .text_size(px(10.5))
-                                                        .text_color(if is_on {
-                                                            pal.pulse
-                                                        } else {
-                                                            pal.ink_secondary
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, win, cx| {
-                                                                this.agent_model_menu_open = false;
-                                                                this.select_llm_preset(p, win, cx);
-                                                            },
-                                                        ))
-                                                        .child(p.label_cn())
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("agent-open-full-llm-prefs")
-                            .cursor_pointer()
-                            .h(px(34.0))
-                            .px(px(14.0))
-                            .bg(pal.surface_subtle)
-                            .border_t_1()
-                            .border_color(pal.hairline)
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(pal.accent)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.agent_model_menu_open = false;
-                                this.open_preferences_section(ControlSection::Assistant, win, cx);
-                            }))
-                            .child("完整接口、密钥与上下文设置")
-                            .child(vec_icon(IconName::ArrowRight, 11.5, pal.accent)),
-                    ),
-            )
-    }
-
-    /// 悬浮毛玻璃轻量会话切换浮窗（零常驻占位，按需优雅呼出）
-    fn render_agent_session_popover(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let archived = self.agent_sessions.clone();
-        let active_has_turns = !self.agent_turns.is_empty();
-        let active_title = self
-            .agent_turns
-            .first()
-            .map(|t| t.prompt.clone())
-            .unwrap_or_else(|| "当前空白星轨".to_string());
-        let active_turns_n = self.agent_turns.len();
-
-        div()
-            .id("agent-session-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.agent_session_menu_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("agent-session-popover")
-                    .occlude()
-                    .absolute()
-                    .top(px(10.0))
-                    .left(px(148.0))
-                    .w(px(328.0))
-                    .max_h(px(420.0))
-                    .rounded(px(15.0))
-                    .bg(pal.glass_panel)
-                    .border_1()
-                    .border_color(pal.glass_border)
-                    .shadow(pal.glass_panel_shadow(Some(pal.pulse)))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(11.0))
-                            .border_b_1()
-                            .border_color(pal.hairline)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.5))
-                                    .child(div().size(px(5.5)).rounded_full().bg(pal.pulse))
-                                    .child(
-                                        div()
-                                            .text_size(ts.caption)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .child("星轨会话线程"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("sess-pop-new-btn")
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(3.0))
-                                    .rounded_full()
-                                    .bg(pal.accent_soft)
-                                    .border_1()
-                                    .border_color(pal.accent_border)
-                                    .hover(|s| s.opacity(0.88))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.agent_session_menu_open = false;
-                                        this.start_new_agent_session(cx);
-                                    }))
-                                    .child(vec_icon(IconName::Plus, 10.5, pal.accent))
-                                    .child("新建"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .p(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            // 当前活跃会话行
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(8.5))
-                                    .rounded(px(10.0))
-                                    .bg(pal.pulse_soft)
-                                    .border_1()
-                                    .border_color(pal.pulse_border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(ts.caption)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.ink_primary)
-                                                    .child(active_title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_features(tabular_nums())
-                                                    .text_size(px(10.0))
-                                                    .text_color(pal.pulse)
-                                                    .child(if active_has_turns {
-                                                        format!("当前进行中 · {} 轮对话", active_turns_n)
-                                                    } else {
-                                                        "当前进行中 · 待命".to_string()
-                                                    }),
-                                            ),
-                                    )
-                                    .child(vec_icon(IconName::Check, 13.0, pal.pulse)),
-                            )
-                            // 已归档的历史会话清单
-                            .when(!archived.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .pt(px(6.0))
-                                        .pb(px(2.0))
-                                        .text_size(px(10.0))
-                                        .text_color(pal.ink_faint)
-                                        .child("已保留的历史星轨"),
-                                )
-                                .children(archived.into_iter().rev().map(|sess| {
-                                    let sid = sess.id;
-                                    let del_id = sess.id;
-                                    let art_n = sess
-                                        .turns
-                                        .iter()
-                                        .filter(|t| t.artifact.is_some() || t.chart.is_some())
-                                        .count();
-                                    div()
-                                        .id(("sess-hist-item", sid))
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(8.0))
-                                        .rounded(px(9.5))
-                                        .hover(|s| s.bg(pal.surface_hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.switch_to_agent_session(sid, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_ellipsis()
-                                                        .text_size(ts.caption)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.ink_primary)
-                                                        .child(sess.title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_features(tabular_nums())
-                                                        .text_size(px(10.0))
-                                                        .text_color(pal.ink_faint)
-                                                        .child(format!(
-                                                            "{}{} 轮{}{}",
-                                                            if sess.workspace_label.is_empty() {
-                                                                String::new()
-                                                            } else {
-                                                                format!("{} · ", sess.workspace_label)
-                                                            },
-                                                            sess.turns.len(),
-                                                            if art_n > 0 {
-                                                                format!(" · {} 产物", art_n)
-                                                            } else {
-                                                                String::new()
-                                                            },
-                                                            if sess.updated_label.is_empty() {
-                                                                String::new()
-                                                            } else {
-                                                                format!(" · {}", sess.updated_label)
-                                                            }
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("sess-del-item", del_id))
-                                                .cursor_pointer()
-                                                .p(px(4.0))
-                                                .rounded_full()
-                                                .hover(|s| s.bg(pal.cinnabar_soft))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_archived_agent_session(del_id, cx);
-                                                }))
-                                                .child(vec_icon(
-                                                    IconName::X,
-                                                    11.0,
-                                                    pal.ink_muted,
-                                                )),
-                                        )
-                                }))
-                            }),
-                    ),
-            )
-    }
-
-    /// DeepSeek 风格无框浮游微刻导航点（点击精准直达任意对话章节，上下微键快速切换）
-    fn render_deepseek_floating_scrubber(
-        &self,
-        turns: &[AgentTurnRecord],
-        active_idx: usize,
-        pal: InkPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let dim_tick = pal.tick_dim();
-        let hover_tick = pal.tick_hover();
-        let total = turns.len();
-
-        div()
-            .absolute()
-            .left(px(14.0))
-            .top(px(56.0))
-            .bottom(px(132.0))
-            .w(px(26.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(total > 1, |col| {
-                let can_prev = active_idx > 0;
-                col.child(
-                    div()
-                        .id("ds-tick-prev")
-                        .cursor(if can_prev {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .size(px(20.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(can_prev, |d| {
-                            d.hover(|s| s.bg(pal.glass_pill))
-                                .tooltip(|window, cx| Tooltip::new("跳至上一轮对话").build(window, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_agent_to_turn(active_idx.saturating_sub(1), cx);
-                                }))
-                        })
-                        .child(vec_icon(
-                            IconName::ChevronUp,
-                            11.5,
-                            if can_prev { pal.ink_muted } else { dim_tick },
-                        )),
-                )
-            })
-            .children(turns.iter().enumerate().map(|(i, t)| {
-                let is_active = i == active_idx;
-                let step_n = t.execution_steps.len();
-                let is_rich = step_n > 0
-                    || t.artifact.is_some()
-                    || t.chart.is_some()
-                    || t.response.chars().count() >= 180;
-                let preview: String = t.prompt.chars().take(34).collect();
-                let ellipsis = if t.prompt.chars().count() > 34 {
-                    "…"
-                } else {
-                    ""
-                };
-                let tip_text = if step_n > 0 {
-                    format!("#{:02}  {}{}  ({} 步执行)", t.id, preview, ellipsis, step_n)
-                } else {
-                    format!("#{:02}  {}{}", t.id, preview, ellipsis)
-                };
-                let fill_col = if t.is_streaming {
-                    pal.pulse
-                } else if is_active {
-                    pal.accent
-                } else {
-                    dim_tick
-                };
-
-                div()
-                    .id(("ds-tick", i))
-                    .cursor_pointer()
-                    .w(px(22.0))
-                    .py(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_agent_to_turn(i, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(if is_active {
-                                px(5.0)
-                            } else if is_rich {
-                                px(3.5)
-                            } else {
-                                px(6.5)
-                            })
-                            .h(if is_active {
-                                px(20.0)
-                            } else if is_rich {
-                                px(14.0)
-                            } else {
-                                px(6.5)
-                            })
-                            .rounded_full()
-                            .bg(fill_col)
-                            .when(is_active || t.is_streaming, |d| {
-                                d.shadow(vec![BoxShadow {
-                                    color: if t.is_streaming {
-                                        pal.pulse.opacity(0.68)
-                                    } else {
-                                        pal.accent.opacity(0.55)
-                                    },
-                                    offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(9.0),
-                                    spread_radius: px(0.0),
-                                    inset: false,
-                                }])
-                            })
-                            .hover(move |s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.bg(hover_tick)
-                                }
-                            }),
-                    )
-            }))
-            .when(total > 1, |col| {
-                let can_next = active_idx + 1 < total;
-                col.child(
-                    div()
-                        .id("ds-tick-next")
-                        .cursor(if can_next {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .size(px(20.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(can_next, |d| {
-                            d.hover(|s| s.bg(pal.glass_pill))
-                                .tooltip(|window, cx| Tooltip::new("跳至下一轮对话").build(window, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_agent_to_turn((active_idx + 1).min(total - 1), cx);
-                                }))
-                        })
-                        .child(vec_icon(
-                            IconName::ChevronDown,
-                            11.5,
-                            if can_next { pal.ink_muted } else { dim_tick },
-                        )),
-                )
-            })
-    }
-
     /// 中央「无框编辑流」：
-    /// - 直接绑定持久化 `self.agent_scroll_handle`，切屏永不回顶，支持流式智能跟随与滚轮接管
+    /// - 直接绑定持久化 `self.agent.agent_scroll_handle`，切屏永不回顶，支持流式智能跟随与滚轮接管
     /// - 每轮对话章节作为直接子项，确保左侧微刻点 `scroll_to_top_of_item(i)` 像素级精准跳转
     fn render_editorial_stream(
         &self,
@@ -1942,7 +789,7 @@ impl AurryWorkspace {
                     .id("agent-editorial-stream")
                     .size_full()
                     .overflow_y_scroll()
-                    .track_scroll(&self.agent_scroll_handle)
+                    .track_scroll(&self.agent.agent_scroll_handle)
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.on_agent_stream_wheel(ev, cx);
                     }))
@@ -1963,7 +810,7 @@ impl AurryWorkspace {
                         let has_artifact =
                             step_count > 0 || turn.artifact.is_some() || turn.chart.is_some();
                         let has_diff = turn.airlock_diff.is_some();
-                        let think_open = self.agent_thinking_expanded.contains(&turn_id)
+                        let think_open = self.agent.agent_thinking_expanded.contains(&turn_id)
                             || (turn.is_streaming && turn.response.trim().is_empty());
                         let show_l2_card = turn.pending_l2.is_some() && has_pending_mut;
                         let prompt_copy = turn.prompt.clone();
@@ -1983,8 +830,8 @@ impl AurryWorkspace {
                             .flex_col()
                             .gap(px(14.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.selected_agent_turn != Some(i) {
-                                    this.selected_agent_turn = Some(i);
+                                if this.agent.selected_agent_turn != Some(i) {
+                                    this.agent.selected_agent_turn = Some(i);
                                     cx.notify();
                                 }
                             }))
@@ -2148,11 +995,11 @@ impl AurryWorkspace {
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    this.selected_agent_turn =
+                                                                    this.agent.selected_agent_turn =
                                                                         Some(i);
-                                                                    this.agent_right_pane_open =
+                                                                    this.agent.agent_right_pane_open =
                                                                         true;
-                                                                    this.agent_right_tab =
+                                                                    this.agent.agent_right_tab =
                                                                         AgentRightTab::AirlockDiff;
                                                                     cx.notify();
                                                                 },
@@ -2183,7 +1030,7 @@ impl AurryWorkspace {
                             .when(has_thinking || has_traces || turn.is_streaming, |el| {
                                 let trace_n = turn.traces.len();
                                 let elapsed_suffix = if turn.is_streaming
-                                    && let Some(started) = self.agent_turn_started_at
+                                    && let Some(started) = self.agent.agent_turn_started_at
                                 {
                                     let secs = started.elapsed().as_secs();
                                     if secs > 0 {
@@ -2206,7 +1053,11 @@ impl AurryWorkspace {
                                             trace_n, elapsed_suffix
                                         )
                                     } else {
-                                        format!("正在等待模型响应…{}", elapsed_suffix)
+                                        format!(
+                                            "{}…{}",
+                                            turn.current_phase.label_cn(),
+                                            elapsed_suffix
+                                        )
                                     }
                                 } else {
                                     let mut parts = Vec::new();
@@ -2256,9 +1107,9 @@ impl AurryWorkspace {
                                                     cx.stop_propagation()
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !this.agent_thinking_expanded.remove(&turn_id)
+                                                    if !this.agent.agent_thinking_expanded.remove(&turn_id)
                                                     {
-                                                        this.agent_thinking_expanded
+                                                        this.agent.agent_thinking_expanded
                                                             .insert(turn_id);
                                                     }
                                                     cx.notify();
@@ -2437,11 +1288,11 @@ impl AurryWorkspace {
                                                                                 .on_click(
                                                                                     cx.listener(
                                                                                         move |this, _, _, cx| {
-                                                                                            this.selected_agent_turn = Some(i);
-                                                                                            this.agent_right_pane_open = true;
-                                                                                            this.agent_right_tab = AgentRightTab::Artifacts;
+                                                                                            this.agent.selected_agent_turn = Some(i);
+                                                                                            this.agent.agent_right_pane_open = true;
+                                                                                            this.agent.agent_right_tab = AgentRightTab::Artifacts;
                                                                                             if ti < step_count {
-                                                                                                this.selected_artifact_step
+                                                                                                this.agent.selected_artifact_step
                                                                                                     .insert(turn_id, Some(ti));
                                                                                             }
                                                                                             cx.notify();
@@ -2871,9 +1722,9 @@ impl AurryWorkspace {
                                                     .text_color(pal.accent)
                                                     .hover(|s| s.opacity(0.8))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.selected_agent_turn = Some(i);
-                                                        this.agent_right_pane_open = true;
-                                                        this.agent_right_tab =
+                                                        this.agent.selected_agent_turn = Some(i);
+                                                        this.agent.agent_right_pane_open = true;
+                                                        this.agent.agent_right_tab =
                                                             AgentRightTab::Artifacts;
                                                         cx.notify();
                                                     }))
@@ -2901,9 +1752,9 @@ impl AurryWorkspace {
                                                     .text_color(pal.jade_ok)
                                                     .hover(|s| s.opacity(0.8))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.selected_agent_turn = Some(i);
-                                                        this.agent_right_pane_open = true;
-                                                        this.agent_right_tab =
+                                                        this.agent.selected_agent_turn = Some(i);
+                                                        this.agent.agent_right_pane_open = true;
+                                                        this.agent.agent_right_tab =
                                                             AgentRightTab::AirlockDiff;
                                                         cx.notify();
                                                     }))
@@ -2942,7 +1793,7 @@ impl AurryWorkspace {
                             })
                     })),
             )
-            .child(Scrollbar::vertical(&self.agent_scroll_handle))
+            .child(Scrollbar::vertical(&self.agent.agent_scroll_handle))
     }
 
     /// 星轨待命天文台（保留右侧悬浮毛玻璃 AI 视界舱可即时调整表范围）
@@ -2957,7 +1808,7 @@ impl AurryWorkspace {
             .snapshot
             .folio_cards
             .iter()
-            .filter(|c| !self.ai_excluded_tables.contains(&c.table_ref.qualified_sql()))
+            .filter(|c| !self.agent.ai_excluded_tables.contains(&c.table_ref.qualified_sql()))
             .count();
         let llm_cfg = &self.snapshot.settings.llm_config;
 

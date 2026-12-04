@@ -146,6 +146,8 @@ mod guard {
     /// 全部视图与交互源文件（不含 palette.rs 与本文件）
     const VIEW_SOURCES: &[(&str, &str)] = &[
         ("agent_inspector.rs", include_str!("agent_inspector.rs")),
+        ("agent_markdown.rs", include_str!("agent_markdown.rs")),
+        ("agent_popovers.rs", include_str!("agent_popovers.rs")),
         ("agent_view.rs", include_str!("agent_view.rs")),
         ("airlock_diff_view.rs", include_str!("airlock_diff_view.rs")),
         ("ascii_pond.rs", include_str!("ascii_pond.rs")),
@@ -156,6 +158,8 @@ mod guard {
         ("folio_view.rs", include_str!("folio_view.rs")),
         ("import_view.rs", include_str!("import_view.rs")),
         ("omni_dock.rs", include_str!("omni_dock.rs")),
+        ("sheet_chamber.rs", include_str!("sheet_chamber.rs")),
+        ("sheet_overlays.rs", include_str!("sheet_overlays.rs")),
         ("sheet_profile.rs", include_str!("sheet_profile.rs")),
         ("sheet_spotlight.rs", include_str!("sheet_spotlight.rs")),
         ("sheet_view.rs", include_str!("sheet_view.rs")),
@@ -165,21 +169,27 @@ mod guard {
         ("workspace_editor.rs", include_str!("workspace_editor.rs")),
         ("workspace_io.rs", include_str!("workspace_io.rs")),
         ("workspace_llm.rs", include_str!("workspace_llm.rs")),
+        ("workspace_state.rs", include_str!("workspace_state.rs")),
     ];
 
     /// 视图文件行数上限（棘轮：只允许调低，不允许调高）
     const MAX_LINES: &[(&str, usize)] = &[
-        ("sheet_view.rs", 4_100),
-        ("agent_view.rs", 3_300),
-        ("workspace.rs", 3_100),
+        ("workspace.rs", 2_950),
+        ("sheet_view.rs", 2_750),
         ("control_assistant.rs", 2_250),
+        ("agent_view.rs", 2_100),
         ("workspace_agent.rs", 2_000),
         ("control_security.rs", 1_800),
         ("control_view.rs", 1_650),
+        ("sheet_chamber.rs", 920),
+        ("agent_popovers.rs", 800),
         ("workspace_io.rs", 750),
         ("workspace_llm.rs", 650),
+        ("sheet_overlays.rs", 540),
         ("airlock_diff_view.rs", 520),
         ("workspace_editor.rs", 500),
+        ("agent_markdown.rs", 480),
+        ("workspace_state.rs", 260),
     ];
 
     /// 底层核心热文件行数上限（防止已拆分的存储/模型核心重新膨胀）
@@ -262,5 +272,27 @@ mod guard {
         assert!(peak > 1.0 && peak < 1.06, "回弹超调应控制在 6% 以内: {peak}");
         assert_eq!(scaled_duration(BASE, false), BASE);
         assert_eq!(scaled_duration(SLOW, true), super::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn workspace_top_level_field_budget_prevents_god_object_regression() {
+        let src = include_str!("workspace.rs");
+        let start = src
+            .find("pub struct AurryWorkspace {")
+            .expect("AurryWorkspace struct must exist");
+        let body = &src[start..];
+        let end = body.find("\n}").expect("AurryWorkspace closing brace");
+        let field_count = body[..end]
+            .lines()
+            .skip(1)
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//") && t.contains(':')
+            })
+            .count();
+        assert!(
+            field_count <= 24,
+            "AurryWorkspace 顶层字段数 ({field_count}) 超过预算 24，请将新状态归入 workspace_state.rs 对应领域舱！"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use aurry_proto::ThemePreference;
+use aurry_proto::{AppSettings, ThemePreference, UiDensity};
 use gpui_kit::{BoxShadow, Hsla, Pixels, point, px, rgb, rgba};
 
 /// 深空黑曜（Deep Orbital Dark）与极地钛白（Polar Titanium Light）精密仪器色彩体系
@@ -530,10 +530,28 @@ pub struct TypeScale {
 }
 
 impl TypeScale {
-    pub fn from_sizes(ui_px: f32, editor_px: f32) -> Self {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self::from_sizes_and_density(
+            settings.ui_font_size,
+            settings.editor_font_size,
+            settings.ui_density,
+        )
+    }
+
+    pub fn from_sizes_and_density(ui_px: f32, editor_px: f32, density: UiDensity) -> Self {
         let base = ui_px.clamp(11.0, 17.0);
         let code = editor_px.clamp(11.0, 22.0);
         let scale_ratio = base / 13.0;
+        let (header_h, row_h) = match density {
+            UiDensity::Compact => (
+                (30.0 * scale_ratio).clamp(27.0, 38.0),
+                (25.0 * scale_ratio).clamp(22.0, 33.0),
+            ),
+            UiDensity::Comfortable => (
+                (36.0 * scale_ratio).clamp(32.0, 44.0),
+                (32.0 * scale_ratio).clamp(28.0, 40.0),
+            ),
+        };
         Self {
             hero_xl: px((30.0 * scale_ratio).clamp(24.0, 40.0)),
             title_lg: px((17.5 * scale_ratio).clamp(15.0, 23.0)),
@@ -543,8 +561,8 @@ impl TypeScale {
             code: px(code),
             caption: px((base - 1.0).max(10.5)),
             micro: px((base - 2.3).max(9.5)),
-            header_height: px((36.0 * scale_ratio).clamp(32.0, 44.0)),
-            row_height: px((32.0 * scale_ratio).clamp(28.0, 40.0)),
+            header_height: px(header_h),
+            row_height: px(row_h),
         }
     }
 }

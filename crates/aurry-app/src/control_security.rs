@@ -1,7 +1,7 @@
 //! 设置中心 · 涉密护栏治理模块（总览 / 资产雷达 / 脱敏演练 / 审计防篡改链）
 
 use aurry_agent::simulate_airlock_mask;
-use aurry_proto::{SecurityPosture, SensitivityLevel, WorkbenchAction};
+use aurry_proto::{AuditReportFormat, SecurityPosture, SensitivityLevel, WorkbenchAction};
 use aurry_storage::cn_format::{format_audit_timestamp, matches_pinyin_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
@@ -33,7 +33,7 @@ impl AurryWorkspace {
             .filter(|c| c.has_secret_columns)
             .count();
         let secret_col_count = self
-            .asset_radar_items
+            .control.asset_radar_items
             .iter()
             .filter(|it| it.sensitivity == SensitivityLevel::Secret)
             .count();
@@ -41,7 +41,7 @@ impl AurryWorkspace {
         let audit_count = self.snapshot.airlock_audit_logs.len();
         let chain_ok = self.snapshot.airlock_chain_intact;
         let keychain_lbl = self.snapshot.keychain_backend.clone();
-        let active_sub = self.security_subtab;
+        let active_sub = self.control.security_subtab;
 
         let (posture_lbl, posture_tint) = match cur_posture {
             SecurityPosture::PublicAirlock => ("零真值脱敏", pal.jade_ok),
@@ -174,7 +174,7 @@ impl AurryWorkspace {
                                     })
                                     .hover(|s| s.text_color(pal.ink_primary))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.security_subtab = tab;
+                                        this.control.security_subtab = tab;
                                         if tab == SecuritySubTab::AssetRadar
                                             || tab == SecuritySubTab::Simulator
                                         {
@@ -686,7 +686,7 @@ impl AurryWorkspace {
                             .flex_1()
                             .min_w_0()
                             .font_family(mono_font_family())
-                            .child(Input::new(&self.intranet_cidr_input).appearance(false)),
+                            .child(Input::new(&self.control.intranet_cidr_input).appearance(false)),
                     )
                     .child(
                         div()
@@ -706,7 +706,7 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.accent)
                             .on_click(cx.listener(|this, _, win, cx| {
-                                let raw = this.intranet_cidr_input.read(cx).value().trim().to_string();
+                                let raw = this.control.intranet_cidr_input.read(cx).value().trim().to_string();
                                 if raw.is_empty() {
                                     return;
                                 }
@@ -723,7 +723,7 @@ impl AurryWorkspace {
                                         cx,
                                     );
                                 }
-                                this.intranet_cidr_input
+                                this.control.intranet_cidr_input
                                     .update(cx, |s, cx| s.set_value("", win, cx));
                             }))
                             .child(vec_icon(IconName::Plus, 11.5, pal.accent))
@@ -785,21 +785,21 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let query = self.asset_radar_search_input.read(cx).value().trim().to_string();
+        let query = self.control.asset_radar_search_input.read(cx).value().trim().to_string();
         let mut secret_n = 0usize;
         let mut sens_n = 0usize;
         let mut pub_n = 0usize;
-        for it in &self.asset_radar_items {
+        for it in &self.control.asset_radar_items {
             match it.sensitivity {
                 SensitivityLevel::Secret => secret_n += 1,
                 SensitivityLevel::Sensitive => sens_n += 1,
                 SensitivityLevel::Public => pub_n += 1,
             }
         }
-        let total_cols = self.asset_radar_items.len();
+        let total_cols = self.control.asset_radar_items.len();
 
         let filtered: Vec<_> = self
-            .asset_radar_items
+            .control.asset_radar_items
             .iter()
             .filter(|it| {
                 if query.is_empty() {
@@ -875,7 +875,7 @@ impl AurryWorkspace {
                             .child(
                                 div().w(px(250.0)).child(render_precision_search_box(
                                     "radar-search",
-                                    &self.asset_radar_search_input,
+                                    &self.control.asset_radar_search_input,
                                     pal.accent,
                                     if query.is_empty() {
                                         None
@@ -943,7 +943,7 @@ impl AurryWorkspace {
                             .items_center()
                             .text_size(ts.caption)
                             .text_color(pal.ink_faint)
-                            .child(if self.asset_radar_items.is_empty() {
+                            .child(if self.control.asset_radar_items.is_empty() {
                                 "当前工作台暂无数据表。导入数据或载入示例数据集后，此处将自动透视每一列的识别依据。"
                             } else {
                                 "未匹配到符合筛选条件的字段"
@@ -1126,22 +1126,22 @@ impl AurryWorkspace {
         ts: TypeScale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sample_text = self.airlock_sim_input.read(cx).value().to_string();
+        let sample_text = self.control.airlock_sim_input.read(cx).value().to_string();
         let custom_terms = &self.snapshot.settings.custom_secret_terms;
         let sim_key = format!(
             "{}\x1f{}\x1f{}",
             sample_text,
-            self.airlock_sim_entities.len(),
+            self.control.airlock_sim_entities.len(),
             custom_terms.join("\x1e")
         );
         let (report, roundtrip_ok) = {
-            let mut cache = self.airlock_sim_cache.lock();
+            let mut cache = self.control.airlock_sim_cache.lock();
             if let Some((cached_key, cached_rep, cached_ok)) = cache.as_ref()
                 && cached_key == &sim_key
             {
                 (cached_rep.clone(), *cached_ok)
             } else {
-                let mut entities = self.airlock_sim_entities.clone();
+                let mut entities = self.control.airlock_sim_entities.clone();
                 for (cat, val) in [
                     ("人名", "王建国"),
                     ("人名", "李明华"),
@@ -1220,7 +1220,7 @@ impl AurryWorkspace {
                                                         let _ = this.update_in(cx, |this, win, cx| {
                                                             match sentence {
                                                                 Some(s) => {
-                                                                    this.airlock_sim_input.update(
+                                                                    this.control.airlock_sim_input.update(
                                                                         cx,
                                                                         |st, cx| {
                                                                             st.set_value(s, win, cx)
@@ -1259,7 +1259,7 @@ impl AurryWorkspace {
                                                 .text_color(pal.ink_secondary)
                                                 .on_click(cx.listener(|this, _, win, cx| {
                                                     let demo = "请核查王建国（身份证 33010619850612341X，手机 13812345678，银行卡 6222021202001234567）在星海精密研究院的补贴发放记录。";
-                                                    this.airlock_sim_input.update(cx, |st, cx| {
+                                                    this.control.airlock_sim_input.update(cx, |st, cx| {
                                                         st.set_value(demo, win, cx);
                                                     });
                                                 }))
@@ -1278,7 +1278,7 @@ impl AurryWorkspace {
                                 .border_color(pal.glass_border)
                                 .text_size(ts.body)
                                 .text_color(pal.ink_primary)
-                                .child(Textarea::new(&self.airlock_sim_input).appearance(false)),
+                                .child(Textarea::new(&self.control.airlock_sim_input).appearance(false)),
                         )
                         .child(
                             div()
@@ -1358,7 +1358,7 @@ impl AurryWorkspace {
         let logs = self.snapshot.airlock_audit_logs.clone();
         let chain_ok = self.snapshot.airlock_chain_intact;
         let selected_id = self
-            .selected_audit_log_id
+            .control.selected_audit_log_id
             .filter(|id| logs.iter().any(|r| r.id == *id))
             .or_else(|| logs.first().map(|r| r.id));
         let active_rec = selected_id.and_then(|id| logs.iter().find(|r| r.id == id).cloned());
@@ -1403,37 +1403,87 @@ impl AurryWorkspace {
                                     }),
                             ),
                     )
-                    .when(!logs.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .id("audit-clear-all-btn")
-                                .cursor_pointer()
-                                .px(px(11.0))
-                                .py(px(4.5))
-                                .rounded_full()
-                                .bg(pal.glass_pill)
-                                .border_1()
-                                .border_color(pal.glass_border)
-                                .hover(|s| {
-                                    s.border_color(pal.cinnabar_danger)
-                                        .text_color(pal.cinnabar_danger)
-                                })
-                                .text_size(px(10.5))
-                                .text_color(pal.ink_muted)
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.selected_audit_log_id = None;
-                                    this.session_airlock_diffs.clear();
-                                    this.apply_action(
-                                        WorkbenchAction::ClearAirlockAuditLogs,
-                                        "用户",
-                                        win,
-                                        cx,
-                                    );
-                                    this.show_ephemeral_toast("已清空出境审计记录", cx);
-                                }))
-                                .child("清空审计记录"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(
+                                [
+                                    (AuditReportFormat::Markdown, "audit-export-md-btn", "导出报告 MD"),
+                                    (AuditReportFormat::Json, "audit-export-json-btn", "导出 JSON"),
+                                ]
+                                .into_iter()
+                                .map(|(fmt, id, lbl)| {
+                                    div()
+                                        .id(id)
+                                        .cursor_pointer()
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(pal.glass_pill)
+                                        .border_1()
+                                        .border_color(pal.glass_border)
+                                        .hover(|s| s.border_color(pal.accent_border).text_color(pal.accent))
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_secondary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let kernel = this.kernel.clone();
+                                            this.tasks.export_slot.replace(cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        kernel.export_airlock_audit_report_to_desktop_blocking(fmt)
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| match res {
+                                                    Ok(r) => {
+                                                        let fname = r.path.file_name().and_then(|n| n.to_str()).unwrap_or("审计报告");
+                                                        let verdict = if r.chain_intact { "哈希链完整" } else { "警告：链异常" };
+                                                        this.show_ephemeral_toast(
+                                                            format!("已导出至桌面「{}」（{} 笔 · {}）", fname, r.record_count, verdict),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    Err(e) => this.show_error_toast(format!("导出审计报告失败：{}", e), cx),
+                                                });
+                                            }));
+                                        }))
+                                        .child(lbl)
+                                }),
+                            )
+                            .when(!logs.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id("audit-clear-all-btn")
+                                        .cursor_pointer()
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(pal.glass_pill)
+                                        .border_1()
+                                        .border_color(pal.glass_border)
+                                        .hover(|s| {
+                                            s.border_color(pal.cinnabar_danger)
+                                                .text_color(pal.cinnabar_danger)
+                                        })
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_muted)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.control.selected_audit_log_id = None;
+                                            this.control.session_airlock_diffs.clear();
+                                            this.apply_action(
+                                                WorkbenchAction::ClearAirlockAuditLogs,
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                            this.show_ephemeral_toast("已清空出境审计记录", cx);
+                                        }))
+                                        .child("清空审计记录"),
+                                )
+                            }),
+                    ),
             )
             .child(if logs.is_empty() {
                 div()
@@ -1506,7 +1556,7 @@ impl AurryWorkspace {
                                     .flex_col()
                                     .gap(px(4.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_audit_log_id = Some(rid);
+                                        this.control.selected_audit_log_id = Some(rid);
                                         cx.notify();
                                     }))
                                     .child(
@@ -1594,7 +1644,7 @@ impl AurryWorkspace {
                                 let short_entry: String = rec.entry_hash.chars().take(16).collect();
                                 let short_prev: String = rec.prev_hash.chars().take(16).collect();
                                 let session_diff = self
-                                    .session_airlock_diffs
+                                    .control.session_airlock_diffs
                                     .iter()
                                     .rev()
                                     .find(|(_, d)| {
