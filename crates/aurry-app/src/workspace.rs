@@ -1401,6 +1401,8 @@ impl AurryWorkspace {
             self.folio.quick_switcher_open = false;
             self.folio.inspected_cell = None;
             self.folio.palette.open = false;
+            self.folio.table_diff.open = false;
+            self.folio.table_diff.report = None;
             self.sheet.chamber.active_panel = None;
         }
         let switches_db = matches!(
@@ -2635,6 +2637,10 @@ impl Render for AurryWorkspace {
                 if this.folio.palette.open {
                     this.folio.palette.open = false;
                     cx.notify();
+                } else if this.folio.table_diff.open {
+                    this.folio.table_diff.open = false;
+                    this.folio.table_diff.picking_side = None;
+                    cx.notify();
                 } else if this.folio.inspected_cell.is_some() {
                     this.folio.inspected_cell = None;
                     cx.notify();
@@ -2799,7 +2805,11 @@ impl Render for AurryWorkspace {
             .when(is_dragging_files, |el| {
                 el.child(self.render_full_viewport_drop_field(pal, ts))
             })
-            // 6. 全局极速命令面板（⌘P / ⌘⇧K，浮于全部舞台之上，ESC 秒关）
+            // 6. 双表极速对账模态舱
+            .when(self.folio.table_diff.open, |el| {
+                el.child(self.render_table_diff_modal(pal, ts, cx))
+            })
+            // 7. 全局极速命令面板（⌘P / ⌘⇧K，浮于全部舞台之上，ESC 秒关）
             .when(self.folio.palette.open, |el| {
                 el.child(self.render_command_palette_overlay(pal, ts, cx))
             })

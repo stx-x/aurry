@@ -170,6 +170,7 @@ mod guard {
         ("sheet_profile.rs", include_str!("sheet_profile.rs")),
         ("sheet_spotlight.rs", include_str!("sheet_spotlight.rs")),
         ("sheet_view.rs", include_str!("sheet_view.rs")),
+        ("table_diff_modal.rs", include_str!("table_diff_modal.rs")),
         ("ui_kit.rs", include_str!("ui_kit.rs")),
         ("workspace.rs", include_str!("workspace.rs")),
         ("workspace_agent.rs", include_str!("workspace_agent.rs")),

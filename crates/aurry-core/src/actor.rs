@@ -847,6 +847,19 @@ impl KernelHandle {
         .await?
     }
 
+    /// 零写锁独立只读通道执行双表极速对账（支持随时中断，绝不阻塞 UI 与写队列）
+    pub fn run_table_diff_independent(
+        &self,
+        left: &aurry_proto::TableRef,
+        right: &aurry_proto::TableRef,
+        keys: &[String],
+        compare_cols: &[String],
+        sample_limit: usize,
+    ) -> Result<aurry_proto::TableDiffReport> {
+        let pool = self.read_pool();
+        pool.run_table_diff(left, right, keys, compare_cols, sample_limit)
+    }
+
     /// 优雅且永不死锁的关机收尾：先物理中断全部 DuckDB 算子，再最多等待 2.5 秒完成 CHECKPOINT 落盘
     pub fn shutdown_graceful(&self) {
         self.interrupt_all();

@@ -378,10 +378,52 @@ impl AurryWorkspace {
                                 })
                         })),
                 )
-                // 右端瞬时拼音切表胶囊按钮
+                // 右端双表对账 + 瞬时拼音切表胶囊按钮组
                 .child(
                     div()
-                        .id("sheet-quick-switcher-btn")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id("sheet-open-diff-btn")
+                                .cursor_pointer()
+                                .h(px(22.0))
+                                .px(px(7.5))
+                                .rounded(px(6.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border)
+                                .hover(|s| {
+                                    s.bg(pal.accent_soft)
+                                        .border_color(pal.accent_border)
+                                        .text_color(pal.accent)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("将当前表与库中另一张表按主键极速对账")
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_table_diff_modal(None, None, cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_secondary)
+                                .child(vec_icon(
+                                    IconName::GitCompareArrows,
+                                    10.5,
+                                    pal.accent,
+                                ))
+                                .child("对账"),
+                        )
+                        .child(
+                            div()
+                                .id("sheet-quick-switcher-btn")
                         .cursor_pointer()
                         .flex_shrink_0()
                         .h(px(22.0))
@@ -445,6 +487,7 @@ impl AurryWorkspace {
                                 .child(format!("{}", total_tables)),
                         ),
                 ),
+            ),
         )
     }
 

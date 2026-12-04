@@ -133,6 +133,8 @@ pub(crate) struct FolioDomainState {
     pub(crate) inspected_cell: Option<InspectedCellSnapshot>,
     /// 全局极速命令面板状态（`⌘P` / `⌘⇧K`）
     pub(crate) palette: crate::command_palette::CommandPaletteState,
+    /// 双表极速对账与差异核查模态舱状态
+    pub(crate) table_diff: crate::table_diff_modal::TableDiffState,
 }
 
 impl FolioDomainState {
@@ -230,6 +232,7 @@ impl FolioDomainState {
             quick_switcher_input,
             inspected_cell: None,
             palette: crate::command_palette::CommandPaletteState::init_for_workspace(window, cx),
+            table_diff: crate::table_diff_modal::TableDiffState::default(),
         }
     }
 }
@@ -922,6 +925,42 @@ impl AurryWorkspace {
                                 .child(vec_icon(IconName::ArrowUpFromLine, 11.5, pal.jade_fg))
                                 .child("批量导出"),
                         )
+                        // 恰好选中 2 张表时自动浮现「双表对账」极速核查入口
+                        .when(selected_list.len() == 2, |d| {
+                            let left_t = selected_list[0].clone();
+                            let right_t = selected_list[1].clone();
+                            d.child(
+                                div()
+                                    .id("f-batch-diff-two")
+                                    .cursor_pointer()
+                                    .h(px(28.0))
+                                    .px(px(11.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(ts.micro)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.folio.batch_selected.clear();
+                                        this.folio.batch_move_open = false;
+                                        this.open_table_diff_modal(
+                                            Some(left_t.clone()),
+                                            Some(right_t.clone()),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(vec_icon(
+                                        IconName::GitCompareArrows,
+                                        11.5,
+                                        pal.accent_fg,
+                                    ))
+                                    .child("双表对账"),
+                            )
+                        })
                         .when(!movable_local.is_empty(), |d| {
                             d.child(
                                 div()

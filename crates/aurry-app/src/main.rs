@@ -34,6 +34,7 @@ mod sheet_profile;
 mod sheet_spotlight;
 mod sheet_view;
 mod sql_lsp;
+mod table_diff_modal;
 mod ui_kit;
 mod workspace;
 mod workspace_agent;

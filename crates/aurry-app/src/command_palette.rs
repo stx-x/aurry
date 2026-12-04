@@ -69,6 +69,7 @@ pub(crate) enum PaletteAction {
     ImportFiles,
     ImportClipboard,
     OpenExportStudio,
+    OpenTableDiff,
     OpenDbFile { create: bool },
     SaveMemoryDb,
     SwitchToMemoryDb,
@@ -266,6 +267,13 @@ pub(crate) fn build_palette_entries(
                 "export dc studio xlsx csv parquet",
                 None,
                 PaletteAction::OpenExportStudio,
+            ),
+            (
+                "双表极速对账与差异核查",
+                "零 SQL 按主键自动比对两张表的新增、删除与字段修改，支持落盘差异表与导出 Excel",
+                "diff compare duizhang chayi dz cy",
+                None,
+                PaletteAction::OpenTableDiff,
             ),
             (
                 "切换 AI 沉浸式星轨对话",
@@ -571,6 +579,9 @@ impl AurryWorkspace {
             }
             PaletteAction::OpenExportStudio => {
                 self.open_export_staging_stage(window, cx);
+            }
+            PaletteAction::OpenTableDiff => {
+                self.open_table_diff_modal(None, None, cx);
             }
             PaletteAction::OpenDbFile { create } => {
                 self.pick_and_open_user_db(create, window, cx);
