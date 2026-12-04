@@ -76,6 +76,7 @@ impl AurryWorkspace {
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let k_for_py = kernel.clone();
+        let code_for_hist = trimmed.clone();
         let _ = std::thread::Builder::new()
             .name("aurry-local-py-editor".into())
             .spawn(move || {
@@ -124,6 +125,14 @@ impl AurryWorkspace {
                                     "Python 剧本完成（{}ms · {}）",
                                     out.elapsed_ms, summary
                                 );
+                                this.record_chamber_run_history(
+                                    "python",
+                                    code_for_hist.clone(),
+                                    summary.clone(),
+                                    out.elapsed_ms,
+                                    true,
+                                    cx,
+                                );
                                 this.sheet.last_python_output = Some(PythonEditorRunResult {
                                     ok: true,
                                     elapsed_ms: out.elapsed_ms,
@@ -143,6 +152,14 @@ impl AurryWorkspace {
                             }
                             Err(e) => {
                                 let msg = format!("{}", e);
+                                this.record_chamber_run_history(
+                                    "python",
+                                    code_for_hist.clone(),
+                                    "执行报错".into(),
+                                    0,
+                                    false,
+                                    cx,
+                                );
                                 this.sheet.last_python_output = Some(PythonEditorRunResult {
                                     ok: false,
                                     elapsed_ms: 0,

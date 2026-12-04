@@ -36,8 +36,8 @@ use crate::workspace_state::{
     AgentDomainState, ControlDomainState, IoTransferState, SheetDomainState, WorkspaceTasks,
 };
 use crate::{
-    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, RunActiveSql,
-    ToggleAgentSpace, ToggleSqlChamber, ToggleSqlComment,
+    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenCommandPalette, OpenControlStage,
+    OpenSheetSearch, RunActiveSql, ToggleAgentSpace, ToggleSqlChamber, ToggleSqlComment,
 };
 
 /// 旗舰设置中心三大独立模块导航
@@ -221,6 +221,12 @@ impl AurryWorkspace {
         });
         let io_state = IoTransferState::init_for_workspace(window, cx);
         let folio_state = FolioDomainState::init_for_workspace(window, cx);
+        let initial_code_history = kernel.list_code_run_history_blocking(80).unwrap_or_default();
+        let chamber_state = crate::chamber_workbench::ChamberWorkbenchState::init_for_workspace(
+            initial_code_history,
+            window,
+            cx,
+        );
 
         let init_ui_sz = snapshot.settings.ui_font_size;
         let ui_font_slider = cx.new(|_| {
@@ -732,6 +738,7 @@ impl AurryWorkspace {
                 python_started_at: None,
                 python_cancel_flag: None,
                 completion_items_shared,
+                chamber: chamber_state,
                 open_filter_column: None,
                 column_filter_input,
                 filter_error_msg: None,
@@ -1393,7 +1400,17 @@ impl AurryWorkspace {
             self.folio.open_sheet_tabs.clear();
             self.folio.quick_switcher_open = false;
             self.folio.inspected_cell = None;
+            self.folio.palette.open = false;
+            self.sheet.chamber.active_panel = None;
         }
+        let switches_db = matches!(
+            action,
+            WorkbenchAction::OpenMemoryWorkspace | WorkbenchAction::OpenUserDatabase { .. }
+        );
+        let executed_sql = match &action {
+            WorkbenchAction::ExecuteSheetSql { sql, .. } => Some(sql.clone()),
+            _ => None,
+        };
         let clears_ai_suggest_cache = matches!(
             action,
             WorkbenchAction::OpenMemoryWorkspace
@@ -1478,6 +1495,36 @@ impl AurryWorkspace {
                     return;
                 }
                 this.tasks.action_slot.finish(seq);
+                if let Some(sql_txt) = executed_sql {
+                    match &res {
+                        Ok((snap, _)) => {
+                            let (ms, sum) = snap
+                                .sheet_page
+                                .as_ref()
+                                .map(|p| {
+                                    (
+                                        p.elapsed_ms,
+                                        format!("{} 行 · {} 列", p.total_rows, p.columns.len()),
+                                    )
+                                })
+                                .unwrap_or((0, "执行成功".into()));
+                            this.record_chamber_run_history("sql", sql_txt, sum, ms, true, cx);
+                        }
+                        Err(_) => {
+                            this.record_chamber_run_history(
+                                "sql",
+                                sql_txt,
+                                "SQL 报错".into(),
+                                0,
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                if switches_db && res.is_ok() {
+                    this.refresh_chamber_run_history(cx);
+                }
                 this.finish_apply_action(
                     res.map(|(snap, _pool)| snap),
                     resets_scroll,
@@ -2581,12 +2628,21 @@ impl Render for AurryWorkspace {
                     this.open_sheet_search(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &EscapeBack, window, cx| {
-                if this.folio.inspected_cell.is_some() {
+                if this.folio.palette.open {
+                    this.folio.palette.open = false;
+                    cx.notify();
+                } else if this.folio.inspected_cell.is_some() {
                     this.folio.inspected_cell = None;
                     cx.notify();
                 } else if this.folio.quick_switcher_open {
                     this.folio.quick_switcher_open = false;
+                    cx.notify();
+                } else if this.sheet.chamber.active_panel.is_some() {
+                    this.sheet.chamber.active_panel = None;
                     cx.notify();
                 } else if this.folio.renaming_table.is_some() {
                     this.cancel_table_rename(cx);
@@ -2743,7 +2799,11 @@ impl Render for AurryWorkspace {
             .when(is_dragging_files, |el| {
                 el.child(self.render_full_viewport_drop_field(pal, ts))
             })
-            // 6. 内存库非空退出的全屏暗场谢幕页
+            // 6. 全局极速命令面板（⌘P / ⌘⇧K，浮于全部舞台之上，ESC 秒关）
+            .when(self.folio.palette.open, |el| {
+                el.child(self.render_command_palette_overlay(pal, ts, cx))
+            })
+            // 7. 内存库非空退出的全屏暗场谢幕页
             .when(self.close_confirm_open, |el| {
                 el.child(self.render_powerdown_curtain(pal, ts, window, cx))
             })

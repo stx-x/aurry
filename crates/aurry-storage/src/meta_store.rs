@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AirlockComplianceTier,
-    AppSettings, AuditReportFormat, AuditReportReceipt, FolioViewMode, FontScale, LlmConfig,
-    PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel,
-    SkillKind, TableRef, ThemePreference, UiDensity, VaultPasswordItem, WorkspaceMemoryItem,
+    AppSettings, AuditReportFormat, AuditReportReceipt, CodeRunHistoryItem, FolioViewMode,
+    FontScale, LlmConfig, PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb,
+    SecurityPosture, SensitivityLevel, SkillKind, TableRef, ThemePreference, UiDensity,
+    VaultPasswordItem, WorkspaceMemoryItem,
 };
 use chrono::{DateTime, Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -186,7 +187,21 @@ impl MetaStore {
                  brain_json TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_agent_conv_ws_ts
-                 ON agent_conversations(workspace_key, updated_ts DESC);",
+                 ON agent_conversations(workspace_key, updated_ts DESC);
+
+             CREATE TABLE IF NOT EXISTS code_run_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 workspace_key TEXT NOT NULL,
+                 mode TEXT NOT NULL,
+                 code TEXT NOT NULL,
+                 summary TEXT NOT NULL DEFAULT '',
+                 elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                 ok INTEGER NOT NULL DEFAULT 1,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 created_ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_code_history_ws_ts
+                 ON code_run_history(workspace_key, pinned DESC, created_ts DESC);",
         )?;
         // 兼容旧版 meta.sqlite 无损热升级：为 procedural_skills 自动补充 kind 列
         let _ = conn.execute(
@@ -1701,6 +1716,169 @@ impl MetaStore {
              WHERE workspace_key = ?1",
             params![from_key, to_key, new_label],
         )?;
+        Ok(())
+    }
+
+    // ===== SQL / Python 代码舱持久化运行历史与星标常用片段 =====
+
+    /// 记录一次 SQL / Python 执行历史：若同库已有完全一致代码，则原地刷新时间与回执；非星标记录自动裁剪保留最新 60 条
+    pub fn record_code_run(
+        &self,
+        workspace_key: &str,
+        mode: &str,
+        code: &str,
+        summary: &str,
+        elapsed_ms: u64,
+        ok: bool,
+    ) -> Result<i64> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().timestamp();
+        let existing_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM code_run_history
+                 WHERE workspace_key = ?1 AND mode = ?2 AND code = ?3
+                 ORDER BY pinned DESC, id DESC LIMIT 1",
+                params![workspace_key, mode, trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let id = if let Some(eid) = existing_id {
+            self.conn.execute(
+                "UPDATE code_run_history
+                 SET summary = ?1, elapsed_ms = ?2, ok = ?3, created_ts = ?4
+                 WHERE id = ?5",
+                params![summary, elapsed_ms as i64, if ok { 1i64 } else { 0i64 }, now, eid],
+            )?;
+            eid
+        } else {
+            self.conn.execute(
+                "INSERT INTO code_run_history
+                 (workspace_key, mode, code, summary, elapsed_ms, ok, pinned, created_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![
+                    workspace_key,
+                    mode,
+                    trimmed,
+                    summary,
+                    elapsed_ms as i64,
+                    if ok { 1i64 } else { 0i64 },
+                    now
+                ],
+            )?;
+            self.conn.last_insert_rowid()
+        };
+
+        // 仅裁剪非星标旧记录，保留全部星标常用片段 + 最新 60 条普通执行记录
+        self.conn.execute(
+            "DELETE FROM code_run_history
+             WHERE workspace_key = ?1 AND pinned = 0 AND id NOT IN (
+                 SELECT id FROM code_run_history
+                 WHERE workspace_key = ?1 AND pinned = 0
+                 ORDER BY created_ts DESC, id DESC
+                 LIMIT 60
+             )",
+            params![workspace_key],
+        )?;
+        Ok(id)
+    }
+
+    /// 列出工作区 SQL/Python 运行历史（星标置顶 + 时间倒序）
+    pub fn list_code_run_history(
+        &self,
+        workspace_key: &str,
+        limit: usize,
+    ) -> Result<Vec<CodeRunHistoryItem>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, mode, code, summary, elapsed_ms, ok, pinned, created_ts
+             FROM code_run_history
+             WHERE workspace_key = ?1
+             ORDER BY pinned DESC, created_ts DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![workspace_key, cap], |r| {
+            Ok(CodeRunHistoryItem {
+                id: r.get(0)?,
+                mode: r.get(1)?,
+                code: r.get(2)?,
+                summary: r.get(3)?,
+                elapsed_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                ok: r.get::<_, i64>(5)? != 0,
+                pinned: r.get::<_, i64>(6)? != 0,
+                created_ts: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_pin_code_run(&self, id: i64) -> Result<bool> {
+        let cur: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT pinned FROM code_run_history WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let next = if cur.unwrap_or(0) == 0 { 1i64 } else { 0i64 };
+        self.conn.execute(
+            "UPDATE code_run_history SET pinned = ?1 WHERE id = ?2",
+            params![next, id],
+        )?;
+        Ok(next != 0)
+    }
+
+    pub fn delete_code_run(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM code_run_history WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod code_history_tests {
+    use super::*;
+
+    #[test]
+    fn code_run_history_dedups_stars_and_prunes_unpinned_at_60() -> Result<()> {
+        let store = MetaStore::open(None)?;
+        let ws = "ws_test";
+        let first_id = store.record_code_run(ws, "sql", "SELECT 1;", "1 行", 5, true)?;
+        let same_id = store.record_code_run(ws, "sql", "  SELECT 1;  ", "1 行（重跑）", 3, true)?;
+        assert_eq!(first_id, same_id, "完全相同的代码应原地去重更新");
+
+        assert!(store.toggle_pin_code_run(first_id)?);
+        for i in 0..70 {
+            store.record_code_run(
+                ws,
+                if i % 2 == 0 { "sql" } else { "python" },
+                &format!("SELECT {}", i + 100),
+                "ok",
+                1,
+                true,
+            )?;
+        }
+
+        let items = store.list_code_run_history(ws, 120)?;
+        assert_eq!(items.len(), 61, "应保留 1 条星标 + 最新 60 条非星标");
+        assert_eq!(items[0].id, first_id, "星标记录必须始终置顶");
+        assert!(items[0].pinned);
+
+        store.delete_code_run(first_id)?;
+        let after_del = store.list_code_run_history(ws, 120)?;
+        assert_eq!(after_del.len(), 60);
+        assert!(after_del.iter().all(|x| x.id != first_id));
         Ok(())
     }
 }

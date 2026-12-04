@@ -1139,6 +1139,20 @@ pub struct ProceduralSkill {
     pub created_ts: i64,
 }
 
+/// SQL / Python 双引擎代码舱持久化执行历史条目（支持一键载入、立即复跑与星标收藏）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodeRunHistoryItem {
+    pub id: i64,
+    /// `"sql"` 或 `"python"`
+    pub mode: String,
+    pub code: String,
+    pub summary: String,
+    pub elapsed_ms: u64,
+    pub ok: bool,
+    pub pinned: bool,
+    pub created_ts: i64,
+}
+
 /// 第四道铁闸：出境报文实时透视与 SHA-256 防篡改链记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AirlockAuditRecord {

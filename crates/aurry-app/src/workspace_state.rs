@@ -42,6 +42,7 @@ pub(crate) struct SheetDomainState {
     pub(crate) python_started_at: Option<Instant>,
     pub(crate) python_cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) completion_items_shared: Arc<Mutex<Vec<SchemaCompletionItem>>>,
+    pub(crate) chamber: crate::chamber_workbench::ChamberWorkbenchState,
 
     pub(crate) open_filter_column: Option<(String, f32)>,
     pub(crate) column_filter_input: Entity<InputState>,

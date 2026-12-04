@@ -152,6 +152,8 @@ mod guard {
         ("agent_view.rs", include_str!("agent_view.rs")),
         ("airlock_diff_view.rs", include_str!("airlock_diff_view.rs")),
         ("ascii_pond.rs", include_str!("ascii_pond.rs")),
+        ("chamber_workbench.rs", include_str!("chamber_workbench.rs")),
+        ("command_palette.rs", include_str!("command_palette.rs")),
         ("control_assistant.rs", include_str!("control_assistant.rs")),
         ("control_security.rs", include_str!("control_security.rs")),
         ("control_view.rs", include_str!("control_view.rs")),

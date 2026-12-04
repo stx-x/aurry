@@ -795,6 +795,58 @@ impl KernelHandle {
         );
     }
 
+    /// 异步写入 SQL/Python 运行历史并返回刷新后的历史列表（零 UI 阻塞）
+    pub async fn record_code_run_and_list(
+        &self,
+        mode: String,
+        code: String,
+        summary: String,
+        elapsed_ms: u64,
+        ok: bool,
+    ) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
+        self.call(move |k| {
+            let _ = k.record_code_run(&mode, &code, &summary, elapsed_ms, ok);
+            k.list_code_run_history(80)
+        })
+        .await?
+    }
+
+    pub async fn list_code_run_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
+        self.call(move |k| k.list_code_run_history(limit)).await?
+    }
+
+    pub fn list_code_run_history_blocking(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
+        self.call_blocking(move |k| k.list_code_run_history(limit))?
+    }
+
+    pub async fn toggle_pin_code_run_and_list(
+        &self,
+        id: i64,
+    ) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
+        self.call(move |k| {
+            let _ = k.toggle_pin_code_run(id);
+            k.list_code_run_history(80)
+        })
+        .await?
+    }
+
+    pub async fn delete_code_run_and_list(
+        &self,
+        id: i64,
+    ) -> Result<Vec<aurry_proto::CodeRunHistoryItem>> {
+        self.call(move |k| {
+            let _ = k.delete_code_run(id);
+            k.list_code_run_history(80)
+        })
+        .await?
+    }
+
     /// 优雅且永不死锁的关机收尾：先物理中断全部 DuckDB 算子，再最多等待 2.5 秒完成 CHECKPOINT 落盘
     pub fn shutdown_graceful(&self) {
         self.interrupt_all();

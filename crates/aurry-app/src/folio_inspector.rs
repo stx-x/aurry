@@ -131,6 +131,8 @@ pub(crate) struct FolioDomainState {
     pub(crate) quick_switcher_input: Entity<InputState>,
     /// 数据表单元格超长文本 / JSON 完整透视浮层
     pub(crate) inspected_cell: Option<InspectedCellSnapshot>,
+    /// 全局极速命令面板状态（`⌘P` / `⌘⇧K`）
+    pub(crate) palette: crate::command_palette::CommandPaletteState,
 }
 
 impl FolioDomainState {
@@ -227,6 +229,7 @@ impl FolioDomainState {
             quick_switcher_open: false,
             quick_switcher_input,
             inspected_cell: None,
+            palette: crate::command_palette::CommandPaletteState::init_for_workspace(window, cx),
         }
     }
 }

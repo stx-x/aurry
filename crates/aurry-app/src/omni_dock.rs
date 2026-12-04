@@ -115,6 +115,62 @@ impl AurryWorkspace {
                         ),
                 )
             })
+            // 克制极速命令面板触发胶囊（⌘P / ⌘⇧K 全局直达任意表、指令与配方）
+            .child(
+                div()
+                    .id("top-cmd-palette-btn")
+                    .cursor_pointer()
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(if self.folio.palette.open {
+                        pal.accent_soft
+                    } else {
+                        pal.dock_button()
+                    })
+                    .border_1()
+                    .border_color(if self.folio.palette.open {
+                        pal.accent_border
+                    } else {
+                        pal.border_strong
+                    })
+                    .hover(|s| {
+                        s.bg(pal.dock_button_hover())
+                            .border_color(pal.accent_border)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("全局极速命令面板（⌘P / ⌘⇧K）：直达任意表、列名、指令与配方")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        this.toggle_command_palette(win, cx);
+                    }))
+                    .child(vec_icon(
+                        IconName::Command,
+                        12.0,
+                        if self.folio.palette.open {
+                            pal.accent
+                        } else {
+                            pal.ink_muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.folio.palette.open {
+                                pal.accent
+                            } else {
+                                pal.ink_faint
+                            })
+                            .child(if cfg!(target_os = "macos") { "⌘P" } else { "^P" }),
+                    ),
+            )
             .child(
                 div()
                     .id("top-prefs-icon-btn")

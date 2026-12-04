@@ -12,6 +12,8 @@ mod agent_popovers;
 mod agent_view;
 mod airlock_diff_view;
 mod ascii_pond;
+mod chamber_workbench;
+mod command_palette;
 mod control_assistant;
 mod control_security;
 mod control_view;
@@ -66,6 +68,7 @@ actions!(
         RunActiveSql,
         CopySelectionTsv,
         OpenSheetSearch,
+        OpenCommandPalette,
     ]
 );
 
@@ -98,6 +101,8 @@ fn main() {
                 KeyBinding::new("cmd-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("cmd-f", OpenSheetSearch, None),
+                KeyBinding::new("cmd-p", OpenCommandPalette, None),
+                KeyBinding::new("cmd-shift-k", OpenCommandPalette, None),
                 KeyBinding::new("cmd-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
@@ -113,6 +118,8 @@ fn main() {
                 KeyBinding::new("ctrl-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("ctrl-f", OpenSheetSearch, None),
+                KeyBinding::new("ctrl-p", OpenCommandPalette, None),
+                KeyBinding::new("ctrl-shift-k", OpenCommandPalette, None),
                 KeyBinding::new("ctrl-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 

@@ -36,6 +36,12 @@ impl AurryWorkspace {
             .flex()
             .flex_col()
             .gap(px(6.0))
+            // 顶部 26px 代码舱专业微控轨（模板 · 历史 · SQL 一键物化 / Python 0-Token 配方）
+            .child(self.render_chamber_micro_bar(pal, ts, cx))
+            .when_some(
+                self.render_chamber_active_drawer(pal, ts, cx),
+                |el, drawer| el.child(drawer),
+            )
             // 核心代码编辑区（SQL / Python 各自独立保留草稿与光标，切换零丢失）
             .child(
                 div()
@@ -91,13 +97,47 @@ impl AurryWorkspace {
                             )
                             .child(
                                 div()
-                                    .id("dismiss-sql-err")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sheet.last_sql_error = None;
-                                        cx.notify();
-                                    }))
-                                    .child(vec_icon(IconName::X, 12.0, pal.cinnabar_danger)),
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("ai-fix-sql-err-btn")
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.5))
+                                            .bg(pal.surface)
+                                            .border_1()
+                                            .border_color(pal.cinnabar_danger.opacity(0.45))
+                                            .hover(|s| s.bg(pal.accent_soft).text_color(pal.accent))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.cinnabar_danger)
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.ask_ai_to_fix_sql_error(win, cx);
+                                            }))
+                                            .child(vec_icon(IconName::Sparkles, 10.0, pal.accent))
+                                            .child("AI 修复"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dismiss-sql-err")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sheet.last_sql_error = None;
+                                                cx.notify();
+                                            }))
+                                            .child(vec_icon(
+                                                IconName::X,
+                                                12.0,
+                                                pal.cinnabar_danger,
+                                            )),
+                                    ),
                             ),
                     )
                 })
@@ -245,39 +285,12 @@ impl AurryWorkspace {
                                                         res.summary.clone()
                                                     }),
                                             )
-                                            .when(!res.created_tables.is_empty(), |row| {
-                                                let lbl = res
-                                                    .created_tables
-                                                    .iter()
-                                                    .map(|(n, r)| format!("{}({}行)", n, r))
-                                                    .collect::<Vec<_>>()
-                                                    .join("、");
-                                                row.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(pal.jade_soft)
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.jade_ok)
-                                                        .child(format!("新表: {}", lbl)),
-                                                )
-                                            })
-                                            .when(!res.exported_files.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(pal.accent_soft)
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.accent)
-                                                        .child(format!(
-                                                            "已导出 {} 份",
-                                                            res.exported_files.len()
-                                                        )),
-                                                )
-                                            })
+                                            .child(self.render_py_console_receipt_chips(
+                                                &res.created_tables,
+                                                &res.exported_files,
+                                                pal,
+                                                cx,
+                                            ))
                                             .when(res.charts_count > 0, |row| {
                                                 row.child(
                                                     div()
