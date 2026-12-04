@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aurry_proto::{
-    AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings, AuditReportFormat,
-    AuditReportReceipt, FolioViewMode, FontScale, LlmConfig, PersistedAgentSessionRecord,
-    ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel, SkillKind, TableRef,
-    ThemePreference, UiDensity, VaultPasswordItem, WorkspaceMemoryItem,
+    AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AirlockComplianceTier,
+    AppSettings, AuditReportFormat, AuditReportReceipt, FolioViewMode, FontScale, LlmConfig,
+    PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb, SecurityPosture, SensitivityLevel,
+    SkillKind, TableRef, ThemePreference, UiDensity, VaultPasswordItem, WorkspaceMemoryItem,
 };
 use chrono::{DateTime, Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -305,6 +305,20 @@ impl MetaStore {
     pub fn patch_security_posture(&self, posture: SecurityPosture) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
         s.security_posture = posture;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_airlock_tier(&self, tier: AirlockComplianceTier) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.airlock_tier = tier;
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_airlock_k_floor(&self, k: u32) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.airlock_k_floor = k.clamp(3, 50);
         self.save_settings(&s)?;
         Ok(s)
     }

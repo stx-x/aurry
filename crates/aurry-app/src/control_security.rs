@@ -1,7 +1,9 @@
 //! 设置中心 · 涉密护栏治理模块（总览 / 资产雷达 / 脱敏演练 / 审计防篡改链）
 
 use aurry_agent::simulate_airlock_mask;
-use aurry_proto::{AuditReportFormat, SecurityPosture, SensitivityLevel, WorkbenchAction};
+use aurry_proto::{
+    AirlockComplianceTier, AuditReportFormat, SecurityPosture, SensitivityLevel, WorkbenchAction,
+};
 use aurry_storage::cn_format::{format_audit_timestamp, matches_pinyin_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
@@ -409,6 +411,37 @@ impl AurryWorkspace {
                         },
                     )),
             )
+            // 1.5. Airlock v3 双域盲算合规档位与 k-匿名地板（仅公网空气锁态生效，一键切换）
+            .when(cur_posture == SecurityPosture::PublicAirlock, |col| {
+                let cur_tier = self.snapshot.settings.airlock_tier;
+                let cur_k = self.snapshot.settings.airlock_k_floor;
+                col.child(Self::glass_pane(None, pal).child(
+                    div().p(px(18.0)).flex().flex_col().gap(px(12.0))
+                        .child(div().flex().items_center().justify_between().gap(px(12.0))
+                            .child(Self::pane_header("双域涉密盲算档位（Airlock v3）", cur_tier.desc_cn(), pal.jade_ok, pal, ts))
+                            .child(div().flex().items_center().gap(px(5.0))
+                                .child(div().text_size(px(10.0)).text_color(pal.ink_faint).child("k-匿名地板"))
+                                .children([3u32, 5, 10, 20].into_iter().map(|k| {
+                                    let on = cur_k == k;
+                                    div().id(("k-floor", k as usize)).cursor_pointer().px(px(8.0)).py(px(3.0)).rounded_full()
+                                        .bg(if on { pal.jade_soft } else { pal.glass_pill }).border_1()
+                                        .border_color(if on { pal.jade_ok } else { pal.glass_border })
+                                        .font_family(mono_font_family()).font_features(tabular_nums()).text_size(px(10.0))
+                                        .text_color(if on { pal.jade_ok } else { pal.ink_muted })
+                                        .on_click(cx.listener(move |this, _, win, cx| { this.apply_action(WorkbenchAction::SetAirlockKFloor(k), "用户", win, cx); }))
+                                        .child(format!("k≥{}", k))
+                                }))))
+                        .child(div().flex().gap(px(8.0)).children(AirlockComplianceTier::ALL.into_iter().enumerate().map(|(ti, t)| {
+                            let on = cur_tier == t;
+                            div().id(("airlock-tier", ti)).cursor_pointer().flex_1().px(px(12.0)).py(px(8.0)).rounded(px(10.0))
+                                .bg(if on { pal.jade_soft } else { pal.surface_subtle }).border_1()
+                                .border_color(if on { pal.jade_ok } else { pal.hairline })
+                                .hover(|s| s.border_color(pal.jade_ok.opacity(0.6)))
+                                .on_click(cx.listener(move |this, _, win, cx| { this.apply_action(WorkbenchAction::SetAirlockComplianceTier(t), "用户", win, cx); }))
+                                .child(div().text_size(ts.caption).font_weight(FontWeight::SEMIBOLD).text_color(if on { pal.jade_ok } else { pal.ink_primary }).child(t.label_cn()))
+                        }))),
+                ))
+            })
             // 2. 数据流向全息拓扑 + 三级密级行为矩阵（合并入同一通透玻璃舱，干净有条理）
             .child(
                 Self::glass_pane(None, pal)

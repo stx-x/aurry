@@ -1046,6 +1046,8 @@ impl AurryWorkspace {
                 export_inspect_scroll_handle: UniformListScrollHandle::new(),
                 export_inspect_h_scroll_handle: ScrollHandle::new(),
                 export_schema_filter: None,
+                export_split_column: None,
+                export_split_per_file: false,
             },
             tasks: WorkspaceTasks {
                 action_slot: LatestTask::new(),
@@ -1480,6 +1482,20 @@ impl AurryWorkspace {
                 triggers_ai_suggest = true;
                 self.kernel.patch_latest_snapshot(move |s| {
                     s.settings.security_posture = p;
+                });
+            }
+            WorkbenchAction::SetAirlockComplianceTier(tier) => {
+                let t = *tier;
+                self.snapshot.settings.airlock_tier = t;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.airlock_tier = t;
+                });
+            }
+            WorkbenchAction::SetAirlockKFloor(k) => {
+                let kc = (*k).clamp(3, 50);
+                self.snapshot.settings.airlock_k_floor = kc;
+                self.kernel.patch_latest_snapshot(move |s| {
+                    s.settings.airlock_k_floor = kc;
                 });
             }
             WorkbenchAction::UpdateLlmConfig {

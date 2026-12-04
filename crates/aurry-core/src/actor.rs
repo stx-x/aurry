@@ -106,7 +106,9 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         | WorkbenchAction::SetReducedMotion(_)
         | WorkbenchAction::SetUiDensity(_)
         | WorkbenchAction::SetFolioViewMode(_)
-        | WorkbenchAction::SetSecurityPosture(_) => KernelEvent::SettingsChanged,
+        | WorkbenchAction::SetSecurityPosture(_)
+        | WorkbenchAction::SetAirlockComplianceTier(_)
+        | WorkbenchAction::SetAirlockKFloor(_) => KernelEvent::SettingsChanged,
     }
 }
 
@@ -210,6 +212,12 @@ impl KernelHandle {
                     let cur_gen = k.llm_secret_generation();
                     if last_secret_gen.swap(cur_gen, Ordering::AcqRel) != cur_gen {
                         secret_ref.store(Arc::new(k.active_llm_api_key_secret()));
+                    }
+                    if let Some(fresh_settings) = k.take_dirty_settings() {
+                        let cur = snap_ref.load_full();
+                        let mut next = (*cur).clone();
+                        next.settings = fresh_settings;
+                        snap_ref.store(Arc::new(next));
                     }
                 };
                 while let Some(job) = rx.blocking_recv() {
@@ -559,6 +567,53 @@ impl KernelHandle {
         );
         self.emit_event(KernelEvent::ExportCompleted);
         Ok(receipt)
+    }
+
+    /// 零写锁独立通道按指定维度列拆分导出（多 Sheet 工作簿或每组独立文件，支持中途 `interrupt_export` 立即中止）
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_query_split_by_column_independent(
+        &self,
+        sql: &str,
+        split_column: &str,
+        mode: aurry_proto::SplitExportMode,
+        format: aurry_proto::ExportFormat,
+        target_path_or_dir: &PathBuf,
+        mask_secret_columns: bool,
+        focused_table: Option<&TableRef>,
+    ) -> Result<(ExportReceipt, usize)> {
+        let pool = self.read_pool();
+        let sens_map = self.sensitivity_overrides();
+        let focused = focused_table.cloned();
+        let (receipt, group_count) = pool.export_query_split_by_column_on_pool(
+            sql,
+            split_column,
+            mode,
+            format,
+            target_path_or_dir,
+            mask_secret_columns,
+            200,
+            move |col_name| {
+                if let Some(ref tbl) = focused
+                    && let Some(lv) =
+                        sens_map.get(&(tbl.schema.clone(), tbl.name.clone(), col_name.to_string()))
+                {
+                    return Some(*lv);
+                }
+                sens_map
+                    .iter()
+                    .find(|((_, _, c), _)| c == col_name)
+                    .map(|(_, lv)| *lv)
+            },
+        )?;
+        let receipt_for_actor = receipt.clone();
+        self.fire_and_forget(
+            move |k| {
+                k.record_export_receipt(receipt_for_actor, "用户");
+            },
+            false,
+        );
+        self.emit_event(KernelEvent::ExportCompleted);
+        Ok((receipt, group_count))
     }
 
     /// 零写锁独立通道批量导出多 Sheet Excel 工作簿

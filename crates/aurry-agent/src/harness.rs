@@ -1644,6 +1644,34 @@ pub fn build_pre_exec_approval_request(
     input_code: Option<&str>,
 ) -> Option<ToolApprovalRequest> {
     let args: serde_json::Value = serde_json::from_str(raw_args).unwrap_or(serde_json::Value::Null);
+    if tool_name == "execute_on_real_data" {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("本机真表交付任务");
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("sql");
+        let code = args
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Some(ToolApprovalRequest {
+            title: format!("绝密零知识 · 在真实数据上本机执行（{}）", title),
+            tool_name: tool_name.to_string(),
+            risk: ToolRiskLevel::L1Reversible,
+            summary: format!(
+                "该 {} 逻辑已在合成影子表验证通过。点击「批准生效」将在本机真实表上全速执行，真实结果仅展示在本地工作台与桌面，不向云端回传任何数据值。",
+                mode.to_uppercase()
+            ),
+            target_label: Some(title.to_string()),
+            affected_rows: None,
+            preview_code: code.or_else(|| input_code.map(str::to_string)),
+            is_l2_mutation_preview: false,
+            suggested_new_table: None,
+        });
+    }
     if tool_name == "execute_sql" {
         let sql = args
             .get("sql")
@@ -1799,6 +1827,11 @@ fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<St
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        "execute_on_real_data" => v
+            .get("code")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         _ => serde_json::to_string_pretty(&v)
             .ok()
             .filter(|s| s != "{}" && !s.trim().is_empty()),
@@ -1821,6 +1854,7 @@ fn friendly_tool_label(name: &str) -> &'static str {
         "run_python_cleaning" => "Python 沙箱清洗",
         "query_telemetry_logs" => "检索诊断黑匣子",
         "manage_memory_and_skills" => "读写记忆与口令",
+        "execute_on_real_data" => "本机真表执行（零回传）",
         "update_workbench_settings" => "调整偏好设置",
         _ => "执行工具",
     }
@@ -2027,7 +2061,25 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
         if local_trusted {
             "8. 【内网直连可信态势】上下文与预览配额已全面放开，可充分结合完整表结构与数据细节深度推理。".to_string()
         } else {
-            "8. 【公网零真值空气锁态势】凡标记为涉密的列，其所有单元格真值（含文本、金额/数值、代码、邮箱及分布极值）均已在离开本机前被空气锁替换为不可逆推的会话代号（⟨人名_01⟩ / ⟨密数_01⟩ / ⟨密值_01⟩ 或 FF1 密文）；你无法看到涉密列原始明文，如需在回复或工具参数中引用请原样保留代号，本机界面会自动无损还原。Python 本地沙箱同样严禁 `print()` 整张涉密明细表，请只输出聚合指标与精炼摘要。".to_string()
+            match snap.settings.airlock_tier {
+                aurry_proto::AirlockComplianceTier::Standard => {
+                    "8. 【公网空气锁 · 标准均衡档】涉密列所有单元格真值均已被替换为可逆会话代号（⟨人名_01⟩ / ⟨密数_01⟩ / FF1 密文），并拦截 `LIKE`/切片盲注；如需看脏格式与关联重合度请调用 `inspect_tables`（自动附零真值结构基因 DNA 与 `join_check`）。".to_string()
+                }
+                aurry_proto::AirlockComplianceTier::StrictAudit => {
+                    format!(
+                        "8. 【公网空气锁 · 严格防推断档（k≥{}）】\n\
+                           - 零真值结构基因：`inspect_tables` / `aurry.dna(table)` 会返回 0 明文的模式骨架（如 `_DDD-DDDD-DDDD_`、`¥DD,DDD.DD`）、脏数据雷达与粗化分位，`join_check` / `aurry.join_overlap(...)` 可用盲化哈希精准诊断跨表关联重合度；\n\
+                           - SQL 策略闸门：严禁对涉密列使用 `LIKE` / `SUBSTR` / `= '明文'` / `> 阈值` 等盲注试探，严禁 `MAX`/`MIN`/`STRING_AGG`；对涉密列按公开维度分组做 `SUM`/`AVG`/`MEDIAN` 会自动注入 `HAVING COUNT(*) >= {}`（小样本分组自动隐藏）；如需按前序已返回的代号查询请原样保留 `⟨人名_01⟩` 等代号，内核会自动本地反译；\n\
+                           - Python 物理零明文：沙箱内涉密文本/证件均为确定性代号、涉密数值为保序同比例盲化值（占比/排名/增长率/Z-score 100% 精准）；调用 `aurry.save_sql_table` / `save_table` / `chart` 时内核会自动在本地还原真值呈现给用户。",
+                        snap.settings.airlock_k_floor, snap.settings.airlock_k_floor
+                    )
+                }
+                aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow => {
+                    "8. 【公网空气锁 · 绝密零知识仿真沙箱档】\n\
+                       - 信息论零泄露：你只能看到真实表的结构定义与零真值结构基因 DNA；所有 `execute_sql` 与 `aurry.sql/read_table` 查询均会被内核透明路由至基于结构基因合成的 200 行仿真假表（`__aurry_synth`），0 字节真实数据或真实统计值会发往云端；\n\
+                       - 两阶段交付：请先在仿真表上把 SQL 或 Python 剧本完整跑通并核验语法与清洗逻辑，确认无误后调用 `execute_on_real_data(title, mode='sql'|'python', code=...)` 弹出人工审批卡片；用户点击批准后，本机内核会直接在真实全量表上全速运行并将真实结果仅呈现给用户本人。".to_string()
+                }
+            }
         },
     ];
 

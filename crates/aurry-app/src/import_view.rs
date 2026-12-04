@@ -356,17 +356,43 @@ impl AurryWorkspace {
         let merge_active = session.merge_into_single && selected_count >= 2;
         let add_src = session.add_source_column_on_merge;
 
-        // 实时诊断选中多表的字段结构兼容性（零额外查询，毫秒级反馈）
-        let (schema_exact_match, union_col_count, merged_total_rows) = if merge_active {
+        // 实时诊断选中多表的字段结构兼容性、缺失补空列与跨表类型差异（零额外查询，毫秒级反馈）
+        let (
+            schema_exact_match,
+            union_col_count,
+            common_col_count,
+            partial_cols,
+            type_conflict_cols,
+            merged_total_rows,
+        ) = if merge_active {
             let mut first_cols: Option<HashSet<&str>> = None;
             let mut exact = true;
-            let mut union_set: HashSet<&str> = HashSet::new();
+            let mut col_appearances: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            let mut col_num_flags: std::collections::HashMap<&str, (bool, bool)> =
+                std::collections::HashMap::new();
+            let mut ordered_union: Vec<&str> = Vec::new();
             let mut rows_sum: u64 = 0;
-            for tbl in session.tables.iter().filter(|t| t.selected) {
+            let sel_tbls: Vec<&StagedImportTable> =
+                session.tables.iter().filter(|t| t.selected).collect();
+            let sel_n = sel_tbls.len();
+            for tbl in &sel_tbls {
                 rows_sum += tbl.row_count;
-                let cur_set: HashSet<&str> = tbl.columns.iter().map(|c| c.name.as_str()).collect();
-                for &c in &cur_set {
-                    union_set.insert(c);
+                let mut cur_set: HashSet<&str> = HashSet::new();
+                for c in &tbl.columns {
+                    let nm = c.name.as_str();
+                    if cur_set.insert(nm) {
+                        if !col_appearances.contains_key(nm) {
+                            ordered_union.push(nm);
+                        }
+                        *col_appearances.entry(nm).or_insert(0) += 1;
+                    }
+                    let entry = col_num_flags.entry(nm).or_insert((false, false));
+                    if c.is_numeric {
+                        entry.0 = true;
+                    } else {
+                        entry.1 = true;
+                    }
                 }
                 match &first_cols {
                     None => first_cols = Some(cur_set),
@@ -377,9 +403,23 @@ impl AurryWorkspace {
                     }
                 }
             }
-            (exact, union_set.len(), rows_sum)
+            let common_n = ordered_union
+                .iter()
+                .filter(|&&c| col_appearances.get(c).copied().unwrap_or(0) == sel_n)
+                .count();
+            let partials: Vec<String> = ordered_union
+                .iter()
+                .filter(|&&c| col_appearances.get(c).copied().unwrap_or(0) < sel_n)
+                .map(|&s| s.to_string())
+                .collect();
+            let conflicts: Vec<String> = ordered_union
+                .iter()
+                .filter(|&&c| col_num_flags.get(c).copied() == Some((true, true)))
+                .map(|&s| s.to_string())
+                .collect();
+            (exact, ordered_union.len(), common_n, partials, conflicts, rows_sum)
         } else {
-            (true, 0, 0)
+            (true, 0, 0, Vec::new(), Vec::new(), 0)
         };
 
         let locked_items: Vec<AnyElement> = session
@@ -949,6 +989,69 @@ impl AurryWorkspace {
                                                     )),
                                             ),
                                     )
+                                    // 多表合并字段对齐体检矩阵（共同列 / 缺失自动补空列 / 跨表类型兼容提示）
+                                    .when(!partial_cols.is_empty() || !type_conflict_cols.is_empty(), |align_box| {
+                                        let partial_preview: String = partial_cols
+                                            .iter()
+                                            .take(4)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join("、");
+                                        let more_p = if partial_cols.len() > 4 {
+                                            format!(" 等{}列", partial_cols.len())
+                                        } else {
+                                            String::new()
+                                        };
+                                        let conflict_preview: String = type_conflict_cols
+                                            .iter()
+                                            .take(3)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join("、");
+                                        align_box.child(
+                                            div()
+                                                .px(px(8.5))
+                                                .py(px(6.5))
+                                                .rounded(px(7.5))
+                                                .bg(pal.surface)
+                                                .border_1()
+                                                .border_color(pal.hairline)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.5))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.ink_secondary)
+                                                        .child(format!(
+                                                            "字段对齐：共同列 {} · 并集共 {} 列",
+                                                            common_col_count, union_col_count
+                                                        )),
+                                                )
+                                                .when(!partial_cols.is_empty(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(pal.amber_warn)
+                                                            .child(format!(
+                                                                "缺失补空（NULL）：{}{}",
+                                                                partial_preview, more_p
+                                                            )),
+                                                    )
+                                                })
+                                                .when(!type_conflict_cols.is_empty(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(pal.pulse)
+                                                            .child(format!(
+                                                                "数值/文本跨表兼容：{}",
+                                                                conflict_preview
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    })
                                     // 合并总表名输入框
                                     .child(
                                         div()

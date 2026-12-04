@@ -182,6 +182,35 @@ impl DuckReadConnections {
         crate::io_export::export_query_with_options(&conn, sql, &columns, target_path, options)
     }
 
+    /// 在独立 `export_conn` 上按指定维度列拆分导出（多 Sheet 工作簿或每组独立文件，零阻塞 UI 与写队列）
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_query_split_by_column_on_pool(
+        &self,
+        sql: &str,
+        split_column: &str,
+        mode: aurry_proto::SplitExportMode,
+        format: aurry_proto::ExportFormat,
+        target_path_or_dir: &Path,
+        mask_secret_columns: bool,
+        max_groups: usize,
+        sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
+    ) -> Result<(ExportReceipt, usize)> {
+        self.interrupt_ui();
+        let conn = self.export_conn.lock();
+        let columns = describe_query_columns_zero_scan(&conn, sql, sens_lookup)?;
+        crate::io_export::export_query_split_by_column(
+            &conn,
+            sql,
+            &columns,
+            split_column,
+            mode,
+            format,
+            target_path_or_dir,
+            mask_secret_columns,
+            max_groups,
+        )
+    }
+
     /// 在独立 `export_conn` 上批量导出多 Sheet Excel 工作簿（不阻塞 UI 主线程）
     pub fn export_tables_to_xlsx_workbook_on_pool(
         &self,

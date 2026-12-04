@@ -72,6 +72,7 @@ impl AurryWorkspace {
             // 用户手动执行的本地剧本不设人为超时与调用次数上限，随时可通过「停止」秒断
             timeout_secs: 0,
             max_bridge_calls: 0,
+            ..Default::default()
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let k_for_py = kernel.clone();

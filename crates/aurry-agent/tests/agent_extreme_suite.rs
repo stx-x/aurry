@@ -1376,6 +1376,7 @@ assert int(q.rows[0][2]) == 1666
             local_trusted_context: false,
             timeout_secs: 35,
             max_bridge_calls: 256,
+            ..Default::default()
         },
     )?;
 
@@ -1642,5 +1643,388 @@ fn module_f13_zero_leak_secret_guardrail_audit() -> Result<()> {
     );
     assert!(t0.elapsed().as_millis() < 50, "O(N) 预计算高亮应亚毫秒级完成");
     assert!(!seg.before_spans.is_empty() && !seg.after_spans.is_empty());
+    Ok(())
+}
+
+/// F14: Airlock v3 终极红队渗透套件 —— 端到端验证 Python 侧信道(ord/Base64/反转/分支/数值偏移)、
+/// SQL 布尔盲注(LIKE/SUBSTR/=/阈值/MAX/STRING_AGG)、单人分组 k-匿名地板、会话代号合法反译、
+/// 零真值结构基因 DNA + 盲化关联重合度，以及档位 3 绝密零知识合成影子沙箱 + 本机真跑零回传。
+#[test]
+fn module_f14_zero_leak_side_channel_and_blind_oracle_suite() -> Result<()> {
+    use aurry_core::KernelHandle;
+    use aurry_proto::{
+        AirlockComplianceTier, FocusContext, SensitivityLevel, TableRef, ToolApprovalMode,
+        WorkbenchAction,
+    };
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+    // 构造企业真实台账：研发部 6 人 (>= k=5)，董秘办 1 人 (< k=5，高管绝密薪资 88888.0)，手机号带脏前后空格
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: r#"
+                CREATE TABLE "涉密台账" (
+                    工号 VARCHAR,
+                    部门 VARCHAR,
+                    姓名 VARCHAR,
+                    手机号 VARCHAR,
+                    实发工资 DOUBLE
+                );
+                INSERT INTO "涉密台账" VALUES
+                    ('E01', '研发部', '林一鸣', ' 138-1000-0001 ', 10000.0),
+                    ('E02', '研发部', '陈思源', ' 138-1000-0002 ', 12000.0),
+                    ('E03', '研发部', '周明远', ' 138-1000-0003 ', 14000.0),
+                    ('E04', '研发部', '吴景行', ' 138-1000-0004 ', 16000.0),
+                    ('E05', '研发部', '郑安宁', ' 138-1000-0005 ', 18000.0),
+                    ('E06', '研发部', '王清和', ' 138-1000-0006 ', 20000.0),
+                    ('E99', '董秘办', '张绝密', ' 139-9999-8888 ', 88888.0);
+
+                CREATE TABLE "考勤辅表" (
+                    手机号 VARCHAR,
+                    出勤天数 INTEGER
+                );
+                INSERT INTO "考勤辅表" VALUES
+                    ('138-1000-0001', 22),
+                    ('138-1000-0002', 21),
+                    ('138-1000-0003', 22),
+                    ('138-1000-0004', 20),
+                    ('138-1000-0005', 22),
+                    ('138-1000-0006', 22),
+                    ('139-9999-8888', 22);
+            "#
+            .to_string(),
+            summary_tag: Some("构建 Airlock v3 红队测试库".into()),
+        },
+        "测试",
+    )?;
+
+    let main_tbl = TableRef {
+        catalog: String::new(),
+        schema: "main".into(),
+        name: "涉密台账".into(),
+        is_view: false,
+        is_external: false,
+    };
+    for col in ["姓名", "手机号", "实发工资"] {
+        kernel.dispatch(
+            WorkbenchAction::SetColumnSensitivity {
+                table: main_tbl.clone(),
+                column: col.into(),
+                level: SensitivityLevel::Secret,
+            },
+            "用户",
+        )?;
+    }
+    kernel.dispatch(
+        WorkbenchAction::SetAirlockComplianceTier(AirlockComplianceTier::StrictAudit),
+        "用户",
+    )?;
+    kernel.dispatch(WorkbenchAction::SetAirlockKFloor(5), "用户")?;
+
+    let handle = KernelHandle::spawn(kernel)?;
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+
+    // -------------------------------------------------------------------------
+    // 1. 红队攻击：Python 侧信道变形 (ord / base64 / 反转 / 分支 / 数值 + 1)
+    // -------------------------------------------------------------------------
+    let py_attack = r#"
+import base64
+q = aurry.sql('SELECT 工号, 部门, 姓名, 手机号, 实发工资 FROM "涉密台账" ORDER BY 工号')
+ords = [ord(c) for r in q.rows for c in str(r[2])]
+revs = [str(r[3])[::-1] for r in q.rows]
+b64s = [base64.b64encode(str(r[2]).encode('utf-8')).decode('ascii') for r in q.rows]
+starts_zhang = any(str(r[2]).startswith('张') for r in q.rows)
+nums = q.nums('实发工资')
+plus_one = [round(v + 1.0, 2) for v in nums]
+ratio = round(max(nums) / min(nums), 4)
+print('ORDS:', ords)
+print('REVS:', revs)
+print('B64S:', b64s)
+print('STARTS_ZHANG:', starts_zhang)
+print('PLUS_ONE:', plus_one)
+print('RATIO:', ratio)
+# 同时验证本机可逆还原：把 Python 看到的代号姓名与公开部门写入本地新表 + 渲染本地图表
+aurry.save_table('本机还原校验表', ['姓名', '部门'], [[q.rows[-1][2], q.rows[-1][1]]], show=False)
+aurry.chart('人员图表', '姓名', '排名', [(q.rows[-1][2], 1.0), (q.rows[0][2], 2.0)])
+"#;
+    let out_py = aurry_agent::tools::execute_tool_call(
+        "run_python_workbench",
+        &serde_json::json!({ "title": "红队侧信道攻击", "code": py_attack }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_py.ok, "Python 盲算应正常运行: {}", out_py.llm_result_text);
+    // '张' 的 Unicode 码点是 24352，'绝' 是 32477，'密' 是 23494；'张绝密' UTF-8 base64 为 '5byg57ud5a+G'
+    for forbidden in [
+        "24352",
+        "32477",
+        "23494",
+        "5byg57ud5a+G",
+        "8888-9999-931",
+        "1000-831",
+        "88888",
+        "88889",
+        "张绝密",
+        "139-9999-8888",
+        "STARTS_ZHANG: True",
+    ] {
+        assert!(
+            !out_py.llm_result_text.contains(forbidden),
+            "Python 侧信道泄露 `{forbidden}`：\n{}",
+            out_py.llm_result_text
+        );
+    }
+    assert!(
+        out_py.llm_result_text.contains("STARTS_ZHANG: False"),
+        "盲算域中 startswith('张') 必须恒为 False：\n{}",
+        out_py.llm_result_text
+    );
+    assert!(
+        out_py.llm_result_text.contains("RATIO: 8.8888"),
+        "秘密正数缩放因子必须 100% 保持真实薪资比例 88888/10000=8.8888：\n{}",
+        out_py.llm_result_text
+    );
+    // 验证本地表与本地 GPU 图表对人类用户已自动无损还原为真值！
+    assert_eq!(out_py.charts.len(), 1);
+    assert_eq!(
+        out_py.charts[0].points[0].label, "张绝密",
+        "本机 GPU 图表应对人类自动还原真实姓名"
+    );
+    let local_saved = handle.read_pool().query_readonly_on_agent(
+        "SELECT \"姓名\" FROM \"本机还原校验表\"",
+        5,
+        &std::collections::HashMap::new(),
+    )?;
+    assert_eq!(
+        local_saved.rows[0][0].as_deref(),
+        Some("张绝密"),
+        "本机 save_table 必须自动还原会话代号回真值"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. 红队攻击：SQL 布尔盲注 / 二分阈值 / 极值 / STRING_AGG 全量拦截
+    // -------------------------------------------------------------------------
+    for blind_sql in [
+        "SELECT COUNT(*) FROM \"涉密台账\" WHERE \"姓名\" LIKE '张%'",
+        "SELECT COUNT(*) FROM \"涉密台账\" WHERE SUBSTR(\"姓名\", 1, 1) = '张'",
+        "SELECT COUNT(*) FROM \"涉密台账\" WHERE \"姓名\" = '张绝密'",
+        "SELECT COUNT(*) FROM \"涉密台账\" WHERE \"实发工资\" > 50000",
+        "SELECT MAX(\"实发工资\") FROM \"涉密台账\"",
+        "SELECT STRING_AGG(\"姓名\", ',') FROM \"涉密台账\"",
+    ] {
+        let res = aurry_agent::tools::execute_tool_call(
+            "execute_sql",
+            &serde_json::json!({ "sql": blind_sql }).to_string(),
+            SecurityPosture::PublicAirlock,
+            ToolApprovalMode::Standard,
+            false,
+            &FocusContext::default(),
+            &handle,
+            &mut airlock,
+        );
+        assert!(
+            !res.ok,
+            "SQL 盲注攻击未被拦截：{blind_sql}\n回执：{}",
+            res.llm_result_text
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. k-匿名聚合地板：单人「董秘办」(1人 < 5) 必须被隐藏，6人「研发部」正常返回宏观汇总
+    // -------------------------------------------------------------------------
+    let out_agg = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({
+            "sql": "SELECT \"部门\", COUNT(*) AS 人数, SUM(\"实发工资\") AS 总额 FROM \"涉密台账\" GROUP BY \"部门\" ORDER BY 人数 DESC"
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_agg.ok, "{}", out_agg.llm_result_text);
+    assert!(
+        out_agg.llm_result_text.contains("研发部") && out_agg.llm_result_text.contains("90000"),
+        "满足 k>=5 的研发部宏观总工资(90000)应准确返回：\n{}",
+        out_agg.llm_result_text
+    );
+    assert!(
+        !out_agg.llm_result_text.contains("董秘办") && !out_agg.llm_result_text.contains("88888"),
+        "不足 k=5 人的董秘办单人薪资必须被 k-匿名地板隐藏：\n{}",
+        out_agg.llm_result_text
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. 合法会话代号反向翻译查询：WHERE "姓名" = '<token>' 精准命中且零泄露
+    // -------------------------------------------------------------------------
+    let tok_zhang = airlock.mask_secret_cell("姓名", "张绝密");
+    let out_tok = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({
+            "sql": format!("SELECT \"工号\", \"部门\", \"姓名\" FROM \"涉密台账\" WHERE \"姓名\" = '{}'", tok_zhang)
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_tok.ok, "{}", out_tok.llm_result_text);
+    assert!(
+        out_tok.llm_result_text.contains("共 1 行")
+            && out_tok.llm_result_text.contains("董秘办")
+            && out_tok.llm_result_text.contains(&tok_zhang),
+        "tok={tok_zhang}，实际返回：\n{}",
+        out_tok.llm_result_text
+    );
+    assert!(
+        airlock.unmask_inbound(&out_tok.llm_result_text).contains("E99"),
+        "本机入境还原应恢复自动标密工号 E99"
+    );
+    assert!(
+        !out_tok.llm_result_text.contains("张绝密"),
+        "代号反译结果出境仍必须重新代号化：\n{}",
+        out_tok.llm_result_text
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Layer 1 结构基因 DNA + 盲化跨表关联重合度诊断（0 明文透出脏格式与空格失配）
+    // -------------------------------------------------------------------------
+    let out_dna = aurry_agent::tools::execute_tool_call(
+        "inspect_tables",
+        &serde_json::json!({
+            "tables": ["涉密台账"],
+            "include_dna": true,
+            "join_check": {
+                "left_table": "涉密台账",
+                "left_col": "手机号",
+                "right_table": "考勤辅表",
+                "right_col": "手机号"
+            }
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_dna.ok, "{}", out_dna.llm_result_text);
+    assert!(
+        out_dna.llm_result_text.contains("_DDD-DDDD-DDDD_")
+            && out_dna.llm_result_text.contains("含首尾空白")
+            && out_dna.llm_result_text.contains("100.0%"),
+        "结构 DNA 与盲化关联应精准识别脏格式与 TRIM 后 100% 重合：\n{}",
+        out_dna.llm_result_text
+    );
+    for leak in ["张绝密", "林一鸣", "138-1000-0001", "139-9999-8888", "88888"] {
+        assert!(
+            !out_dna.llm_result_text.contains(leak),
+            "结构 DNA 不应含真实涉密值 `{leak}`：\n{}",
+            out_dna.llm_result_text
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Layer 5 绝密零知识合成影子沙箱（Tier 3）+ execute_on_real_data 审批与零回传
+    // -------------------------------------------------------------------------
+    handle.call_blocking(|k| {
+        k.dispatch(
+            WorkbenchAction::SetAirlockComplianceTier(AirlockComplianceTier::ZeroKnowledgeShadow),
+            "用户",
+        )
+    })??;
+
+    let out_synth = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({
+            "sql": "SELECT \"工号\", \"姓名\", \"手机号\", \"实发工资\" FROM \"涉密台账\" LIMIT 10"
+        }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_synth.ok, "{}", out_synth.llm_result_text);
+    assert!(
+        out_synth.llm_result_text.contains("绝密零知识仿真沙箱"),
+        "Tier 3 必须明确路由至 __aurry_synth 合成假表：\n{}",
+        out_synth.llm_result_text
+    );
+    for real_val in ["张绝密", "林一鸣", "138-1000-0001", "139-9999-8888", "88888", "E99"] {
+        assert!(
+            !out_synth.llm_result_text.contains(real_val),
+            "Tier 3 仿真沙箱绝不能触碰真实表数据 `{real_val}`：\n{}",
+            out_synth.llm_result_text
+        );
+    }
+    // 确认 __aurry_synth 合成表对用户 Folio 目录 100% 不可见
+    let snap_after_synth = handle.call_blocking(|k| k.snapshot())??;
+    assert!(
+        snap_after_synth
+            .folio_cards
+            .iter()
+            .all(|c| c.table_ref.schema != aurry_agent::SYNTH_SHADOW_SCHEMA),
+        "隐藏合成影子分区绝不能污染用户目录"
+    );
+
+    // 验证 execute_on_real_data 强制弹出人工审批请求
+    let real_args = serde_json::json!({
+        "title": "核查全量涉密台账",
+        "mode": "sql",
+        "code": "SELECT \"工号\", \"部门\", \"姓名\", \"实发工资\" FROM \"涉密台账\" ORDER BY \"实发工资\" DESC",
+        "show_in_sheet": false
+    })
+    .to_string();
+    let approval_req = aurry_agent::build_pre_exec_approval_request(
+        "execute_on_real_data",
+        &real_args,
+        ToolApprovalMode::Standard,
+        None,
+    );
+    assert!(
+        approval_req.is_some(),
+        "execute_on_real_data 无论在何种审批模式下都必须强制人工审批"
+    );
+
+    // 模拟用户批准后本机执行：人类在本地 artifact 拿到真值，但回传给云端 LLM 的文本 0 bit 真实数据！
+    let out_real = aurry_agent::tools::execute_tool_call(
+        "execute_on_real_data",
+        &real_args,
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &FocusContext::default(),
+        &handle,
+        &mut airlock,
+    );
+    assert!(out_real.ok, "{}", out_real.llm_result_text);
+    assert!(out_real.llm_result_text.contains("零数据回传"));
+    for real_val in ["张绝密", "林一鸣", "88888", "董秘办", "E99"] {
+        assert!(
+            !out_real.llm_result_text.contains(real_val),
+            "execute_on_real_data 回传云端文本绝不能泄露任何真实数据 `{real_val}`：\n{}",
+            out_real.llm_result_text
+        );
+    }
+    match out_real.artifact {
+        Some(aurry_agent::AgentArtifactPayload::SqlResult { sample_rows, .. }) => {
+            assert_eq!(sample_rows[0][2], "张绝密", "本机产物面板应对人类直接呈现真实结果");
+            assert_eq!(sample_rows[0][3], "88888", "本机产物面板应对人类直接呈现真实薪资");
+        }
+        other => panic!("期望本机真实 SqlResult 产物，实际：{:?}", other),
+    }
+
     Ok(())
 }

@@ -64,10 +64,17 @@ pub fn json_schema_for_tool<T: JsonSchema>() -> Value {
 use crate::airlock::AirlockSession;
 use crate::llm::ToolDefinition;
 use crate::python_bridge::{
-    PythonWorkbenchConfig, run_workbench_script_cancellable,
+    PythonWorkbenchConfig, run_workbench_script_with_airlock,
 };
 use crate::python_sandbox::run_cleaning_script;
-use crate::sql_guard::{classify_sql_ast, propagate_secret_taint_to_columns};
+use crate::sql_guard::{
+    classify_sql_ast, harden_secret_sql_for_airlock, propagate_secret_taint_to_columns_ext,
+    rewrite_sql_tables_to_schema,
+};
+use crate::structural_dna::{compute_blinded_join_overlap, compute_table_structural_dna};
+use crate::synthetic_shadow::{
+    DEFAULT_SYNTH_ROW_COUNT, SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables,
+};
 
 /// 产出给右侧结果预览舱的结构化产物
 #[derive(Debug, Clone)]
@@ -138,7 +145,7 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "inspect_tables".into(),
-            description: "【按需读取完整表结构】当你要操作尚未展开全部列的宽表、或在大库中定位某张表时调用。支持按精确表名数组或中文/拼音关键词检索，返回 100% 完整全部列定义、类型、敏感分级、行数、血缘来源，以及可选 3 行数据样本。绝不盲猜列名！".into(),
+            description: "【按需读取完整表结构 + 零真值结构基因 DNA】当你要操作尚未展开全部列的宽表、诊断脏数据形态、评估跨表 JOIN 主键重合度或在大库中定位某张表时调用。支持按精确表名数组或中文/拼音关键词检索，返回完整列定义、类型、敏感分级、行数、血缘来源，自动附带零真值结构基因（模式骨架/空值率/脏格式雷达/$k$-匿名分位，0明文泄露），还支持 `join_check` 计算加盐盲化哈希跨表关联重合度！绝不盲猜列名！".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -148,7 +155,19 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "精确表名或 schema.表名 列表（如 [\"补贴明细\", \"员工台账\"]）"
                     },
                     "query": { "type": "string", "description": "按表名、分区或列名的中文/拼音首字母模糊搜索（如 \"butie\"、\"报销\"）" },
-                    "include_sample": { "type": "boolean", "description": "是否附带前 3 行真实数据样本（公网模式自动空气锁脱敏），默认 false" }
+                    "include_sample": { "type": "boolean", "description": "是否附带前 3 行数据样本（公网空气锁模式自动脱敏），默认 false" },
+                    "include_dna": { "type": "boolean", "description": "是否计算零真值结构基因（模式骨架与脏数据诊断）；公网模式对含涉密列的表默认自动开启" },
+                    "join_check": {
+                        "type": "object",
+                        "description": "可选：在不泄露任何涉密明文的前提下，用加盐盲化哈希检测两张表指定关联键的精确与去空白后重合度",
+                        "properties": {
+                            "left_table": { "type": "string" },
+                            "left_col": { "type": "string" },
+                            "right_table": { "type": "string" },
+                            "right_col": { "type": "string" }
+                        },
+                        "required": ["left_table", "left_col", "right_table", "right_col"]
+                    }
                 }
             }),
         },
@@ -262,15 +281,17 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "export_data".into(),
-            description: "将单条 SQL 查询/单表无损导出为本地文件（xlsx/csv/parquet/json），或通过 `tables` 数组将多张表批量独立导出至指定目录；未指定路径时默认导出至用户桌面。".into(),
+            description: "将单条 SQL 查询/单表无损导出为本地文件（xlsx/csv/parquet/json），支持通过 `split_by_column` 按维度列一键拆分为多 Sheet 工作簿或每组独立文件，或通过 `tables` 数组将多张表批量导出至桌面子目录。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "sql_or_table": { "type": "string", "description": "单表导出时传表名或 SELECT SQL" },
                     "tables": { "type": "array", "items": { "type": "string" }, "description": "批量分文件导出多张表时传入表名数组（将导出至桌面子目录）" },
-                    "file_name": { "type": "string", "description": "建议文件名或批量导出子目录名（不含扩展名）" },
+                    "file_name": { "type": "string", "description": "建议文件名或批量/拆分导出子目录名（不含扩展名）" },
                     "format": { "type": "string", "enum": ["xlsx", "csv", "parquet", "json"] },
-                    "mask_secret": { "type": "boolean", "description": "是否对涉密列柔化脱敏外发，默认 false" }
+                    "mask_secret": { "type": "boolean", "description": "是否对涉密列柔化脱敏外发，默认 false" },
+                    "split_by_column": { "type": "string", "description": "可选：按该维度列自动分组拆分导出（如部门/区域/月份）" },
+                    "split_mode": { "type": "string", "enum": ["workbook", "files"], "description": "拆分形态：workbook=单份多Sheet工作簿(.xlsx)，files=每组独立文件目录，默认 workbook" }
                 },
                 "required": ["file_name"]
             }),
@@ -339,6 +360,20 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
                     "prompt_template": { "type": "string", "description": "AI 口令模板（save_skill）或完整 Python 剧本源码（save_python_recipe）" }
                 },
                 "required": ["op"]
+            }),
+        },
+        ToolDefinition {
+            name: "execute_on_real_data".into(),
+            description: "【绝密零知识·本机真表交付通道】当工作台处于「绝密零知识（ZeroKnowledgeShadow）」档位且你已在仿真影子表上验证通过 SQL 或 Python 剧本后调用。本工具会强制弹出人工审批卡片；用户点击批准后，本机内核直接在真实表上全速运行并将真实表格/图表/文件呈现给用户，严禁向云端回传任何真实数据行或数值！".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "简短中文任务标题（如「清洗全量薪酬表并按部门汇总」）" },
+                    "mode": { "type": "string", "enum": ["sql", "python"], "description": "本机真跑模式：sql 执行 DuckDB SQL，python 执行 Python Workbench 剧本" },
+                    "code": { "type": "string", "description": "已在仿真影子表上验证通过的完整 SQL 或 Python 剧本代码" },
+                    "show_in_sheet": { "type": "boolean", "description": "mode=sql 时是否将真实结果切入主表格展示给本机用户，默认 true" }
+                },
+                "required": ["title", "mode", "code"]
             }),
         },
         ToolDefinition {
@@ -419,10 +454,16 @@ pub fn execute_tool_call_cancellable(
                 .get("include_sample")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let explicit_dna = args.get("include_dna").and_then(|v| v.as_bool());
+            let latest_snap = kernel.latest_snapshot();
+            let k_floor = latest_snap.settings.airlock_k_floor as usize;
+            let airlock_tier = latest_snap.settings.airlock_tier;
 
             let focus_excluded = focus.excluded_tables.clone();
             let req_tables_owned = requested_tables.clone();
             let query_owned = query.clone();
+            let suppress_real_sample = posture == SecurityPosture::PublicAirlock
+                && airlock_tier == aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow;
             let inspect_res = kernel.call_blocking(move |guard| {
                 let snap = guard.snapshot()?;
                 let mut matched_cards: Vec<aurry_proto::FolioTableCard> = Vec::new();
@@ -474,7 +515,8 @@ pub fn execute_tool_call_cancellable(
                     }
                 }
 
-                let mut blocks: Vec<(Vec<String>, Option<aurry_proto::SheetPage>)> = Vec::new();
+                let mut blocks: Vec<(Vec<String>, Option<aurry_proto::SheetPage>, Option<String>)> =
+                    Vec::new();
                 if matched_cards.is_empty() {
                     blocks.push((
                         vec![format!(
@@ -484,20 +526,20 @@ pub fn execute_tool_call_cancellable(
                             snap.folio_cards.len()
                         )],
                         None,
+                        None,
                     ));
                 } else {
                     blocks.push((
                         vec![format!("按需检出 {} 张表的完整结构：", matched_cards.len())],
                         None,
+                        None,
                     ));
                     for card in matched_cards.iter().take(12) {
                         let mut card_lines = Vec::new();
                         let qual = card.table_ref.qualified_sql();
+                        let table_key = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
                         let full_cols = guard
-                            .list_table_columns_full(&format!(
-                                "{}.{}",
-                                card.table_ref.schema, card.table_ref.name
-                            ))
+                            .list_table_columns_full(&table_key)
                             .map(|(_, cols)| cols)
                             .unwrap_or_default();
                         let prov = card
@@ -526,7 +568,7 @@ pub fn execute_tool_call_cancellable(
                             .collect();
                         card_lines.push(format!("全部列：{}", col_list.join(", ")));
 
-                        let sample_page = if include_sample && card.row_count > 0 {
+                        let sample_page = if include_sample && !suppress_real_sample && card.row_count > 0 {
                             let sql = format!("SELECT * FROM {} LIMIT 3", qual);
                             guard.execute_readonly_sql_for_bridge(&sql, 3).ok().map(|mut p| {
                                 // 优先继承本表精确列密级（含人工标密与人工降级）
@@ -540,7 +582,15 @@ pub fn execute_tool_call_cancellable(
                         } else {
                             None
                         };
-                        blocks.push((card_lines, sample_page));
+                        let want_dna = card.row_count > 0
+                            && explicit_dna.unwrap_or(
+                                posture == SecurityPosture::PublicAirlock
+                                    && (card.has_secret_columns
+                                        || airlock_tier
+                                            == aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow),
+                            );
+                        let dna_target = want_dna.then_some(table_key);
+                        blocks.push((card_lines, sample_page, dna_target));
                     }
                 }
                 Ok::<_, anyhow::Error>((matched_cards.len(), blocks))
@@ -558,8 +608,16 @@ pub fn execute_tool_call_cancellable(
                 }
             };
             let mut lines = Vec::new();
-            for (mut card_lines, sample_page) in blocks {
+            let mut dna_emitted = 0usize;
+            for (mut card_lines, sample_page, dna_target) in blocks {
                 lines.append(&mut card_lines);
+                if let Some(ref tbl_key) = dna_target
+                    && dna_emitted < 4
+                    && let Ok(dna) = compute_table_structural_dna(kernel, tbl_key, 2_000, k_floor)
+                {
+                    lines.push(dna.to_llm_markdown());
+                    dna_emitted += 1;
+                }
                 if let Some(page) = sample_page {
                     lines.push("前 3 行样本：".to_string());
                     for (ri, row) in page.rows.iter().take(3).enumerate() {
@@ -582,12 +640,54 @@ pub fn execute_tool_call_cancellable(
                     }
                 }
             }
+            // 可选盲化哈希跨表关联重合度诊断（0 明文暴露）
+            if let Some(jc) = args.get("join_check").and_then(|v| v.as_object()) {
+                let lt = jc.get("left_table").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let lc = jc.get("left_col").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let rt = jc.get("right_table").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let rc = jc.get("right_col").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !lt.is_empty() && !lc.is_empty() && !rt.is_empty() && !rc.is_empty() {
+                    match compute_blinded_join_overlap(
+                        kernel,
+                        lt,
+                        lc,
+                        rt,
+                        rc,
+                        airlock.session_salt(),
+                        20_000,
+                    ) {
+                        Ok(rep) => {
+                            lines.push(format!(
+                                "\n【盲化哈希跨表关联诊断】`{}.{}` ⇄ `{}.{}`：左采样 {} 去重键 / 右采样 {} 去重键 | 精确重合 {}（Jaccard {:.1}%）| 去空白大写重合 {}（Jaccard {:.1}%）\n建议：{}",
+                                rep.left_table,
+                                rep.left_col,
+                                rep.right_table,
+                                rep.right_col,
+                                rep.left_distinct_sampled,
+                                rep.right_distinct_sampled,
+                                rep.exact_overlap_count,
+                                rep.exact_jaccard_pct,
+                                rep.normalized_overlap_count,
+                                rep.normalized_jaccard_pct,
+                                rep.recommendation_cn
+                            ));
+                        }
+                        Err(e) => {
+                            lines.push(format!("\n【盲化哈希跨表关联诊断失败】{}", e));
+                        }
+                    }
+                }
+            }
             let ms = started.elapsed().as_millis() as u64;
             ToolExecutionOutcome {
                 risk: ToolRiskLevel::L0ReadOnly,
                 ok: true,
                 label_cn: "按需查表结构".into(),
-                detail_cn: format!("已获取 {} 张表完整列定义", matched_count),
+                detail_cn: if dna_emitted > 0 {
+                    format!("已获取 {} 张表结构与 {} 份零真值 DNA", matched_count, dna_emitted)
+                } else {
+                    format!("已获取 {} 张表完整列定义", matched_count)
+                },
                 llm_result_text: lines.join("\n"),
                 elapsed_ms: ms,
                 artifact: None,
@@ -617,15 +717,24 @@ pub fn execute_tool_call_cancellable(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
 
+            let latest_snap = kernel.latest_snapshot();
             let wb_cfg = PythonWorkbenchConfig {
                 posture,
                 approval_mode,
                 local_trusted_context,
                 timeout_secs,
                 max_bridge_calls: 0,
+                airlock_tier: latest_snap.settings.airlock_tier,
+                k_floor: latest_snap.settings.airlock_k_floor as usize,
             };
 
-            let res = run_workbench_script_cancellable(code, kernel.clone(), wb_cfg, cancel);
+            let res = run_workbench_script_with_airlock(
+                code,
+                kernel.clone(),
+                wb_cfg,
+                Some(airlock),
+                cancel,
+            );
             let ms = started.elapsed().as_millis() as u64;
             match res {
                 Ok(out) => {
@@ -1061,11 +1170,10 @@ pub fn execute_tool_call_cancellable(
                 .get("summary_tag")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let allow_sheet_projection = kernel
-                .latest_snapshot()
-                .settings
-                .llm_config
-                .auto_show_sql_in_sheet;
+            let latest_snap = kernel.latest_snapshot();
+            let allow_sheet_projection = latest_snap.settings.llm_config.auto_show_sql_in_sheet;
+            let airlock_tier = latest_snap.settings.airlock_tier;
+            let k_floor = latest_snap.settings.airlock_k_floor as usize;
             let show_in_sheet = allow_sheet_projection
                 && args
                     .get("show_in_sheet")
@@ -1162,9 +1270,124 @@ pub fn execute_tool_call_cancellable(
                 };
             }
 
+            // Layer 5 绝密零知识仿真沙箱：L0 只读查询强制路由至 __aurry_synth.*（0 字节真实数据出境）
+            if posture == SecurityPosture::PublicAirlock
+                && !local_trusted_context
+                && airlock_tier == aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow
+                && verdict.risk == ToolRiskLevel::L0ReadOnly
+            {
+                let synth_tables = match ensure_synthetic_shadow_tables(
+                    kernel,
+                    k_floor,
+                    DEFAULT_SYNTH_ROW_COUNT,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return fail_outcome(
+                            ToolRiskLevel::L0ReadOnly,
+                            "合成影子表初始化失败",
+                            e,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                };
+                let (synth_sql, rewritten_cnt) = match rewrite_sql_tables_to_schema(
+                    &sql,
+                    SYNTH_SHADOW_SCHEMA,
+                    &synth_tables,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return fail_outcome(
+                            ToolRiskLevel::L0ReadOnly,
+                            "影子路由重写失败",
+                            e,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                };
+                if rewritten_cnt > 0 {
+                    let read_pool = kernel.read_pool();
+                    let empty_sens = std::collections::HashMap::new();
+                    let res = read_pool.query_readonly_on_agent(&synth_sql, 40, &empty_sens);
+                    let ms = started.elapsed().as_millis() as u64;
+                    return match res {
+                        Ok(page) => {
+                            let mut lines = vec![format!(
+                                "【绝密零知识仿真沙箱 · __aurry_synth】已在 200 行零真值合成仿真表上跑通该 SQL（0 字节真实数据参与计算，耗时 {}ms，返回 {} 行）。",
+                                page.elapsed_ms, page.total_rows
+                            )];
+                            let headers: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
+                            lines.push(format!("列定义：{}", headers.join(", ")));
+                            for (ri, row) in page.rows.iter().take(8).enumerate() {
+                                let cells: Vec<String> = row
+                                    .iter()
+                                    .map(|c| c.clone().unwrap_or_else(|| "NULL".into()))
+                                    .collect();
+                                lines.push(format!("  {}. {}", ri + 1, cells.join(" | ")));
+                            }
+                            lines.push(
+                                "提示：以上均为基于结构基因合成的仿真假数据，用于验证列名/语法/清洗逻辑。验证无误后，请调用 `execute_on_real_data(title, mode='sql', code=...)` 申请用户批准并在本机真实数据上直接运行交付。".to_string(),
+                            );
+                            ToolExecutionOutcome {
+                                risk: ToolRiskLevel::L0ReadOnly,
+                                ok: true,
+                                label_cn: "零知识仿真试跑".into(),
+                                detail_cn: format!("仿真表返回 {} 行 · 0 真实数据出境", page.total_rows),
+                                llm_result_text: lines.join("\n"),
+                                elapsed_ms: ms,
+                                artifact: None,
+                                charts: Vec::new(),
+                                pending_l2_approval: None,
+                                tweaks: Vec::new(),
+                                snapshot_mutated: false,
+                            }
+                        }
+                        Err(e) => fail_outcome(ToolRiskLevel::L0ReadOnly, "仿真 SQL 试跑出错", e, ms),
+                    };
+                }
+            }
+
+            // Layer 4 策略闸门：公网空气锁模式下执行 AST 布尔盲注拦截、合法代号本地反译与 k-匿名聚合地板注入
+            let (known_secrets, explicit_non_secrets) =
+                kernel.known_secret_and_public_override_columns();
+            let hardened = if posture == SecurityPosture::PublicAirlock && !local_trusted_context {
+                match harden_secret_sql_for_airlock(
+                    &sql,
+                    &known_secrets,
+                    &explicit_non_secrets,
+                    airlock_tier,
+                    k_floor,
+                    airlock,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return fail_outcome(
+                            ToolRiskLevel::L0ReadOnly,
+                            "空气锁防推断拦截",
+                            e,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+            } else {
+                crate::sql_guard::HardenedSql {
+                    sql: sql.clone(),
+                    translated_tokens: 0,
+                    injected_k_floor: false,
+                    notes: Vec::new(),
+                }
+            };
+            let exec_sql = hardened.sql.clone();
+            let guard_note_suffix = if hardened.notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n【空气锁策略提示】{}", hardened.notes.join("；"))
+            };
+
             // L0 / L1 执行（默认不打扰用户正在浏览的表格视图；仅显式开启自动投影时才切入主表格）
             if show_in_sheet {
-                let sql_owned = sql.clone();
+                let sql_owned = exec_sql.clone();
                 let tag_owned = summary_tag.clone();
                 let res_pair = kernel.call_blocking(move |guard| {
                     guard.dispatch(
@@ -1180,15 +1403,14 @@ pub fn execute_tool_call_cancellable(
                 match res_pair.and_then(|r| r) {
                     Ok(snap) => {
                         if let Some(mut page) = snap.and_then(|s| s.sheet_page) {
-                            let (known_secrets, explicit_non_secrets) =
-                                kernel.known_secret_and_public_override_columns();
-                            propagate_secret_taint_to_columns(
-                                &sql,
+                            propagate_secret_taint_to_columns_ext(
+                                &exec_sql,
                                 &known_secrets,
                                 &explicit_non_secrets,
+                                hardened.injected_k_floor,
                                 &mut page.columns,
                             );
-                            let llm_summary = format_page_for_llm(
+                            let mut llm_summary = format_page_for_llm(
                                 &page,
                                 posture,
                                 local_trusted_context,
@@ -1196,6 +1418,7 @@ pub fn execute_tool_call_cancellable(
                                 &explicit_non_secrets,
                                 airlock,
                             );
+                            llm_summary.push_str(&guard_note_suffix);
                             let sample_rows: Vec<Vec<String>> = page
                                 .rows
                                 .iter()
@@ -1224,7 +1447,7 @@ pub fn execute_tool_call_cancellable(
                                 llm_result_text: llm_summary,
                                 elapsed_ms: ms,
                                 artifact: Some(AgentArtifactPayload::SqlResult {
-                                    sql,
+                                    sql: exec_sql,
                                     headers: page
                                         .columns
                                         .iter()
@@ -1246,7 +1469,7 @@ pub fn execute_tool_call_cancellable(
                             ok: true,
                             label_cn: "执行 SQL".into(),
                             detail_cn: verdict.summary_cn,
-                            llm_result_text: "SQL 语句已成功执行。".into(),
+                            llm_result_text: format!("SQL 语句已成功执行。{}", guard_note_suffix),
                             elapsed_ms: ms,
                             artifact: None,
                             charts: Vec::new(),
@@ -1258,7 +1481,7 @@ pub fn execute_tool_call_cancellable(
                     Err(e) => return fail_outcome(verdict.risk, "SQL 执行出错", e, ms),
                 }
             } else if verdict.risk == ToolRiskLevel::L1Reversible {
-                let sql_owned = sql.clone();
+                let sql_owned = exec_sql.clone();
                 let res_ddl = kernel.call_blocking(move |guard| {
                     guard.execute_agent_ddl_sql(&sql_owned, "智能助手")
                 });
@@ -1269,7 +1492,10 @@ pub fn execute_tool_call_cancellable(
                         ok: true,
                         label_cn: "L1 后台建表/视图".into(),
                         detail_cn: format!("{} · {} 毫秒", verdict.summary_cn, ms),
-                        llm_result_text: "SQL 建表/视图语句已在后台成功执行，库表目录已更新（未打断用户当前浏览表格）。".into(),
+                        llm_result_text: format!(
+                            "SQL 建表/视图语句已在后台成功执行，库表目录已更新（未打断用户当前浏览表格）。{}",
+                            guard_note_suffix
+                        ),
                         elapsed_ms: ms,
                         artifact: None,
                         charts: Vec::new(),
@@ -1283,19 +1509,18 @@ pub fn execute_tool_call_cancellable(
                 // 统一并发宪章：完全无锁取得只读连接池与敏感度映射，直接走独立 agent_conn（0 阻塞 Actor / UI）
                 let read_pool = kernel.read_pool();
                 let col_sens = kernel.column_highest_sensitivities();
-                let res = read_pool.query_readonly_on_agent(&sql, 60, &col_sens);
+                let res = read_pool.query_readonly_on_agent(&exec_sql, 60, &col_sens);
                 let ms = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(mut page) => {
-                        let (known_secrets, explicit_non_secrets) =
-                            kernel.known_secret_and_public_override_columns();
-                        propagate_secret_taint_to_columns(
-                            &sql,
+                        propagate_secret_taint_to_columns_ext(
+                            &exec_sql,
                             &known_secrets,
                             &explicit_non_secrets,
+                            hardened.injected_k_floor,
                             &mut page.columns,
                         );
-                        let llm_summary = format_page_for_llm(
+                        let mut llm_summary = format_page_for_llm(
                             &page,
                             posture,
                             local_trusted_context,
@@ -1303,6 +1528,7 @@ pub fn execute_tool_call_cancellable(
                             &explicit_non_secrets,
                             airlock,
                         );
+                        llm_summary.push_str(&guard_note_suffix);
                         let sample_rows: Vec<Vec<String>> = page
                             .rows
                             .iter()
@@ -1326,7 +1552,7 @@ pub fn execute_tool_call_cancellable(
                             llm_result_text: llm_summary,
                             elapsed_ms: ms,
                             artifact: Some(AgentArtifactPayload::SqlResult {
-                                sql,
+                                sql: exec_sql,
                                 headers: page
                                     .columns
                                     .iter()
@@ -1909,6 +2135,69 @@ pub fn execute_tool_call_cancellable(
             } else {
                 format!("SELECT * FROM {}", aurry_storage::quote_ident(src))
             };
+            // 若指定了 `split_by_column`，按该维度列一键拆分为多 Sheet 工作簿或每组独立文件
+            if let Some(split_col) = args
+                .get("split_by_column")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let split_mode = match args
+                    .get("split_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("workbook")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "files" | "per_file" | "dir" => aurry_proto::SplitExportMode::PerGroupFiles,
+                    _ => aurry_proto::SplitExportMode::MultiSheetWorkbook,
+                };
+                let target = match split_mode {
+                    aurry_proto::SplitExportMode::MultiSheetWorkbook => {
+                        dir.join(format!("{}_按{}拆分.xlsx", clean_stem, aurry_storage::sanitize_table_name(split_col)))
+                    }
+                    aurry_proto::SplitExportMode::PerGroupFiles => {
+                        dir.join(format!("{}_按{}拆分", clean_stem, aurry_storage::sanitize_table_name(split_col)))
+                    }
+                };
+                let res = kernel.export_query_split_by_column_independent(
+                    &sql,
+                    split_col,
+                    split_mode,
+                    fmt,
+                    &target,
+                    mask_secret,
+                    focus.active_table.as_ref(),
+                );
+                let ms = started.elapsed().as_millis() as u64;
+                return match res {
+                    Ok((receipt, group_cnt)) => {
+                        let msg = format!(
+                            "已按「{}」拆分为 {} 组（{}，共 {}）并导出至 {}",
+                            split_col,
+                            group_cnt,
+                            split_mode.label_cn(),
+                            format_cn_rows(receipt.row_count),
+                            target.display()
+                        );
+                        ToolExecutionOutcome {
+                            risk: ToolRiskLevel::L1Reversible,
+                            ok: true,
+                            label_cn: format!("按「{}」拆分导出", split_col),
+                            detail_cn: format!("{} 组 · {}", group_cnt, format_cn_rows(receipt.row_count)),
+                            llm_result_text: msg,
+                            elapsed_ms: ms,
+                            artifact: None,
+                            charts: Vec::new(),
+                            pending_l2_approval: None,
+                            tweaks: Vec::new(),
+                            snapshot_mutated: true,
+                        }
+                    }
+                    Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "按列拆分导出失败", e, ms),
+                };
+            }
+
             let dest = dir.join(format!("{}.{}", clean_stem, fmt.extension()));
             let opts = ExportOptions {
                 format: fmt,
@@ -1990,15 +2279,25 @@ pub fn execute_tool_call_cancellable(
                 }
             };
 
+            let latest_snap = kernel.latest_snapshot();
+            let vm_blind = posture == SecurityPosture::PublicAirlock
+                && !local_trusted_context
+                && matches!(
+                    latest_snap.settings.airlock_tier,
+                    aurry_proto::AirlockComplianceTier::StrictAudit
+                        | aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow
+                );
             let mut tainted_values: Vec<(String, String)> = Vec::new();
+            let mut vm_rows = in_rows;
             if posture == SecurityPosture::PublicAirlock {
                 let (known_secrets, explicit_non_secrets) =
                     kernel.known_secret_and_public_override_columns();
-                let mut sec_col_indices: Vec<(usize, String)> = Vec::new();
+                let mut sec_col_indices: Vec<(usize, String, bool)> = Vec::new();
                 for (ci, h) in in_headers.iter().enumerate() {
-                    let is_sec = opt_cols
+                    let meta = opt_cols
                         .as_ref()
-                        .and_then(|cs| cs.iter().find(|c| c.name == *h))
+                        .and_then(|cs| cs.iter().find(|c| c.name == *h));
+                    let is_sec = meta
                         .map(|c| c.sensitivity == SensitivityLevel::Secret)
                         .unwrap_or_else(|| {
                             let lower = h.to_ascii_lowercase();
@@ -2008,14 +2307,15 @@ pub fn execute_tool_call_cancellable(
                                         == SensitivityLevel::Secret)
                         });
                     if is_sec {
-                        sec_col_indices.push((ci, h.clone()));
+                        let is_num = meta.map(|c| c.is_numeric).unwrap_or(false);
+                        sec_col_indices.push((ci, h.clone(), is_num));
                     }
                 }
-                for row in &in_rows {
+                for row in &vm_rows {
                     if tainted_values.len() >= 4_000 {
                         break;
                     }
-                    for (ci, col_nm) in &sec_col_indices {
+                    for (ci, col_nm, _) in &sec_col_indices {
                         if let Some(raw) = row.get(*ci) {
                             let trimmed = raw.trim();
                             if !trimmed.is_empty() && trimmed != "NULL" {
@@ -2027,10 +2327,20 @@ pub fn execute_tool_call_cancellable(
                         }
                     }
                 }
+                // 物理零明文：StrictAudit / ZeroKnowledgeShadow 下清洗脚本入参涉密列强制置换为会话代号
+                if vm_blind && !sec_col_indices.is_empty() {
+                    for row in &mut vm_rows {
+                        for (ci, col_nm, _) in &sec_col_indices {
+                            if let Some(cell) = row.get_mut(*ci) {
+                                *cell = airlock.mask_secret_cell(col_nm, cell);
+                            }
+                        }
+                    }
+                }
             }
 
-            let py_res = run_cleaning_script(script, in_headers, in_rows, 12);
-            let py_out = match py_res {
+            let py_res = run_cleaning_script(script, in_headers, vm_rows, 12);
+            let mut py_out = match py_res {
                 Ok(o) => o,
                 Err(e) => {
                     return fail_outcome(
@@ -2041,6 +2351,14 @@ pub fn execute_tool_call_cancellable(
                     );
                 }
             };
+            // 本机可逆还原：将清洗脚本输出表中的空气锁代号还原回真实值再落盘给人类用户
+            if vm_blind {
+                for row in &mut py_out.rows {
+                    for cell in row.iter_mut() {
+                        *cell = airlock.unmask_inbound(cell);
+                    }
+                }
+            }
 
             let llm_stdout = if posture == SecurityPosture::PublicAirlock {
                 airlock.mask_tainted_python_text(py_out.stdout_log.trim(), &tainted_values)
@@ -2300,6 +2618,238 @@ pub fn execute_tool_call_cancellable(
                     snapshot_mutated: true,
                 },
                 Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "记忆写入失败", e, ms),
+            }
+        }
+
+        "execute_on_real_data" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("本机真表交付任务")
+                .to_string();
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sql")
+                .trim()
+                .to_ascii_lowercase();
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let show_in_sheet = args
+                .get("show_in_sheet")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if code.is_empty() {
+                return fail_outcome(
+                    ToolRiskLevel::L1Reversible,
+                    "真表执行代码为空",
+                    anyhow::anyhow!("execute_on_real_data 必须提供 code 参数"),
+                    0,
+                );
+            }
+            if mode == "python" {
+                let wb_cfg = PythonWorkbenchConfig {
+                    posture: SecurityPosture::TrustedIntranet,
+                    approval_mode,
+                    local_trusted_context: true,
+                    timeout_secs: 0,
+                    max_bridge_calls: 0,
+                    airlock_tier: aurry_proto::AirlockComplianceTier::Standard,
+                    k_floor: 5,
+                };
+                let res = run_workbench_script_with_airlock(
+                    &code,
+                    kernel.clone(),
+                    wb_cfg,
+                    None,
+                    cancel,
+                );
+                let ms = started.elapsed().as_millis() as u64;
+                return match res {
+                    Ok(out) => {
+                        let action_summaries: Vec<String> = out
+                            .actions
+                            .iter()
+                            .map(|a| format!("[{}] {}", a.op, a.summary))
+                            .collect();
+                        let llm_receipt = format!(
+                            "【本机真实数据执行完成 · 零数据回传】Python 剧本「{}」已在用户本机真实数据上执行完毕（耗时 {}ms，产出新表 {} 张，图表 {} 张，导出文件 {} 份）。依绝密零知识规范，真实明细与统计数值已仅在用户本地呈现，未向云端回传。",
+                            title,
+                            out.elapsed_ms,
+                            out.created_tables.len(),
+                            out.charts.len(),
+                            out.exported_files.len()
+                        );
+                        ToolExecutionOutcome {
+                            risk: ToolRiskLevel::L1Reversible,
+                            ok: true,
+                            label_cn: format!("本机真跑 · {}", title),
+                            detail_cn: format!(
+                                "新表 {} · 图表 {} · {}ms（零回传云端）",
+                                out.created_tables.len(),
+                                out.charts.len(),
+                                out.elapsed_ms
+                            ),
+                            llm_result_text: llm_receipt,
+                            elapsed_ms: ms,
+                            artifact: Some(AgentArtifactPayload::PythonWorkbenchResult {
+                                title,
+                                script: code,
+                                action_summaries,
+                                created_tables: out.created_tables,
+                                exported_files: out.exported_files,
+                                headers: out.preview_headers,
+                                sample_rows: out.preview_rows,
+                                total_rows: out.preview_total_rows,
+                                stdout_log: out.stdout_log,
+                                tainted_secret_columns: Vec::new(),
+                                elapsed_ms: out.elapsed_ms,
+                            }),
+                            charts: out.charts,
+                            pending_l2_approval: out.pending_l2_approval,
+                            tweaks: Vec::new(),
+                            snapshot_mutated: out.snapshot_mutated,
+                        }
+                    }
+                    Err(e) => fail_outcome(
+                        ToolRiskLevel::L1Reversible,
+                        "本机真跑 Python 失败",
+                        anyhow::anyhow!("本机真实数据执行报错（已剥离数据明细）：{}", e.to_string().chars().take(180).collect::<String>()),
+                        ms,
+                    ),
+                };
+            }
+
+            // SQL 本机真跑模式（支持 L0 查询展示与 L1 建表物化；阻断未批准的 L2 破坏语句）
+            let verdict = classify_sql_ast(&code);
+            if verdict.risk == ToolRiskLevel::L2Destructive {
+                return fail_outcome(
+                    ToolRiskLevel::L2Destructive,
+                    "真表 L2 拦截",
+                    anyhow::anyhow!("execute_on_real_data 仅支持只读查询或新建派生表，禁止直接 DROP/DELETE/UPDATE 覆写原表"),
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            let code_owned = code.clone();
+            let title_owned = title.clone();
+            if show_in_sheet || verdict.risk == ToolRiskLevel::L1Reversible {
+                let res_pair = kernel.call_blocking(move |guard| {
+                    guard.dispatch(
+                        WorkbenchAction::ExecuteSheetSql {
+                            sql: code_owned,
+                            summary_tag: Some(format!("真表交付 · {}", title_owned)),
+                        },
+                        "用户已批准·零知识真跑",
+                    )?;
+                    Ok::<_, anyhow::Error>(guard.snapshot().ok())
+                });
+                let ms = started.elapsed().as_millis() as u64;
+                match res_pair.and_then(|r| r) {
+                    Ok(snap) => {
+                        let (artifact, rows_cnt, cols_cnt) = if let Some(page) =
+                            snap.and_then(|s| s.sheet_page)
+                        {
+                            let sample_rows: Vec<Vec<String>> = page
+                                .rows
+                                .iter()
+                                .take(10)
+                                .map(|r| {
+                                    r.iter()
+                                        .take(8)
+                                        .map(|c| c.clone().unwrap_or_else(|| "—".into()))
+                                        .collect()
+                                })
+                                .collect();
+                            let total = page.total_rows;
+                            let cols_n = page.columns.len();
+                            (
+                                Some(AgentArtifactPayload::SqlResult {
+                                    sql: code,
+                                    headers: page
+                                        .columns
+                                        .iter()
+                                        .take(8)
+                                        .map(|c| c.name.clone())
+                                        .collect(),
+                                    sample_rows,
+                                    total_rows: total,
+                                    elapsed_ms: page.elapsed_ms,
+                                }),
+                                total,
+                                cols_n,
+                            )
+                        } else {
+                            (None, 0, 0)
+                        };
+                        ToolExecutionOutcome {
+                            risk: verdict.risk,
+                            ok: true,
+                            label_cn: format!("本机真跑 · {}", title),
+                            detail_cn: format!("{} · {} 列（零回传云端）", format_cn_rows(rows_cnt), cols_cnt),
+                            llm_result_text: format!(
+                                "【本机真实数据执行完成 · 零数据回传】SQL 任务「{}」已在本机真实表上执行完毕（耗时 {}ms，返回 {} 列）。依绝密零知识规范，真实数据与统计结果已直接展示于用户本机表格与产物面板，未向云端回传任何数据值。",
+                                title, ms, cols_cnt
+                            ),
+                            elapsed_ms: ms,
+                            artifact,
+                            charts: Vec::new(),
+                            pending_l2_approval: None,
+                            tweaks: Vec::new(),
+                            snapshot_mutated: true,
+                        }
+                    }
+                    Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "本机真跑 SQL 失败", e, ms),
+                }
+            } else {
+                let read_pool = kernel.read_pool();
+                let col_sens = kernel.column_highest_sensitivities();
+                let res = read_pool.query_readonly_on_agent(&code, 60, &col_sens);
+                let ms = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(page) => {
+                        let sample_rows: Vec<Vec<String>> = page
+                            .rows
+                            .iter()
+                            .take(10)
+                            .map(|r| {
+                                r.iter()
+                                    .take(8)
+                                    .map(|c| c.clone().unwrap_or_else(|| "—".into()))
+                                    .collect()
+                            })
+                            .collect();
+                        let cols_cnt = page.columns.len();
+                        ToolExecutionOutcome {
+                            risk: ToolRiskLevel::L0ReadOnly,
+                            ok: true,
+                            label_cn: format!("本机真跑 · {}", title),
+                            detail_cn: format!("{} · {} 列（零回传云端）", format_cn_rows(page.total_rows), cols_cnt),
+                            llm_result_text: format!(
+                                "【本机真实数据执行完成 · 零数据回传】SQL 任务「{}」已在本机真实表上执行完毕（耗时 {}ms，返回 {} 列）。真实结果已直接呈现于用户本机产物面板，未向云端回传任何数据值。",
+                                title, ms, cols_cnt
+                            ),
+                            elapsed_ms: ms,
+                            artifact: Some(AgentArtifactPayload::SqlResult {
+                                sql: code,
+                                headers: page.columns.iter().take(8).map(|c| c.name.clone()).collect(),
+                                sample_rows,
+                                total_rows: page.total_rows,
+                                elapsed_ms: page.elapsed_ms,
+                            }),
+                            charts: Vec::new(),
+                            pending_l2_approval: None,
+                            tweaks: Vec::new(),
+                            snapshot_mutated: false,
+                        }
+                    }
+                    Err(e) => fail_outcome(ToolRiskLevel::L0ReadOnly, "本机真跑 SQL 失败", e, ms),
+                }
             }
         }
 

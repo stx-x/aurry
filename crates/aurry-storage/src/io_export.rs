@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use aurry_proto::{
-    ExportFormat, ExportOptions, ExportReceipt, SensitivityLevel, SheetColumn, TableRef,
+    ExportFormat, ExportOptions, ExportReceipt, SensitivityLevel, SheetColumn, SplitExportMode,
+    TableRef,
 };
 use duckdb::Connection;
 use duckdb::types::ValueRef;
@@ -684,5 +685,312 @@ fn value_ref_to_export_string(val: ValueRef<'_>) -> String {
         ValueRef::Null => String::new(),
         ValueRef::Blob(b) => format!("<二进制 {} 字节>", b.len()),
         other => value_ref_to_string(Some(other)).unwrap_or_default(),
+    }
+}
+
+fn unique_export_file_stem(raw: &str, used_lower: &mut HashSet<String>) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| (c as u32) >= 0x20)
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    let mut base: String = if trimmed.is_empty() {
+        "未分类".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    };
+    if base.is_empty() {
+        base = "未分类".to_string();
+    }
+    if used_lower.insert(base.to_lowercase()) {
+        return base;
+    }
+    for n in 2..=99_999 {
+        let cand = format!("{}_{}", base, n);
+        if used_lower.insert(cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    format!("分组_{}", used_lower.len() + 1)
+}
+
+/// 按指定维度列一键拆分导出：
+/// - `SplitExportMode::MultiSheetWorkbook`：生成单一 `.xlsx` 工作簿，每个分组值独占一个带样式、冻结首行、防科学计数法护航的 Sheet；
+/// - `SplitExportMode::PerGroupFiles`：在目标文件夹内为每个分组值生成一份独立文件（支持 XLSX / CSV / Parquet / JSON）。
+#[allow(clippy::too_many_arguments)]
+pub fn export_query_split_by_column(
+    conn: &Connection,
+    sql: &str,
+    columns: &[SheetColumn],
+    split_column: &str,
+    mode: SplitExportMode,
+    format: ExportFormat,
+    target_path_or_dir: &Path,
+    mask_secret_columns: bool,
+    max_groups: usize,
+) -> Result<(ExportReceipt, usize)> {
+    let started = Instant::now();
+    let statements = split_sql_statements(sql.trim().trim_end_matches(';'));
+    let Some(last_raw) = statements.last() else {
+        bail!("未识别到可拆分导出的查询语句");
+    };
+    let core_sql = strip_leading_sql_comments(last_raw.trim().trim_end_matches(';'));
+    if !is_select_like_sql(core_sql) {
+        bail!("按列拆分导出仅支持只读查询结果");
+    }
+
+    let resolved_col = columns
+        .iter()
+        .find(|c| c.name == split_column)
+        .or_else(|| {
+            columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(split_column.trim()))
+        })
+        .map(|c| c.name.clone())
+        .ok_or_else(|| anyhow::anyhow!("未在结果集中找到拆分列「{}」", split_column))?;
+
+    let cap = max_groups.clamp(2, 500);
+    let q_col = quote_ident(&resolved_col);
+
+    // 临时物化源查询避免多分组重复重算复杂 JOIN/聚合
+    let tmp_name = format!("__aurry_split_{}", uuid::Uuid::new_v4().simple());
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE {} AS {};",
+        quote_ident(&tmp_name),
+        core_sql
+    ))?;
+
+    let exec_res = (|| -> Result<(ExportReceipt, usize)> {
+        let mut groups: Vec<Option<String>> = Vec::new();
+        {
+            let distinct_sql = format!(
+                "SELECT DISTINCT CAST({col} AS VARCHAR) AS __g FROM {tbl} ORDER BY __g NULLS LAST LIMIT {lim}",
+                col = q_col,
+                tbl = quote_ident(&tmp_name),
+                lim = cap + 1
+            );
+            let mut stmt = conn.prepare(&distinct_sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let v: Option<String> = r.get(0).ok().flatten();
+                groups.push(v);
+            }
+        }
+        if groups.is_empty() {
+            bail!("当前结果集为空，无分组数据可拆分导出");
+        }
+        if groups.len() > cap {
+            bail!(
+                "拆分列「{}」唯一值超过上限 {} 组（疑似主键或高基数明细列），请改选部门/区域/类别/月份等低基数维度列",
+                resolved_col,
+                cap
+            );
+        }
+
+        let group_count = groups.len();
+        let mut total_rows = 0u64;
+        let mut max_cols = columns.len();
+
+        match mode {
+            SplitExportMode::MultiSheetWorkbook => {
+                if let Some(parent) = target_path_or_dir.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut workbook = Workbook::new();
+                let mut used_sheets = HashSet::new();
+                for g_opt in &groups {
+                    let (label, where_clause) = match g_opt {
+                        Some(v) if !v.trim().is_empty() => (
+                            v.trim().to_string(),
+                            format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
+                        ),
+                        Some(_) => (
+                            "未分类".to_string(),
+                            format!("CAST({} AS VARCHAR) = ''", q_col),
+                        ),
+                        None => ("未分类".to_string(), format!("{} IS NULL", q_col)),
+                    };
+                    let sheet_name = unique_excel_sheet_name(&label, &mut used_sheets);
+                    let group_sql = format!(
+                        "SELECT * FROM {} WHERE {}",
+                        quote_ident(&tmp_name),
+                        where_clause
+                    );
+                    let (rows_n, cols_n) = write_query_to_workbook_sheet(
+                        conn,
+                        &mut workbook,
+                        &group_sql,
+                        columns,
+                        &sheet_name,
+                        mask_secret_columns,
+                    )?;
+                    total_rows += rows_n;
+                    max_cols = max_cols.max(cols_n);
+                }
+                workbook.save(target_path_or_dir).with_context(|| {
+                    format!("保存按列拆分工作簿失败：{}", target_path_or_dir.display())
+                })?;
+                Ok((
+                    ExportReceipt {
+                        path: target_path_or_dir.to_path_buf(),
+                        format: ExportFormat::Xlsx,
+                        row_count: total_rows,
+                        col_count: max_cols,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                    group_count,
+                ))
+            }
+            SplitExportMode::PerGroupFiles => {
+                fs::create_dir_all(target_path_or_dir)?;
+                let mut used_stems = HashSet::new();
+                for g_opt in &groups {
+                    let (label, where_clause) = match g_opt {
+                        Some(v) if !v.trim().is_empty() => (
+                            v.trim().to_string(),
+                            format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
+                        ),
+                        Some(_) => (
+                            "未分类".to_string(),
+                            format!("CAST({} AS VARCHAR) = ''", q_col),
+                        ),
+                        None => ("未分类".to_string(), format!("{} IS NULL", q_col)),
+                    };
+                    let stem = unique_export_file_stem(&label, &mut used_stems);
+                    let file_path =
+                        target_path_or_dir.join(format!("{}.{}", stem, format.extension()));
+                    let group_sql = format!(
+                        "SELECT * FROM {} WHERE {}",
+                        quote_ident(&tmp_name),
+                        where_clause
+                    );
+                    let opts = ExportOptions {
+                        format,
+                        csv_utf8_bom: true,
+                        mask_secret_columns,
+                        sheet_name: Some(stem),
+                    };
+                    let rec = export_query_with_options(conn, &group_sql, columns, &file_path, &opts)?;
+                    total_rows += rec.row_count;
+                    max_cols = max_cols.max(rec.col_count);
+                }
+                Ok((
+                    ExportReceipt {
+                        path: target_path_or_dir.to_path_buf(),
+                        format,
+                        row_count: total_rows,
+                        col_count: max_cols,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                    group_count,
+                ))
+            }
+        }
+    })();
+
+    let _ = conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{};", quote_ident(&tmp_name)));
+    exec_res
+}
+
+#[cfg(test)]
+mod split_export_tests {
+    use super::*;
+    use calamine::{Reader, open_workbook_auto};
+
+    #[test]
+    fn split_by_column_exports_multisheet_and_per_group_files_with_masking() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE t (部门 VARCHAR, 姓名 VARCHAR, 金额 DOUBLE);
+             INSERT INTO t VALUES
+               ('研发部', '张绝密', 12000.0),
+               ('研发部', '李清和', 15000.0),
+               ('财务部', '王明远', 18000.0),
+               (NULL, '赵安宁', 9000.0);",
+        )?;
+        let cols = vec![
+            SheetColumn {
+                name: "部门".into(),
+                data_type: "VARCHAR".into(),
+                is_numeric: false,
+                sensitivity: SensitivityLevel::Public,
+            },
+            SheetColumn {
+                name: "姓名".into(),
+                data_type: "VARCHAR".into(),
+                is_numeric: false,
+                sensitivity: SensitivityLevel::Secret,
+            },
+            SheetColumn {
+                name: "金额".into(),
+                data_type: "DOUBLE".into(),
+                is_numeric: true,
+                sensitivity: SensitivityLevel::Public,
+            },
+        ];
+
+        let root_dir = std::env::temp_dir().join(format!("aurry_split_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root_dir)?;
+        let wb_path = root_dir.join("按部门拆分.xlsx");
+        let (rec_wb, groups_wb) = export_query_split_by_column(
+            &conn,
+            "SELECT * FROM t",
+            &cols,
+            "部门",
+            SplitExportMode::MultiSheetWorkbook,
+            ExportFormat::Xlsx,
+            &wb_path,
+            true,
+            50,
+        )?;
+        assert_eq!(groups_wb, 3);
+        assert_eq!(rec_wb.row_count, 4);
+        let wb = open_workbook_auto(&wb_path)?;
+        let names = wb.sheet_names();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"研发部".to_string()));
+        assert!(names.contains(&"财务部".to_string()));
+        assert!(names.contains(&"未分类".to_string()));
+
+        let split_dir = root_dir.join("split_csv");
+        let (rec_dir, groups_dir) = export_query_split_by_column(
+            &conn,
+            "SELECT * FROM t",
+            &cols,
+            "部门",
+            SplitExportMode::PerGroupFiles,
+            ExportFormat::Csv,
+            &split_dir,
+            true,
+            50,
+        )?;
+        assert_eq!(groups_dir, 3);
+        assert_eq!(rec_dir.row_count, 4);
+        let rd_csv = fs::read_to_string(split_dir.join("研发部.csv"))?;
+        assert!(!rd_csv.contains("张绝密"), "脱敏外发不应包含原始涉密姓名：{rd_csv}");
+        assert!(rd_csv.contains("研发部"));
+
+        // 超出 max_groups 上限时应明确拦截提示
+        let too_many = export_query_split_by_column(
+            &conn,
+            "SELECT * FROM t",
+            &cols,
+            "姓名",
+            SplitExportMode::MultiSheetWorkbook,
+            ExportFormat::Xlsx,
+            &root_dir.join("blocked.xlsx"),
+            false,
+            2,
+        );
+        assert!(too_many.is_err());
+        let _ = fs::remove_dir_all(&root_dir);
+        Ok(())
     }
 }

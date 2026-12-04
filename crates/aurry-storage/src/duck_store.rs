@@ -554,7 +554,7 @@ impl DuckStore {
                 &format!(
                     "SELECT COUNT(*) FROM duckdb_tables()
                      WHERE database_name = '{}'
-                       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                       AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                        AND NOT starts_with(table_name, '__aurry_')",
                     cat
                 ),
@@ -568,7 +568,7 @@ impl DuckStore {
                 &format!(
                     "SELECT COUNT(*) FROM duckdb_views()
                      WHERE database_name = '{}'
-                       AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                       AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                        AND NOT starts_with(view_name, '__aurry_')",
                     cat
                 ),
@@ -603,7 +603,7 @@ impl DuckStore {
             "SELECT database_name, schema_name
              FROM duckdb_schemas()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              ORDER BY (database_name = ?1) DESC, (schema_name = 'main') DESC, schema_name ASC",
         )?;
         let rows = stmt.query_map([&self.primary_catalog], |r| {
@@ -635,7 +635,7 @@ impl DuckStore {
             "SELECT database_name, schema_name, table_name, column_name, data_type
              FROM duckdb_columns()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              ORDER BY database_name, schema_name, table_name, column_index",
         ) && let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -664,12 +664,12 @@ impl DuckStore {
                 "SELECT database_name, schema_name, table_name, FALSE AS is_view
                  FROM duckdb_tables()
                  WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-                   AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                   AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                  UNION ALL
                  SELECT database_name, schema_name, view_name AS table_name, TRUE AS is_view
                  FROM duckdb_views()
                  WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-                   AND schema_name NOT IN ('information_schema', 'pg_catalog')
+                   AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                    AND NOT internal",
             )
             .ok()?;
@@ -717,12 +717,12 @@ impl DuckStore {
             "SELECT database_name, schema_name, table_name, column_count, estimated_size, FALSE AS is_view
              FROM duckdb_tables()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              UNION ALL
              SELECT database_name, schema_name, view_name AS table_name, column_count, 0 AS estimated_size, TRUE AS is_view
              FROM duckdb_views()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                AND NOT internal
              ORDER BY 1, 2, 3",
         )?;
@@ -753,7 +753,7 @@ impl DuckStore {
             "SELECT database_name, schema_name
              FROM duckdb_schemas()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              ORDER BY (database_name = ?1) DESC, (schema_name = 'main') DESC, schema_name ASC",
         )?;
         let sc_rows = sc_stmt.query_map([&self.primary_catalog], |r| {
@@ -878,12 +878,12 @@ impl DuckStore {
             "SELECT database_name, schema_name, table_name, FALSE AS is_view
              FROM duckdb_tables()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              UNION ALL
              SELECT database_name, schema_name, view_name AS table_name, TRUE AS is_view
              FROM duckdb_views()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
                AND NOT internal
              ORDER BY 1, 2, 3",
         )?;
@@ -2471,6 +2471,57 @@ impl DuckStore {
         }
     }
 
+    /// 绝密零知识仿真沙箱专用：在隐藏分区（如 `__aurry_synth`）原地覆盖重建同名合成仿真表（不进入 Folio 目录）
+    pub fn replace_hidden_synth_table(
+        &mut self,
+        schema: &str,
+        exact_name: &str,
+        columns: &[(String, String)],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<TableRef> {
+        if columns.is_empty() {
+            bail!("合成影子表列定义不能为空");
+        }
+        let sc = schema.trim();
+        self.conn
+            .execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {};", quote_ident(sc)))?;
+        let mut norm_types = Vec::with_capacity(columns.len());
+        let mut col_defs = Vec::with_capacity(columns.len());
+        let mut seen = std::collections::HashSet::new();
+        for (idx, (raw_name, raw_type)) in columns.iter().enumerate() {
+            let base = if raw_name.trim().is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                raw_name.trim().to_string()
+            };
+            let mut col_name = base.clone();
+            let mut dup = 2usize;
+            while !seen.insert(col_name.clone()) {
+                col_name = format!("{}_{}", base, dup);
+                dup += 1;
+            }
+            let norm_t = normalize_streaming_duck_type(raw_type);
+            col_defs.push(format!("{} {}", quote_ident(&col_name), norm_t));
+            norm_types.push(norm_t.to_string());
+        }
+        let table_ref = TableRef {
+            catalog: self.primary_catalog.clone(),
+            schema: sc.to_string(),
+            name: exact_name.to_string(),
+            is_view: false,
+            is_external: false,
+        };
+        self.conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS {}; CREATE TABLE {} ({});",
+            table_ref.qualified_sql(),
+            table_ref.qualified_sql(),
+            col_defs.join(", ")
+        ))?;
+        self.append_streaming_rows(&table_ref, &norm_types, rows)?;
+        self.finish_streaming_table_checkpoint();
+        Ok(table_ref)
+    }
+
     /// M3：将单张 `temp` 暂存表正式物化为目标 Schema 下的持久/内存表
     pub fn materialize_staged_table(
         &mut self,
@@ -2875,7 +2926,7 @@ impl DuckStore {
             "SELECT database_name, schema_name, table_name
              FROM duckdb_tables()
              WHERE database_name NOT IN ('system', 'temp', '__aurry_scratch')
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')",
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')",
         )?;
         let all: Vec<(String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -2908,7 +2959,7 @@ impl DuckStore {
         let mut stmt = self.conn.prepare(
             "SELECT schema_name FROM duckdb_schemas()
              WHERE database_name = ?1
-               AND schema_name NOT IN ('information_schema', 'pg_catalog')
+               AND schema_name NOT IN ('information_schema', 'pg_catalog', '__aurry_synth')
              ORDER BY (schema_name = 'main') DESC, schema_name ASC",
         )?;
         let schemas: Vec<String> = stmt

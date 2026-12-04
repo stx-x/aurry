@@ -234,6 +234,40 @@ impl AurryWorkspace {
                                     .child("涉密脱敏"),
                             )
                             .child(Self::render_micro_switch(mask_on, pal.amber_warn, pal)),
+                    )
+                    .when_some(
+                        self.snapshot
+                            .last_export_receipt
+                            .as_ref()
+                            .map(|r| r.path.clone())
+                            .filter(|p| p.exists()),
+                        |el, rec_path| {
+                            el.child(div().my(px(3.0)).h(px(1.0)).w_full().bg(pal.hairline))
+                                .child(
+                                    div()
+                                        .id("exp-sheet-reveal-last")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .text_size(ts.micro)
+                                        .text_color(pal.jade_ok)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.io.export_popover_open = false;
+                                            this.reveal_exported_path(&rec_path, cx);
+                                        }))
+                                        .child(vec_icon(IconName::FolderOpen, 12.5, pal.jade_ok))
+                                        .child(if cfg!(target_os = "macos") {
+                                            "在访达中显示上次导出"
+                                        } else {
+                                            "定位上次导出文件"
+                                        }),
+                                )
+                        },
                     ),
             )
     }

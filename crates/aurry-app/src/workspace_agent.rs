@@ -424,6 +424,7 @@ impl AurryWorkspace {
             local_trusted_context: true,
             timeout_secs: 0,
             max_bridge_calls: 0,
+            ..Default::default()
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let k_for_py = kernel.clone();

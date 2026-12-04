@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use aurry_core::KernelHandle;
 use aurry_proto::{
-    AgentChartKind, AgentChartSpec, ChartDataPoint, ExportFormat, ExportOptions, SecurityPosture,
-    SensitivityLevel, TemporalGranularity, ToolApprovalMode, ToolRiskLevel, WorkbenchAction,
+    AgentChartKind, AgentChartSpec, AirlockComplianceTier, ChartDataPoint, ExportFormat,
+    ExportOptions, SecurityPosture, SensitivityLevel, TemporalGranularity, ToolApprovalMode,
+    ToolRiskLevel, WorkbenchAction,
 };
 use aurry_storage::cn_format::matches_pinyin_text;
 use aurry_storage::{is_supported_tabular_path, quote_ident, sanitize_table_name};
@@ -17,8 +18,16 @@ use rustpython::{InterpreterBuilder, InterpreterBuilderExt, vm};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::airlock::AirlockSession;
 use crate::python_sandbox::SANDBOX_SAFE_STDLIB_SHIMS_PY;
-use crate::sql_guard::{classify_sql_ast, propagate_secret_taint_to_columns};
+use crate::sql_guard::{
+    classify_sql_ast, harden_secret_sql_for_airlock, propagate_secret_taint_to_columns_ext,
+    rewrite_sql_tables_to_schema,
+};
+use crate::structural_dna::{compute_blinded_join_overlap, compute_table_structural_dna};
+use crate::synthetic_shadow::{
+    DEFAULT_SYNTH_ROW_COUNT, SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables,
+};
 
 /// 由内嵌 RustPython 附带的 Ruff Python 3.13 解析器产出的实时语法诊断条目（零额外依赖，亚毫秒执行）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +82,10 @@ pub struct PythonWorkbenchConfig {
     pub local_trusted_context: bool,
     pub timeout_secs: u64,
     pub max_bridge_calls: usize,
+    /// Airlock v3 合规档位（StrictAudit / ZeroKnowledgeShadow 下 Python VM 物理零明文）
+    pub airlock_tier: AirlockComplianceTier,
+    /// $k$-匿名聚合地板阈值（默认 5）
+    pub k_floor: usize,
 }
 
 impl Default for PythonWorkbenchConfig {
@@ -84,6 +97,8 @@ impl Default for PythonWorkbenchConfig {
             // 0 = 不设人为超时与调用次数上限，完全由用户点击「停止」实时物理中断
             timeout_secs: 0,
             max_bridge_calls: 0,
+            airlock_tier: AirlockComplianceTier::StrictAudit,
+            k_floor: 5,
         }
     }
 }
@@ -131,6 +146,7 @@ struct StreamingWriterSession {
 struct BridgeRuntimeState {
     kernel: KernelHandle,
     cfg: PythonWorkbenchConfig,
+    airlock: Option<AirlockSession>,
     cancel: Option<Arc<AtomicBool>>,
     bridge_calls: usize,
     writer_append_calls: usize,
@@ -151,10 +167,16 @@ struct BridgeRuntimeState {
 }
 
 impl BridgeRuntimeState {
-    fn new(kernel: KernelHandle, cfg: PythonWorkbenchConfig, cancel: Option<Arc<AtomicBool>>) -> Self {
+    fn new(
+        kernel: KernelHandle,
+        cfg: PythonWorkbenchConfig,
+        airlock: Option<AirlockSession>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             kernel,
             cfg,
+            airlock,
             cancel,
             bridge_calls: 0,
             writer_append_calls: 0,
@@ -175,6 +197,120 @@ impl BridgeRuntimeState {
         }
     }
 
+    fn is_airlock_enforced(&self) -> bool {
+        self.cfg.posture == SecurityPosture::PublicAirlock && !self.cfg.local_trusted_context
+    }
+
+    fn is_vm_physically_blind(&self) -> bool {
+        self.is_airlock_enforced()
+            && matches!(
+                self.cfg.airlock_tier,
+                AirlockComplianceTier::StrictAudit | AirlockComplianceTier::ZeroKnowledgeShadow
+            )
+    }
+
+    fn detokenize_for_local_user(&self, text: &str) -> String {
+        if let Some(ref a) = self.airlock {
+            a.unmask_inbound(text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// 将查询页按当前 Airlock 档位安全投影为 Python VM JSON：
+    /// 在 `StrictAudit` / `ZeroKnowledgeShadow` 下，涉密列明文在进入 RustPython 内存前被彻底置换为
+    /// 确定性代号或保序比例缩放数值，从物理内存层面消灭 `ord()` / Base64 / 反转 / 分支侧信道！
+    fn blind_page_for_python_vm(&mut self, page: &aurry_proto::SheetPage, limit: u64) -> Value {
+        if !self.is_vm_physically_blind() {
+            return page_to_bridge_json(page, limit);
+        }
+        let Some(mut airlock) = self.airlock.take() else {
+            return page_to_bridge_json(page, limit);
+        };
+        let (known_secrets, explicit_non_secrets) =
+            self.kernel.known_secret_and_public_override_columns();
+        let is_summarize_table = page
+            .columns
+            .first()
+            .is_some_and(|c| c.name.eq_ignore_ascii_case("column_name"))
+            && page
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("min"));
+
+        let headers: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
+        let mut blinded_numeric_cols: Vec<String> = Vec::new();
+        let cols: Vec<Value> = page
+            .columns
+            .iter()
+            .map(|c| {
+                let is_sec = c.sensitivity == SensitivityLevel::Secret;
+                if is_sec && c.is_numeric {
+                    blinded_numeric_cols.push(c.name.clone());
+                }
+                json!({
+                    "name": c.name,
+                    "data_type": c.data_type,
+                    "short_type": c.short_type_badge(),
+                    "is_numeric": c.is_numeric,
+                    "is_secret": is_sec,
+                    "blinded_numeric": is_sec && c.is_numeric,
+                })
+            })
+            .collect();
+        let has_secret = page
+            .columns
+            .iter()
+            .any(|c| c.sensitivity == SensitivityLevel::Secret);
+        let rows: Vec<Vec<String>> = page
+            .rows
+            .iter()
+            .map(|r| {
+                let row_is_secret_summary = is_summarize_table
+                    && r.first().and_then(|v| v.as_deref()).is_some_and(|col_nm| {
+                        let lower = col_nm.trim().to_ascii_lowercase();
+                        known_secrets.contains(&lower)
+                            || (!explicit_non_secrets.contains(&lower)
+                                && aurry_storage::cn_format::classify_column_sensitivity(col_nm, &[])
+                                    == SensitivityLevel::Secret)
+                    });
+                page.columns
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, col)| {
+                        let raw = r.get(ci).and_then(|c| c.as_deref()).unwrap_or("");
+                        if row_is_secret_summary
+                            && matches!(
+                                col.name.to_ascii_lowercase().as_str(),
+                                "min" | "max" | "avg" | "std" | "q25" | "q50" | "q75"
+                            )
+                        {
+                            return "[涉密已隔离]".to_string();
+                        }
+                        if col.sensitivity == SensitivityLevel::Secret {
+                            airlock.mask_secret_cell_for_python_vm(&col.name, col.is_numeric, raw)
+                        } else {
+                            raw.to_string()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        self.airlock = Some(airlock);
+
+        json!({
+            "headers": headers,
+            "rows": rows,
+            "total_rows": page.total_rows,
+            "truncated": page.total_rows > limit,
+            "elapsed_ms": page.elapsed_ms,
+            "columns": cols,
+            "has_secret": has_secret,
+            "vm_physically_blind": true,
+            "blinded_numeric_cols": blinded_numeric_cols,
+        })
+    }
+
     fn record_action(&mut self, op: &str, risk: ToolRiskLevel, summary: impl Into<String>, ok: bool) {
         self.actions.push(BridgeActionRecord {
             op: op.to_string(),
@@ -186,16 +322,22 @@ impl BridgeRuntimeState {
 
     /// 统一并发宪章：完全无锁取得只读连接池与敏感度表，直走独立 `agent_conn`（0 阻塞 UI 与 Actor），
     /// 并经 SQL AST 污点传播防止别名/切片/算术表达式绕过涉密标记。
-    fn query_readonly_lockfree(&self, sql: &str, max_rows: u64) -> Result<aurry_proto::SheetPage> {
+    fn query_readonly_lockfree(
+        &self,
+        sql: &str,
+        max_rows: u64,
+        allow_k_anon_macro_agg: bool,
+    ) -> Result<aurry_proto::SheetPage> {
         let read_pool = self.kernel.read_pool();
         let col_sens = self.kernel.column_highest_sensitivities();
         let mut page = read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_sens)?;
         let (known_secrets, explicit_non_secrets) =
             self.kernel.known_secret_and_public_override_columns();
-        propagate_secret_taint_to_columns(
+        propagate_secret_taint_to_columns_ext(
             sql,
             &known_secrets,
             &explicit_non_secrets,
+            allow_k_anon_macro_agg,
             &mut page.columns,
         );
         Ok(page)
@@ -475,7 +617,28 @@ impl BridgeRuntimeState {
                                 SHADOW_STAGE_SCHEMA
                             );
                         }
-                        let q_owned = query.to_string();
+                        let (known_secrets, explicit_non_secrets) =
+                            self.kernel.known_secret_and_public_override_columns();
+                        let hardened = if self.is_airlock_enforced()
+                            && let Some(ref airlock) = self.airlock
+                        {
+                            harden_secret_sql_for_airlock(
+                                query,
+                                &known_secrets,
+                                &explicit_non_secrets,
+                                self.cfg.airlock_tier,
+                                self.cfg.k_floor,
+                                airlock,
+                            )?
+                        } else {
+                            crate::sql_guard::HardenedSql {
+                                sql: query.to_string(),
+                                translated_tokens: 0,
+                                injected_k_floor: false,
+                                notes: Vec::new(),
+                            }
+                        };
+                        let q_owned = hardened.sql.clone();
                         let page_opt = self.kernel.call_blocking(move |guard| {
                             guard.dispatch(
                                 WorkbenchAction::ExecuteSheetSql {
@@ -494,16 +657,15 @@ impl BridgeRuntimeState {
                             true,
                         );
                         if let Some(mut page) = page_opt {
-                            let (known_secrets, explicit_non_secrets) =
-                                self.kernel.known_secret_and_public_override_columns();
-                            propagate_secret_taint_to_columns(
-                                query,
+                            propagate_secret_taint_to_columns_ext(
+                                &hardened.sql,
                                 &known_secrets,
                                 &explicit_non_secrets,
+                                hardened.injected_k_floor,
                                 &mut page.columns,
                             );
                             self.absorb_secret_page(&page);
-                            return Ok(page_to_bridge_json(&page, limit));
+                            return Ok(self.blind_page_for_python_vm(&page, limit));
                         }
                         Ok(json!({
                             "headers": [],
@@ -517,7 +679,62 @@ impl BridgeRuntimeState {
                         }))
                     }
                     ToolRiskLevel::L0ReadOnly => {
-                        let page = self.query_readonly_lockfree(query, limit)?;
+                        // Layer 5 绝密零知识仿真沙箱：将查询表引用透明路由至 __aurry_synth.*（0 字节真实数据参与）
+                        if self.is_airlock_enforced()
+                            && self.cfg.airlock_tier == AirlockComplianceTier::ZeroKnowledgeShadow
+                        {
+                            let synth_tables = ensure_synthetic_shadow_tables(
+                                &self.kernel,
+                                self.cfg.k_floor,
+                                DEFAULT_SYNTH_ROW_COUNT,
+                            )?;
+                            let (synth_sql, _) = rewrite_sql_tables_to_schema(
+                                query,
+                                SYNTH_SHADOW_SCHEMA,
+                                &synth_tables,
+                            )?;
+                            let page = self.query_readonly_lockfree(&synth_sql, limit, false)?;
+                            self.record_action(
+                                "sql",
+                                ToolRiskLevel::L0ReadOnly,
+                                format!(
+                                    "[零知识仿真表] 返回 {} 行仿真样本（{}ms）",
+                                    page.total_rows, page.elapsed_ms
+                                ),
+                                true,
+                            );
+                            let mut val = page_to_bridge_json(&page, limit);
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("synthetic_shadow".to_string(), json!(true));
+                            }
+                            return Ok(val);
+                        }
+                        let (known_secrets, explicit_non_secrets) =
+                            self.kernel.known_secret_and_public_override_columns();
+                        let hardened = if self.is_airlock_enforced()
+                            && let Some(ref airlock) = self.airlock
+                        {
+                            harden_secret_sql_for_airlock(
+                                query,
+                                &known_secrets,
+                                &explicit_non_secrets,
+                                self.cfg.airlock_tier,
+                                self.cfg.k_floor,
+                                airlock,
+                            )?
+                        } else {
+                            crate::sql_guard::HardenedSql {
+                                sql: query.to_string(),
+                                translated_tokens: 0,
+                                injected_k_floor: false,
+                                notes: Vec::new(),
+                            }
+                        };
+                        let page = self.query_readonly_lockfree(
+                            &hardened.sql,
+                            limit,
+                            hardened.injected_k_floor,
+                        )?;
                         self.absorb_secret_page(&page);
                         let headers: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
                         let rows_preview: Vec<Vec<String>> = page
@@ -540,7 +757,7 @@ impl BridgeRuntimeState {
                             ),
                             true,
                         );
-                        Ok(page_to_bridge_json(&page, limit))
+                        Ok(self.blind_page_for_python_vm(&page, limit))
                     }
                 }
             }
@@ -560,6 +777,43 @@ impl BridgeRuntimeState {
                     bail!("source 不能为空");
                 }
 
+                // Layer 5 绝密零知识仿真沙箱：read_table 同样重定向至 __aurry_synth 合成假表
+                if self.is_airlock_enforced()
+                    && self.cfg.airlock_tier == AirlockComplianceTier::ZeroKnowledgeShadow
+                {
+                    let synth_tables = ensure_synthetic_shadow_tables(
+                        &self.kernel,
+                        self.cfg.k_floor,
+                        DEFAULT_SYNTH_ROW_COUNT,
+                    )?;
+                    let clean_name = source
+                        .trim_matches('"')
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(source)
+                        .trim_matches('"');
+                    if synth_tables.contains(&clean_name.to_ascii_lowercase()) {
+                        let synth_sql = format!(
+                            "SELECT * FROM \"{}\".{} LIMIT {}",
+                            SYNTH_SHADOW_SCHEMA,
+                            quote_ident(clean_name),
+                            limit
+                        );
+                        let page = self.query_readonly_lockfree(&synth_sql, limit as u64, false)?;
+                        self.record_action(
+                            "read_table",
+                            ToolRiskLevel::L0ReadOnly,
+                            format!("[零知识仿真表] 读取「{}」{} 行仿真数据", clean_name, page.rows.len()),
+                            true,
+                        );
+                        let mut val = page_to_bridge_json(&page, limit as u64);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("synthetic_shadow".to_string(), json!(true));
+                        }
+                        return Ok(val);
+                    }
+                }
+
                 // 若能匹配已存在表，同步登记涉密列污点并读取原始矩阵
                 let src_owned = source.to_string();
                 let (opt_cols, (headers, rows)) = self.kernel.call_blocking(move |g| {
@@ -567,31 +821,41 @@ impl BridgeRuntimeState {
                     let mat = g.fetch_table_matrix_for_python(&src_owned, limit)?;
                     Ok::<_, anyhow::Error>((cols, mat))
                 })??;
-                if let Some(cols) = opt_cols {
-                    for c in &cols {
-                        if c.sensitivity == SensitivityLevel::Secret {
-                            self.tainted_secret_cols.insert(c.name.clone());
-                        }
+                let (known_secrets, explicit_non_secrets) =
+                    self.kernel.known_secret_and_public_override_columns();
+                let mut col_is_secret: Vec<bool> = Vec::with_capacity(headers.len());
+                let mut col_is_numeric: Vec<bool> = Vec::with_capacity(headers.len());
+                for h in &headers {
+                    let meta = opt_cols.as_ref().and_then(|cs| cs.iter().find(|c| c.name == *h));
+                    let is_sec = meta
+                        .map(|c| c.sensitivity == SensitivityLevel::Secret)
+                        .unwrap_or_else(|| {
+                            let lower = h.to_ascii_lowercase();
+                            known_secrets.contains(&lower)
+                                || (!explicit_non_secrets.contains(&lower)
+                                    && aurry_storage::cn_format::classify_column_sensitivity(h, &[])
+                                        == SensitivityLevel::Secret)
+                        });
+                    let is_num = meta.map(|c| c.is_numeric).unwrap_or(false);
+                    if is_sec {
+                        self.tainted_secret_cols.insert(h.clone());
                     }
+                    col_is_secret.push(is_sec);
+                    col_is_numeric.push(is_num);
                 }
+
                 let total_rows = rows.len() as u64;
                 // 若存在污点列且处于公网模式，全量捕获涉密列真值供 Python 出口空气锁清洗
                 if self.cfg.posture == SecurityPosture::PublicAirlock
-                    && !self.tainted_secret_cols.is_empty()
+                    && col_is_secret.iter().any(|&s| s)
                 {
-                    let sec_cols: Vec<(usize, String)> = headers
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, h)| self.tainted_secret_cols.contains(h.as_str()))
-                        .map(|(i, h)| (i, h.clone()))
-                        .collect();
                     for r in &rows {
                         if self.discovered_entities.len() >= 4_000 {
                             break;
                         }
-                        for (ci, col_nm) in &sec_cols {
-                            if let Some(raw) = r.get(*ci) {
-                                self.record_tainted_value(col_nm, raw);
+                        for (ci, &is_sec) in col_is_secret.iter().enumerate() {
+                            if is_sec && let Some(raw) = r.get(ci) {
+                                self.record_tainted_value(&headers[ci], raw);
                             }
                         }
                     }
@@ -602,6 +866,35 @@ impl BridgeRuntimeState {
                     rows.iter().take(12).cloned().collect(),
                     total_rows,
                 );
+
+                // Layer 3 物理零明文：StrictAudit / ZeroKnowledgeShadow 下在进入 Python VM 前对涉密单元格全量盲化
+                let vm_rows: Vec<Vec<String>> = if self.is_vm_physically_blind()
+                    && col_is_secret.iter().any(|&s| s)
+                    && let Some(mut airlock) = self.airlock.take()
+                {
+                    let out_rows = rows
+                        .into_iter()
+                        .map(|r| {
+                            r.into_iter()
+                                .enumerate()
+                                .map(|(ci, cell)| {
+                                    if col_is_secret.get(ci).copied().unwrap_or(false) {
+                                        let is_num = col_is_numeric.get(ci).copied().unwrap_or(false);
+                                        let h = headers.get(ci).map(String::as_str).unwrap_or("");
+                                        airlock.mask_secret_cell_for_python_vm(h, is_num, &cell)
+                                    } else {
+                                        cell
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    self.airlock = Some(airlock);
+                    out_rows
+                } else {
+                    rows
+                };
+
                 self.record_action(
                     "read_table",
                     ToolRiskLevel::L0ReadOnly,
@@ -610,24 +903,89 @@ impl BridgeRuntimeState {
                 );
                 let col_meta: Vec<Value> = headers
                     .iter()
-                    .map(|h| {
+                    .enumerate()
+                    .map(|(i, h)| {
+                        let is_sec = col_is_secret.get(i).copied().unwrap_or(false);
+                        let is_num = col_is_numeric.get(i).copied().unwrap_or(false);
                         json!({
                             "name": h,
-                            "data_type": "VARCHAR",
-                            "is_numeric": false,
-                            "is_secret": self.tainted_secret_cols.contains(h.as_str()),
+                            "data_type": if is_num { "DOUBLE" } else { "VARCHAR" },
+                            "is_numeric": is_num,
+                            "is_secret": is_sec,
+                            "blinded_numeric": is_sec && is_num && self.is_vm_physically_blind(),
                         })
                     })
                     .collect();
                 Ok(json!({
                     "headers": headers,
-                    "rows": rows,
+                    "rows": vm_rows,
                     "total_rows": total_rows,
-                    "truncated": rows.len() >= limit,
+                    "truncated": total_rows as usize >= limit,
                     "elapsed_ms": 0,
                     "columns": col_meta,
-                    "has_secret": !self.tainted_secret_cols.is_empty(),
+                    "has_secret": col_is_secret.iter().any(|&s| s),
+                    "vm_physically_blind": self.is_vm_physically_blind(),
                 }))
+            }
+
+            "dna" => {
+                let table = payload
+                    .get("table")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if table.is_empty() {
+                    bail!("aurry.dna(table) 必须提供表名");
+                }
+                let sample_rows = payload
+                    .get("max_sample_rows")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2_000);
+                let dna = compute_table_structural_dna(
+                    &self.kernel,
+                    table,
+                    sample_rows,
+                    self.cfg.k_floor,
+                )?;
+                let markdown = dna.to_llm_markdown();
+                self.record_action(
+                    "dna",
+                    ToolRiskLevel::L0ReadOnly,
+                    format!("生成「{}」零真值结构基因 ({} 列)", dna.table_name, dna.columns.len()),
+                    true,
+                );
+                let mut val = serde_json::to_value(&dna)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("markdown".to_string(), json!(markdown));
+                }
+                Ok(val)
+            }
+
+            "join_overlap" => {
+                let lt = payload.get("left_table").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let lc = payload.get("left_col").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let rt = payload.get("right_table").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let rc = payload.get("right_col").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if lt.is_empty() || lc.is_empty() || rt.is_empty() || rc.is_empty() {
+                    bail!("aurry.join_overlap 必须提供 left_table, left_col, right_table, right_col");
+                }
+                let fallback_salt = *uuid::Uuid::new_v4().as_bytes();
+                let salt = self
+                    .airlock
+                    .as_ref()
+                    .map(|a| a.session_salt())
+                    .unwrap_or(&fallback_salt);
+                let rep = compute_blinded_join_overlap(&self.kernel, lt, lc, rt, rc, salt, 20_000)?;
+                self.record_action(
+                    "join_overlap",
+                    ToolRiskLevel::L0ReadOnly,
+                    format!(
+                        "盲化哈希诊断 {}.{} ⇄ {}.{} (规范重合 {:.1}%)",
+                        rep.left_table, rep.left_col, rep.right_table, rep.right_col, rep.normalized_jaccard_pct
+                    ),
+                    true,
+                );
+                Ok(serde_json::to_value(&rep)?)
             }
 
             "profile" => {
@@ -658,7 +1016,7 @@ impl BridgeRuntimeState {
                 };
                 let tbl_owned = table.to_string();
                 let col_owned = column.to_string();
-                let prof = self
+                let mut prof = self
                     .kernel
                     .call_blocking(move |g| g.profile_table_column(&tbl_owned, &col_owned, gran))??;
                 if prof.sensitivity == SensitivityLevel::Secret {
@@ -678,6 +1036,21 @@ impl BridgeRuntimeState {
                             self.record_tainted_value(&col_nm, &tp.min_val);
                             self.record_tainted_value(&col_nm, &tp.max_val);
                             self.record_tainted_value(&col_nm, &tp.peak_label);
+                        }
+                        if self.is_vm_physically_blind() {
+                            // 涉密列极值绝不进入 Python 内存；桶标签经空气锁代号化并满足 k-匿名地板
+                            prof.numeric = None;
+                            prof.temporal = None;
+                            let k_min = self.cfg.k_floor.max(3) as u64;
+                            if let Some(mut airlock) = self.airlock.take() {
+                                prof.buckets.retain(|b| b.count >= k_min);
+                                for b in &mut prof.buckets {
+                                    b.label = airlock.mask_secret_cell(&col_nm, &b.label);
+                                }
+                                self.airlock = Some(airlock);
+                            } else {
+                                prof.buckets.clear();
+                            }
                         }
                     }
                 }
@@ -777,7 +1150,15 @@ impl BridgeRuntimeState {
                         arr.iter()
                             .map(|r| {
                                 r.as_array()
-                                    .map(|cells| cells.iter().map(value_to_cell_str).collect())
+                                    .map(|cells| {
+                                        cells
+                                            .iter()
+                                            .map(|c| {
+                                                let s = value_to_cell_str(c);
+                                                self.detokenize_for_local_user(&s)
+                                            })
+                                            .collect()
+                                    })
                                     .unwrap_or_default()
                             })
                             .collect()
@@ -857,10 +1238,12 @@ impl BridgeRuntimeState {
                 if verdict.risk != ToolRiskLevel::L0ReadOnly {
                     bail!("save_sql_table 的 select_sql 参数仅允许只读 SELECT / WITH 查询");
                 }
+                // 若 SQL 中包含合法会话代号（如 `WHERE "姓名" = '⟨人名_01⟩'`），在受信任本机物化前透明还原真值
+                let effective_sql = self.detokenize_for_local_user(select_sql);
 
                 let schema_owned = schema.to_string();
                 let name_owned = name.to_string();
-                let sql_owned = select_sql.to_string();
+                let sql_owned = effective_sql;
                 let note_owned = note.to_string();
                 let (created, row_count) = self.kernel.call_blocking(move |g| {
                     g.materialize_sql_as_table(
@@ -1116,12 +1499,12 @@ impl BridgeRuntimeState {
             }
 
             "chart" => {
-                let title = payload
+                let raw_title = payload
                     .get("title")
                     .and_then(|v| v.as_str())
                     .unwrap_or("分析图表")
-                    .trim()
-                    .to_string();
+                    .trim();
+                let title = self.detokenize_for_local_user(raw_title);
                 let x_label = payload
                     .get("x_label")
                     .and_then(|v| v.as_str())
@@ -1137,7 +1520,7 @@ impl BridgeRuntimeState {
                 let subtitle = payload
                     .get("subtitle")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
+                    .map(|s| self.detokenize_for_local_user(s.trim()))
                     .filter(|s| !s.is_empty());
                 let kind = match payload
                     .get("kind")
@@ -1152,11 +1535,16 @@ impl BridgeRuntimeState {
                 let mut points = Vec::new();
                 if let Some(arr) = payload.get("points").and_then(|v| v.as_array()) {
                     for item in arr.iter().take(24) {
-                        let lbl = item
+                        let raw_lbl = item
                             .get("label")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.trim().chars().take(16).collect::<String>())
+                            .map(str::trim)
                             .unwrap_or_default();
+                        let lbl: String = self
+                            .detokenize_for_local_user(raw_lbl)
+                            .chars()
+                            .take(16)
+                            .collect();
                         let val = item.get("value").and_then(|v| v.as_f64());
                         if !lbl.is_empty()
                             && let Some(v) = val
@@ -1817,7 +2205,7 @@ impl BridgeRuntimeState {
             jc = join_cond,
         );
 
-        let sum_page = self.query_readonly_lockfree(&summary_sql, 4)?;
+        let sum_page = self.query_readonly_lockfree(&summary_sql, 4, false)?;
         let parse_u64 = |idx: usize| -> u64 {
             sum_page
                 .rows
@@ -1866,19 +2254,24 @@ impl BridgeRuntimeState {
             sample_limit
         );
 
-        let sample_page = self.query_readonly_lockfree(&sample_sql, sample_limit)?;
+        let sample_page = self.query_readonly_lockfree(&sample_sql, sample_limit, false)?;
         // 源表存在任何涉密列即标记污点并动态吸收样本实体
+        let mut secret_col_names: HashSet<String> = HashSet::new();
         for c in left_cols.iter().chain(right_cols.iter()) {
             if c.sensitivity == SensitivityLevel::Secret {
                 self.tainted_secret_cols.insert(c.name.clone());
+                secret_col_names.insert(c.name.clone());
+                secret_col_names.insert(format!("左_{}", c.name));
+                secret_col_names.insert(format!("右_{}", c.name));
             }
         }
         self.absorb_secret_page(&sample_page);
 
         let headers: Vec<String> = sample_page.columns.iter().map(|c| c.name.clone()).collect();
-        let rows: Vec<Vec<String>> = sample_page
+        let preview_rows: Vec<Vec<String>> = sample_page
             .rows
             .iter()
+            .take(12)
             .map(|r| {
                 r.iter()
                     .map(|c| c.clone().unwrap_or_else(|| "—".into()))
@@ -1887,9 +2280,48 @@ impl BridgeRuntimeState {
             .collect();
         self.capture_preview(
             headers.clone(),
-            rows.iter().take(12).cloned().collect(),
+            preview_rows,
             only_in_left + only_in_right + value_mismatch,
         );
+
+        let vm_rows: Vec<Vec<String>> = if self.is_vm_physically_blind()
+            && !secret_col_names.is_empty()
+            && let Some(mut airlock) = self.airlock.take()
+        {
+            let out_rows = sample_page
+                .rows
+                .iter()
+                .map(|r| {
+                    sample_page
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, col)| {
+                            let raw = r.get(ci).and_then(|c| c.as_deref()).unwrap_or("—");
+                            if col.sensitivity == SensitivityLevel::Secret
+                                || secret_col_names.contains(&col.name)
+                            {
+                                airlock.mask_secret_cell_for_python_vm(&col.name, col.is_numeric, raw)
+                            } else {
+                                raw.to_string()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            self.airlock = Some(airlock);
+            out_rows
+        } else {
+            sample_page
+                .rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|c| c.clone().unwrap_or_else(|| "—".into()))
+                        .collect()
+                })
+                .collect()
+        };
 
         Ok(json!({
             "left_table": left_ref.name,
@@ -1901,7 +2333,7 @@ impl BridgeRuntimeState {
             "value_mismatch": value_mismatch,
             "exact_match": exact_match,
             "sample_headers": headers,
-            "sample_rows": rows,
+            "sample_rows": vm_rows,
         }))
     }
 }
@@ -1915,14 +2347,26 @@ pub fn run_workbench_script(
     run_workbench_script_cancellable(script, kernel, cfg, None)
 }
 
-/// 可协同取消版本的 Python Workbench 执行器：
-/// - 支持外部 `cancel` 原子标记在 ~100ms 内实时响应用户「停止」按钮；
-/// - 无论是用户主动停止还是执行超时，都会立刻物理中断 DuckDB 读写双通道（`interrupt_write` + `interrupt_agent`），
-///   彻底杜绝超时后 DuckDB 仍在后台空转烧满 CPU/内存或锁死写队列！
+/// 可协同取消版本的 Python Workbench 执行器（兼容直接调用，公网模式下自动创建临时空气锁实例）
 pub fn run_workbench_script_cancellable(
     script: &str,
     kernel: KernelHandle,
     cfg: PythonWorkbenchConfig,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<PythonWorkbenchOutput> {
+    let mut temp_airlock = AirlockSession::new(cfg.posture, &[], &[]);
+    run_workbench_script_with_airlock(script, kernel, cfg, Some(&mut temp_airlock), cancel)
+}
+
+/// 绑定会话级 `AirlockSession` 的企业双域盲算 Python Workbench 执行器：
+/// - 共享同一会话 AES-FF1 密钥、实体代号字典与数值盲化因子 $\alpha$；
+/// - 无论脚本成功、报错、超时还是取消，均通过 RAII 守卫无损归还 `AirlockSession` 给调用方；
+/// - 无论是用户主动停止还是执行超时，都会立刻物理中断 DuckDB 读写双通道（`interrupt_write` + `interrupt_agent`）。
+pub fn run_workbench_script_with_airlock(
+    script: &str,
+    kernel: KernelHandle,
+    cfg: PythonWorkbenchConfig,
+    mut airlock: Option<&mut AirlockSession>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PythonWorkbenchOutput> {
     if script.trim().is_empty() {
@@ -1941,12 +2385,36 @@ pub fn run_workbench_script_cancellable(
     let posture = cfg.posture;
     let started = Instant::now();
 
+    let moved_airlock = airlock.as_deref_mut().map(|a| {
+        std::mem::replace(a, AirlockSession::new(SecurityPosture::OfflineAirgap, &[], &[]))
+    });
+
     let kernel_for_interrupt = kernel.clone();
     let state = Arc::new(Mutex::new(BridgeRuntimeState::new(
         kernel,
         cfg,
+        moved_airlock,
         cancel.clone(),
     )));
+    // RAII 归还守卫：确保即使早退/报错/超时，会话空气锁密钥与代号字典也完整归还
+    struct AirlockRestoreGuard<'a> {
+        state: Arc<Mutex<BridgeRuntimeState>>,
+        slot: Option<&'a mut AirlockSession>,
+    }
+    impl Drop for AirlockRestoreGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(target) = self.slot.as_deref_mut()
+                && let Some(restored) = self.state.lock().airlock.take()
+            {
+                *target = restored;
+            }
+        }
+    }
+    let _restore_guard = AirlockRestoreGuard {
+        state: state.clone(),
+        slot: airlock,
+    };
+
     let state_worker = state.clone();
     let (tx, rx) = mpsc::channel::<Result<RawWorkbenchPayload>>();
 
@@ -2454,6 +2922,8 @@ class AurryWorkbench:
             ],
             "inspect_and_analysis": [
                 "aurry.tables() / aurry.search_tables(query) / aurry.schema(table) / aurry.read_table(source, limit=20000)",
+                "aurry.dna(table, max_sample_rows=2000) -> 零真值结构基因（模式骨架/脏格式/k-匿名分位，0明文泄露）",
+                "aurry.join_overlap(left_table, left_col, right_table, right_col) -> 加盐盲化哈希跨表关联重合度诊断",
                 "aurry.profile(table, column, granularity='auto') / aurry.diff_tables(left, right, keys, compare_cols=None)",
                 "aurry.chart(title, x_label, y_label, points, kind='bar'|'line') / aurry.view(table=..., sql=..., filter_col=..., sort_col=...)",
             ],
@@ -2493,6 +2963,17 @@ class AurryWorkbench:
 
     def schema(self, table):
         return _call_bridge("schema", {"table": str(table)})
+
+    def dna(self, table, max_sample_rows=2000):
+        return _call_bridge("dna", {"table": str(table), "max_sample_rows": int(max_sample_rows)})
+
+    def join_overlap(self, left_table, left_col, right_table, right_col):
+        return _call_bridge("join_overlap", {
+            "left_table": str(left_table),
+            "left_col": str(left_col),
+            "right_table": str(right_table),
+            "right_col": str(right_col),
+        })
 
     def sql(self, query, limit=5000):
         return QueryResult(_call_bridge("sql", {"query": str(query), "limit": int(limit)}))

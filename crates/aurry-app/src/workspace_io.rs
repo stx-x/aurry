@@ -662,4 +662,83 @@ impl AurryWorkspace {
         }
         self.stage_selected_import_paths(importable, window, cx);
     }
+
+    /// 跨平台一键在系统文件管理器定位刚导出的文件或目录
+    pub(crate) fn reveal_exported_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if !path.exists() {
+            self.show_error_toast("目标文件或目录已移动或不存在", cx);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer")
+            .arg(if path.is_dir() { path.display().to_string() } else { format!("/select,{}", path.display()) })
+            .spawn();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let res = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+        if let Err(e) = res { self.show_error_toast(format!("无法打开文件位置：{}", e), cx); }
+    }
+
+    /// M3：通过独立零写锁 `export_conn` 按指定维度列拆分为多 Sheet 工作簿或每组独立文件
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pick_and_export_split_by_column(
+        &mut self,
+        sql: String,
+        default_stem: String,
+        split_column: String,
+        mode: aurry_proto::SplitExportMode,
+        format: ExportFormat,
+        mask_secret_columns: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.io.export_popover_open = false;
+        self.io.folio_export_popover_open = false;
+        let kernel = self.kernel.clone();
+        let focused = self.io.export_inspected_table.clone().or_else(|| self.snapshot.focused_table.clone());
+        let col_lbl = split_column.clone();
+        let is_dir = mode == aurry_proto::SplitExportMode::PerGroupFiles;
+        let dir_rx = is_dir.then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false, directories: true, multiple: false,
+                prompt: Some(format!("选择按「{}」拆分导出的目标文件夹", col_lbl).into()),
+            })
+        });
+        let file_rx = (!is_dir).then(|| {
+            let dir = dirs::desktop_dir().or_else(dirs::document_dir).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+            cx.prompt_for_new_path(&dir, Some(&format!("{}_按{}拆分.xlsx", default_stem, col_lbl)))
+        });
+        self.tasks.export_slot.replace(cx.spawn_in(window, async move |this, cx| {
+            let target_opt = if let Some(rx) = dir_rx {
+                rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next())
+            } else if let Some(rx) = file_rx {
+                rx.await.ok().and_then(|r| r.ok()).flatten().map(|mut p| {
+                    if p.extension().is_none() { p.set_extension("xlsx"); }
+                    p
+                })
+            } else { None };
+            let Some(target) = target_opt else { return; };
+            let mut op_id = None;
+            let _ = this.update_in(cx, |this, _, cx| {
+                op_id = Some(this.begin_heavy_op(format!("正在按「{}」拆分导出…", col_lbl), HeavyOpKind::Export, cx));
+            });
+            let (t_bg, c_bg) = (target.clone(), split_column.clone());
+            let res = cx.background_executor().spawn(async move {
+                kernel.export_query_split_by_column_independent(&sql, &c_bg, mode, format, &t_bg, mask_secret_columns, focused.as_ref())
+            }).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(id) = op_id { this.end_heavy_op(id, cx); }
+                match res {
+                    Ok((receipt, groups)) => {
+                        this.snapshot.last_export_receipt = Some(receipt.clone());
+                        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("拆分结果");
+                        this.show_ephemeral_toast(format!("已按「{}」拆分为 {} 组（共 {}）至「{}」（{} 毫秒）", col_lbl, groups, format_cn_rows(receipt.row_count), name, receipt.elapsed_ms), cx);
+                        cx.notify();
+                    }
+                    Err(e) => this.show_error_toast(format!("按列拆分导出失败：{}", e), cx),
+                }
+            });
+        }));
+    }
 }

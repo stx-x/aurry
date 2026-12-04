@@ -49,9 +49,32 @@ impl AurryWorkspace {
         let cur_fmt = self.io.folio_export_format;
         let excel_per_file = self.io.folio_export_excel_per_file;
         let is_workbook = sel_cnt >= 2 && cur_fmt == ExportFormat::Xlsx && !excel_per_file;
+        let active_split_col = if sel_cnt == 1 {
+            self.io.export_split_column.clone().filter(|col| {
+                self.io
+                    .export_inspect_page
+                    .as_ref()
+                    .is_some_and(|p| p.columns.iter().any(|c| c.name == *col))
+            })
+        } else {
+            None
+        };
+        let split_per_file = self.io.export_split_per_file;
+        let last_export_path = self
+            .snapshot
+            .last_export_receipt
+            .as_ref()
+            .map(|r| r.path.clone())
+            .filter(|p| p.exists());
 
         let commit_label = if sel_cnt == 0 {
             "请选择表".to_string()
+        } else if let Some(ref sc) = active_split_col {
+            if split_per_file {
+                format!("按「{}」拆为独立文件", sc)
+            } else {
+                format!("按「{}」拆为多 Sheet", sc)
+            }
         } else if sel_cnt == 1 {
             format!("导出 {}", cur_fmt.short_name())
         } else if is_workbook {
@@ -170,7 +193,42 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(9.0))
+                    .when_some(last_export_path, |el, rec_path| {
+                        let reveal_label = if cfg!(target_os = "macos") {
+                            "在访达中显示"
+                        } else {
+                            "打开导出位置"
+                        };
+                        el.child(
+                            div()
+                                .id("exp-reveal-last-btn")
+                                .cursor_pointer()
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded_full()
+                                .bg(pal.surface_subtle)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .hover(|s| {
+                                    s.border_color(pal.jade_ok.opacity(0.65))
+                                        .bg(pal.surface_hover)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(ts.caption)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_primary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_exported_path(&rec_path, cx);
+                                }))
+                                .child(vec_icon(IconName::FolderOpen, 12.5, pal.jade_ok))
+                                .child(reveal_label),
+                        )
+                    })
                     .when(sel_cnt > 0, |el| {
+                        let split_col_for_click = active_split_col.clone();
                         el.child(
                             div()
                                 .id("exp-commit-all-btn")
@@ -197,14 +255,32 @@ impl AurryWorkspace {
                                     if selected_tables.len() == 1 {
                                         let tbl = &selected_tables[0];
                                         let sql = format!("SELECT * FROM {}", tbl.qualified_sql());
-                                        this.pick_and_export_query(
-                                            sql,
-                                            tbl.name.clone(),
-                                            fmt,
-                                            mask,
-                                            win,
-                                            cx,
-                                        );
+                                        if let Some(ref split_col) = split_col_for_click {
+                                            let mode = if this.io.export_split_per_file {
+                                                aurry_proto::SplitExportMode::PerGroupFiles
+                                            } else {
+                                                aurry_proto::SplitExportMode::MultiSheetWorkbook
+                                            };
+                                            this.pick_and_export_split_by_column(
+                                                sql,
+                                                tbl.name.clone(),
+                                                split_col.clone(),
+                                                mode,
+                                                fmt,
+                                                mask,
+                                                win,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.pick_and_export_query(
+                                                sql,
+                                                tbl.name.clone(),
+                                                fmt,
+                                                mask,
+                                                win,
+                                                cx,
+                                            );
+                                        }
                                     } else if fmt == ExportFormat::Xlsx
                                         && !this.io.folio_export_excel_per_file
                                     {
@@ -1031,6 +1107,268 @@ impl AurryWorkspace {
                                         .child("每表独立文件"),
                                 ),
                         )
+                    })
+                    // 一键场景交付预设（政企脱敏 / 高速分析 / 通用 CSV）
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .children(
+                                [
+                                    ("政企脱敏", ExportFormat::Xlsx, true),
+                                    ("分析归档", ExportFormat::Parquet, false),
+                                    ("中文CSV", ExportFormat::Csv, false),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(pi, (lbl, pfmt, pmask))| {
+                                    let active = cur_fmt == pfmt && mask_on == pmask;
+                                    div()
+                                        .id(("exp-preset-pill", pi))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .h(px(23.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .when(active, |d| {
+                                            d.bg(pal.jade_soft)
+                                                .border_color(pal.jade_ok.opacity(0.6))
+                                                .text_color(pal.jade_ok)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!active, |d| {
+                                            d.bg(pal.surface_subtle)
+                                                .border_color(pal.hairline)
+                                                .text_color(pal.ink_muted)
+                                                .hover(|s| {
+                                                    s.bg(pal.surface_hover)
+                                                        .text_color(pal.ink_primary)
+                                                })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.io.folio_export_format = pfmt;
+                                            this.io.export_mask_secret = pmask;
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ),
+                    )
+                    // 单表按维度列自动拆分导出（多 Sheet 工作簿 / 每组独立文件）
+                    .when(selected_count == 1, |el| {
+                        let dim_cols: Vec<String> = self
+                            .io
+                            .export_inspect_page
+                            .as_ref()
+                            .map(|p| {
+                                let mut non_num: Vec<String> = p
+                                    .columns
+                                    .iter()
+                                    .filter(|c| {
+                                        !c.is_numeric && c.sensitivity != SensitivityLevel::Secret
+                                    })
+                                    .map(|c| c.name.clone())
+                                    .collect();
+                                if non_num.len() < 5 {
+                                    for c in &p.columns {
+                                        if !non_num.contains(&c.name) {
+                                            non_num.push(c.name.clone());
+                                        }
+                                        if non_num.len() >= 6 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                non_num.into_iter().take(6).collect()
+                            })
+                            .unwrap_or_default();
+                        let active_split = self
+                            .io
+                            .export_split_column
+                            .clone()
+                            .filter(|s| dim_cols.contains(s));
+                        let split_per_file = self.io.export_split_per_file;
+                        el.when(!dim_cols.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.5))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.ink_muted)
+                                                    .child("按列拆分导出"),
+                                            )
+                                            .when_some(active_split.clone(), |h, col| {
+                                                h.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.jade_ok)
+                                                        .child(format!("按「{}」分组", col)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.5))
+                                            .child(
+                                                div()
+                                                    .id("exp-split-none")
+                                                    .cursor_pointer()
+                                                    .px(px(7.5))
+                                                    .py(px(2.5))
+                                                    .rounded(px(5.5))
+                                                    .border_1()
+                                                    .when(active_split.is_none(), |d| {
+                                                        d.bg(pal.jade_soft)
+                                                            .border_color(pal.jade_ok.opacity(0.6))
+                                                            .text_color(pal.jade_ok)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(active_split.is_some(), |d| {
+                                                        d.bg(pal.surface_subtle)
+                                                            .border_color(pal.hairline)
+                                                            .text_color(pal.ink_muted)
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.io.export_split_column = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("不拆分"),
+                                            )
+                                            .children(dim_cols.into_iter().enumerate().map(
+                                                |(ci, col)| {
+                                                    let is_cur = active_split.as_deref()
+                                                        == Some(col.as_str());
+                                                    let col_click = col.clone();
+                                                    div()
+                                                        .id(("exp-split-col", ci))
+                                                        .cursor_pointer()
+                                                        .px(px(7.5))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.5))
+                                                        .border_1()
+                                                        .when(is_cur, |d| {
+                                                            d.bg(pal.jade_soft)
+                                                                .border_color(
+                                                                    pal.jade_ok.opacity(0.65),
+                                                                )
+                                                                .text_color(pal.jade_ok)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        })
+                                                        .when(!is_cur, |d| {
+                                                            d.bg(pal.surface_subtle)
+                                                                .border_color(pal.hairline)
+                                                                .text_color(pal.ink_muted)
+                                                                .hover(|s| {
+                                                                    s.bg(pal.surface_hover)
+                                                                        .text_color(pal.ink_primary)
+                                                                })
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.io.export_split_column =
+                                                                    Some(col_click.clone());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(col)
+                                                },
+                                            )),
+                                    )
+                                    .when(active_split.is_some(), |m| {
+                                        m.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(2.5))
+                                                .rounded(px(8.0))
+                                                .bg(pal.surface_subtle)
+                                                .border_1()
+                                                .border_color(pal.hairline)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.5))
+                                                .child(
+                                                    div()
+                                                        .id("exp-split-mode-wb")
+                                                        .cursor_pointer()
+                                                        .flex_1()
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.0))
+                                                        .when(!split_per_file, |d| {
+                                                            d.bg(pal.surface)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    pal.jade_ok.opacity(0.6),
+                                                                )
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(pal.jade_ok)
+                                                        })
+                                                        .when(split_per_file, |d| {
+                                                            d.text_color(pal.ink_muted)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(10.0))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.io.export_split_per_file = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("多 Sheet 工作簿 (.xlsx)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("exp-split-mode-files")
+                                                        .cursor_pointer()
+                                                        .flex_1()
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.0))
+                                                        .when(split_per_file, |d| {
+                                                            d.bg(pal.surface)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    pal.jade_ok.opacity(0.6),
+                                                                )
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(pal.jade_ok)
+                                                        })
+                                                        .when(!split_per_file, |d| {
+                                                            d.text_color(pal.ink_muted)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(10.0))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.io.export_split_per_file = true;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("每组独立文件"),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
                     })
                     // 涉密列柔化脱敏开关（右侧表格实时可见脱敏效果！）
                     .child(

@@ -266,6 +266,21 @@ impl WorkbenchKernel {
         self.meta_cache.lock().settings_dirty = true;
     }
 
+    /// 零拷贝检查偏好设置是否发生变更；仅在 `settings_dirty` 时重载 SQLite 偏好并返回最新副本供 Actor 镜像同步
+    pub fn take_dirty_settings(&self) -> Option<AppSettings> {
+        let mut mc = self.meta_cache.lock();
+        if !mc.settings_dirty {
+            return None;
+        }
+        if let Ok(s) = self.meta.load_settings() {
+            mc.settings = s.clone();
+            mc.settings_dirty = false;
+            Some(s)
+        } else {
+            None
+        }
+    }
+
     fn invalidate_meta_recents(&self) {
         self.meta_cache.lock().recents_dirty = true;
     }
@@ -2327,6 +2342,23 @@ impl WorkbenchKernel {
                     None,
                 );
             }
+            WorkbenchAction::SetAirlockComplianceTier(tier) => {
+                self.meta.patch_airlock_tier(tier)?;
+                self.invalidate_meta_settings();
+                self.log_telemetry(
+                    AgentTelemetryKind::SecurityPosture,
+                    actor,
+                    &format!("切换双域涉密合规档位：{}", tier.label_cn()),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            WorkbenchAction::SetAirlockKFloor(k) => {
+                self.meta.patch_airlock_k_floor(k)?;
+                self.invalidate_meta_settings();
+            }
         }
         Ok(())
     }
@@ -2906,6 +2938,18 @@ impl WorkbenchKernel {
             )?;
         }
         Ok(created)
+    }
+
+    /// 绝密零知识仿真沙箱：在隐藏 `__aurry_synth` 分区原地物化零真值合成仿真表（绝不污染用户目录）
+    pub fn materialize_hidden_synth_table(
+        &mut self,
+        schema: &str,
+        exact_name: &str,
+        columns: &[(String, String)],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<TableRef> {
+        self.duck
+            .replace_hidden_synth_table(schema, exact_name, columns, rows)
     }
 
     /// Python Workbench 高速流式写表第 1 步：在 DuckDB 中建表并返回标准列类型

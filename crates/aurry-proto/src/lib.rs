@@ -1352,6 +1352,42 @@ pub struct AuditReportReceipt {
     pub total_entity: usize,
 }
 
+/// 企业级「零真值、全形态」涉密双域合规档位（Airlock v3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AirlockComplianceTier {
+    /// 档位 1（均衡）：单元格强置换 + 结构基因 + 基础盲注拦截
+    Standard,
+    /// 档位 2（金融审计严控 · 默认）：SQL AST 盲注阻断 + k-匿名分组地板 + Python 物理盲算（绝不接触明文）
+    #[default]
+    StrictAudit,
+    /// 档位 3（绝密零知识）：大模型仅见结构基因与 200 行合成影子表，代码验证后一键本机真表运行
+    ZeroKnowledgeShadow,
+}
+
+impl AirlockComplianceTier {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::StrictAudit, Self::ZeroKnowledgeShadow];
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Standard => "标准均衡",
+            Self::StrictAudit => "金融审计严控",
+            Self::ZeroKnowledgeShadow => "绝密零知识影子表",
+        }
+    }
+
+    pub fn desc_cn(self) -> &'static str {
+        match self {
+            Self::Standard => "单元格级可逆置换 + 结构基因；允许全局汇总，拦截明文回显",
+            Self::StrictAudit => "推荐政企：SQL 禁盲注 + k-匿名聚合地板 + Python 沙箱物理盲算，杜绝拆字侧信道",
+            Self::ZeroKnowledgeShadow => "最高机密：大模型仅在 200 行合成假表上写代码调试，云端 0 真值且 0 真实统计数值",
+        }
+    }
+}
+
+fn default_airlock_k_floor() -> u32 {
+    5
+}
+
 /// 应用偏好设置快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1376,6 +1412,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub folio_view_mode: FolioViewMode,
     pub security_posture: SecurityPosture,
+    /// Airlock v3 双域涉密合规档位（默认金融审计严控）
+    #[serde(default)]
+    pub airlock_tier: AirlockComplianceTier,
+    /// Airlock v3 k-匿名聚合最小分组样本数地板（默认 5，范围 3..=50）
+    #[serde(default = "default_airlock_k_floor")]
+    pub airlock_k_floor: u32,
     pub last_user_db: Option<PathBuf>,
     pub last_focused_table: Option<TableRef>,
     #[serde(default)]
@@ -1398,6 +1440,8 @@ impl Default for AppSettings {
             ui_density: UiDensity::Comfortable,
             folio_view_mode: FolioViewMode::MatrixCard,
             security_posture: SecurityPosture::PublicAirlock,
+            airlock_tier: AirlockComplianceTier::StrictAudit,
+            airlock_k_floor: default_airlock_k_floor(),
             last_user_db: None,
             last_focused_table: None,
             custom_secret_terms: Vec::new(),
@@ -1489,6 +1533,25 @@ impl Default for ExportOptions {
             csv_utf8_bom: true,
             mask_secret_columns: false,
             sheet_name: None,
+        }
+    }
+}
+
+/// 按维度列自动拆分导出模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SplitExportMode {
+    /// 拆分为同一份多 Sheet Excel 工作簿（每个分组值一个独立工作表）
+    #[default]
+    MultiSheetWorkbook,
+    /// 拆分为目标文件夹下的每组独立文件（支持 XLSX / CSV / Parquet / JSON）
+    PerGroupFiles,
+}
+
+impl SplitExportMode {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::MultiSheetWorkbook => "多 Sheet 工作簿",
+            Self::PerGroupFiles => "每组独立文件",
         }
     }
 }
@@ -1832,4 +1895,6 @@ pub enum WorkbenchAction {
     SetUiDensity(UiDensity),
     SetFolioViewMode(FolioViewMode),
     SetSecurityPosture(SecurityPosture),
+    SetAirlockComplianceTier(AirlockComplianceTier),
+    SetAirlockKFloor(u32),
 }

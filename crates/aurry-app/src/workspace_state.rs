@@ -189,6 +189,10 @@ pub(crate) struct IoTransferState {
     pub(crate) export_inspect_scroll_handle: UniformListScrollHandle,
     pub(crate) export_inspect_h_scroll_handle: ScrollHandle,
     pub(crate) export_schema_filter: Option<(String, String)>,
+    /// 单表按维度列拆分导出：选中的拆分列名（None = 不拆分）
+    pub(crate) export_split_column: Option<String>,
+    /// 单表拆分形态：false = 多 Sheet 工作簿 (.xlsx)，true = 每组独立文件目录
+    pub(crate) export_split_per_file: bool,
 }
 
 /// 统一结构化异步任务槽容器（全部瞬态 GPUI 后台任务均收口至此，Drop 即取消）

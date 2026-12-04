@@ -119,6 +119,8 @@ pub struct AirlockSession {
     enabled: bool,
     /// 会话临时 128 位 AES 密钥（析构时由 `zeroize` 自动物理覆写清零，绝不落盘）
     key: Zeroizing<[u8; 16]>,
+    /// 会话临时正数盲化缩放因子（CSPRNG 派生于 `[0.43, 0.87] ∪ [1.19, 2.71]`，析构自动清零）
+    numeric_scale_bytes: Zeroizing<[u8; 8]>,
     /// 全局自由文本正向映射（仅收录安全非短纯数词，供 Aho-Corasick 扫盲）
     entity_fwd: HashMap<String, String>,
     /// 全量涉密单元正向映射（含数字、单字、长备注、邮箱等任意涉密列真值 -> `⟨密数_01⟩` / `⟨密值_01⟩`）
@@ -207,9 +209,19 @@ impl AirlockSession {
     ) -> Self {
         let enabled = posture == SecurityPosture::PublicAirlock;
         let key = Zeroizing::new(*Uuid::new_v4().as_bytes());
+        let scale_u64 = u64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap());
+        let frac = (scale_u64 as f64) / (u64::MAX as f64);
+        // 严格避开 1.0 附近区域，映射到 [0.43, 0.87] 或 [1.19, 2.71]，确保比例/排名/Z-score 不变而绝对值彻底不可逆推
+        let scale_f64 = if frac < 0.5 {
+            0.43 + (frac * 2.0) * (0.87 - 0.43)
+        } else {
+            1.19 + ((frac - 0.5) * 2.0) * (2.71 - 1.19)
+        };
+        let numeric_scale_bytes = Zeroizing::new(scale_f64.to_le_bytes());
         let mut session = Self {
             enabled,
             key,
+            numeric_scale_bytes,
             entity_fwd: HashMap::new(),
             cell_secret_fwd: HashMap::new(),
             entity_rev: HashMap::new(),
@@ -316,6 +328,89 @@ impl AirlockSession {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// 会话级临时盲化盐值（供加盐 SHA-256 跨表关联重合度分析与同构散列复用，绝不落盘）
+    pub fn session_salt(&self) -> &[u8] {
+        &*self.key
+    }
+
+    /// 获取本会话秘密数值盲化缩放因子 $\alpha \in [0.43, 0.87] \cup [1.19, 2.71]$
+    pub fn numeric_scale(&self) -> f64 {
+        f64::from_le_bytes(*self.numeric_scale_bytes)
+    }
+
+    /// 对涉密数值执行会话同构缩放盲化：保留 100% 排名/占比/增长率/Z-score/相关性，但彻底隐藏绝对真值
+    pub fn blind_secret_number(&self, raw: f64) -> f64 {
+        if !self.enabled || !raw.is_finite() {
+            return raw;
+        }
+        let scaled = raw * self.numeric_scale();
+        (scaled * 10_000.0).round() / 10_000.0
+    }
+
+    /// 在受信任本机域将盲化数值精确还原为真实量纲
+    pub fn unblind_secret_number(&self, blinded: f64) -> f64 {
+        if !self.enabled || !blinded.is_finite() {
+            return blinded;
+        }
+        let scale = self.numeric_scale();
+        if scale.abs() < f64::EPSILON {
+            return blinded;
+        }
+        blinded / scale
+    }
+
+    /// 判断一个字面量是否为本会话合法签发的空气锁代号（`⟨人名_01⟩` 或 FF1 密文）；
+    /// 若是则返回本地真实原文，供 SQL AST 策略闸门安全反向翻译；若是任意猜解明文则返回 `None` 触发拦截。
+    pub fn resolve_known_token(&self, literal: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let clean = literal.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(orig) = self.entity_rev.get(clean) {
+            return Some(orig.clone());
+        }
+        if let Some(orig) = self.fpe_rev.get(clean) {
+            return Some(orig.clone());
+        }
+        None
+    }
+
+    /// 供 RustPython 沙箱输入侧使用的「物理零明文」单元格同构映射：
+    /// - 涉密纯数值列（非证件/手机号）执行保比例/保序秘密缩放（`blind_secret_number`），Python 算排名/占比/异常 Z-score 100% 精准且绝不触碰绝对真值；
+    /// - 涉密文本/证件/姓名/地址/脏格式数值执行确定性会话代号/FF1 映射，彻底封杀 `ord()` / Base64 / 反转等侧信道。
+    pub fn mask_secret_cell_for_python_vm(
+        &mut self,
+        col_name: &str,
+        is_numeric: bool,
+        raw_value: &str,
+    ) -> String {
+        if !self.enabled {
+            return raw_value.to_string();
+        }
+        let clean = raw_value.trim();
+        if clean.is_empty()
+            || clean.eq_ignore_ascii_case("NULL")
+            || clean == "—"
+            || clean.starts_with('⟨')
+        {
+            return raw_value.to_string();
+        }
+        if is_numeric
+            && !is_cn_id_card(clean)
+            && !is_cn_phone(clean)
+            && !is_bank_card_luhn(clean)
+            && let Ok(num) = clean.parse::<f64>()
+            && num.is_finite()
+        {
+            let blinded = self.blind_secret_number(num);
+            return format_clean_float(blinded);
+        }
+        self.mask_secret_cell(col_name, raw_value)
     }
 
     /// 跨轮会话态势同步：更新开关状态而不轮换会话级 AES-FF1 密钥与已分配实体代号
@@ -766,6 +861,16 @@ impl StreamingAirlockDecoder {
 impl Default for StreamingAirlockDecoder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn format_clean_float(v: f64) -> String {
+    let s = format!("{:.4}", v);
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
