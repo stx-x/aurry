@@ -235,6 +235,9 @@ impl AurryWorkspace {
                             )
                             .child(Self::render_micro_switch(mask_on, pal.amber_warn, pal)),
                     )
+                    .when_some(focused_table.clone(), |el, tbl| {
+                        el.child(self.render_sheet_export_studio_bridge_row(tbl, pal, ts, cx))
+                    })
                     .when_some(
                         self.snapshot
                             .last_export_receipt

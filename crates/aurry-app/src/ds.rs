@@ -162,6 +162,7 @@ mod guard {
         ("import_studio_tabs.rs", include_str!("import_studio_tabs.rs")),
         ("import_view.rs", include_str!("import_view.rs")),
         ("omni_dock.rs", include_str!("omni_dock.rs")),
+        ("sheet_cell_actions.rs", include_str!("sheet_cell_actions.rs")),
         ("sheet_chamber.rs", include_str!("sheet_chamber.rs")),
         ("sheet_overlays.rs", include_str!("sheet_overlays.rs")),
         ("sheet_profile.rs", include_str!("sheet_profile.rs")),

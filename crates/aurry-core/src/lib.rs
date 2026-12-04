@@ -437,7 +437,9 @@ impl WorkbenchKernel {
         let db_key = self.duck.db_key();
         let prov_map = self.meta.list_all_provenance(&db_key);
         let sens_map = self.meta.list_all_column_sensitivities(&db_key);
-        let (schemas, folio_cards, completions) = self.duck.load_catalog_bundle(
+        let pinned_set = self.meta.list_pinned_tables(&db_key);
+        let notes_map = self.meta.list_all_table_user_notes(&db_key);
+        let (schemas, mut folio_cards, completions) = self.duck.load_catalog_bundle(
             |sc, tbl| prov_map.get(&(sc.to_string(), tbl.to_string())).cloned(),
             |sc, tbl, col| {
                 sens_map
@@ -445,6 +447,15 @@ impl WorkbenchKernel {
                     .copied()
             },
         )?;
+        for card in &mut folio_cards {
+            let key = (
+                card.table_ref.catalog.clone(),
+                card.table_ref.schema.clone(),
+                card.table_ref.name.clone(),
+            );
+            card.is_pinned = pinned_set.contains(&key);
+            card.user_note = notes_map.get(&key).cloned();
+        }
 
         {
             let mut guard = self.catalog_cache.lock();
@@ -799,9 +810,15 @@ impl WorkbenchKernel {
                 target_schema,
             } => {
                 let moved = self.duck.move_table_to_schema(&table, &target_schema)?;
-                self.invalidate_catalog_cache();
                 let db_key = self.duck.db_key();
-                let _ = self.meta.remove_recent_table(&db_key, &table);
+                let _ = self.meta.move_table_metadata(
+                    &db_key,
+                    &table.catalog,
+                    &table.schema,
+                    &moved.schema,
+                    &table.name,
+                );
+                self.invalidate_catalog_cache();
                 self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
@@ -815,6 +832,16 @@ impl WorkbenchKernel {
                 if self.focused_table.as_ref() == Some(&table) {
                     self.focused_table = Some(moved);
                 }
+            }
+            WorkbenchAction::TogglePinTable { table } => {
+                let db_key = self.duck.db_key();
+                let _ = self.meta.toggle_pin_table(&db_key, &table)?;
+                self.invalidate_catalog_cache();
+            }
+            WorkbenchAction::SetTableNote { table, note } => {
+                let db_key = self.duck.db_key();
+                self.meta.set_table_user_note(&db_key, &table, &note)?;
+                self.invalidate_catalog_cache();
             }
             WorkbenchAction::SoftDeleteTable { table } => {
                 self.duck.soft_delete_table(&table)?;
@@ -4734,6 +4761,155 @@ mod tests {
                 .any(|r| r.name == "2026年第一季度研发补贴核查明细表_终版"),
             "重命名表后，最近打开清单应自动同步为新表名而非消失"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn folio_pin_note_and_move_schema_migrate_all_metadata_atomically() -> Result<()> {
+        let dir = tempdir()?;
+        let meta = dir.path().join("meta.sqlite");
+        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta), None)?;
+
+        let tsv = "编号\t项目名\t金额\t机密备注\n1\t一期工程\t50000\t内部核定\n";
+        kernel.dispatch(
+            WorkbenchAction::StageClipboardText {
+                text: tsv.into(),
+                suggested_name: Some("项目底账".into()),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
+
+        let orig_ref = kernel
+            .snapshot()?
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.name == "项目底账")
+            .expect("table imported")
+            .table_ref
+            .clone();
+
+        // 1. 置顶 + 写入业务备注 + 标记涉密列
+        kernel.dispatch(
+            WorkbenchAction::TogglePinTable {
+                table: orig_ref.clone(),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(
+            WorkbenchAction::SetTableNote {
+                table: orig_ref.clone(),
+                note: "财务部月度对账主表（口径：含税）".into(),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(
+            WorkbenchAction::SetColumnSensitivity {
+                table: orig_ref.clone(),
+                column: "机密备注".into(),
+                level: SensitivityLevel::Secret,
+            },
+            "用户",
+        )?;
+
+        let snap1 = kernel.snapshot()?;
+        let c1 = snap1
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref == orig_ref)
+            .expect("card1");
+        assert!(c1.is_pinned);
+        assert_eq!(c1.user_note.as_deref(), Some("财务部月度对账主表（口径：含税）"));
+        let prov1 = c1.provenance.clone();
+
+        // 2. 重命名后再新建「财务归档」分区并跨分区迁移，全部元资产必须 100% 原子继承
+        kernel.dispatch(
+            WorkbenchAction::RenameTable {
+                table: orig_ref,
+                new_name: "核心项目底账".into(),
+            },
+            "用户",
+        )?;
+        let renamed_ref = kernel
+            .snapshot()?
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.name == "核心项目底账")
+            .expect("renamed")
+            .table_ref
+            .clone();
+        assert!(
+            kernel
+                .snapshot()?
+                .folio_cards
+                .iter()
+                .find(|c| c.table_ref == renamed_ref)
+                .unwrap()
+                .is_pinned
+        );
+
+        kernel.dispatch(
+            WorkbenchAction::CreateSchema {
+                name: "财务归档".into(),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(
+            WorkbenchAction::MoveTableToSchema {
+                table: renamed_ref,
+                target_schema: "财务归档".into(),
+            },
+            "用户",
+        )?;
+
+        let snap2 = kernel.snapshot()?;
+        let moved = snap2
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.schema == "财务归档" && c.table_ref.name == "核心项目底账")
+            .expect("moved card exists in target schema");
+        assert!(moved.is_pinned, "跨分区迁移必须无损保留置顶状态");
+        assert_eq!(
+            moved.user_note.as_deref(),
+            Some("财务部月度对账主表（口径：含税）"),
+            "跨分区迁移必须无损保留自定义业务备注"
+        );
+        assert_eq!(moved.provenance, prov1, "跨分区迁移必须无损保留来源血缘");
+        assert_eq!(
+            moved.columns[3].sensitivity,
+            SensitivityLevel::Secret,
+            "跨分区迁移必须无损保留空气锁列涉密分级"
+        );
+        assert!(
+            snap2
+                .recent_tables
+                .iter()
+                .any(|r| r.schema == "财务归档" && r.name == "核心项目底账"),
+            "跨分区迁移后最近打开锚点必须同步指向新分区"
+        );
+
+        // 3. 再次 TogglePinTable 应取消置顶，清空备注应移除 user_note
+        kernel.dispatch(
+            WorkbenchAction::TogglePinTable {
+                table: moved.table_ref.clone(),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(
+            WorkbenchAction::SetTableNote {
+                table: moved.table_ref.clone(),
+                note: "   ".into(),
+            },
+            "用户",
+        )?;
+        let snap3 = kernel.snapshot()?;
+        let final_card = snap3
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref == moved.table_ref)
+            .expect("final card");
+        assert!(!final_card.is_pinned);
+        assert_eq!(final_card.user_note, None);
         Ok(())
     }
 }

@@ -25,6 +25,7 @@ mod import_view;
 mod latest_task;
 mod omni_dock;
 mod palette;
+mod sheet_cell_actions;
 mod sheet_chamber;
 mod sheet_overlays;
 mod sheet_profile;

@@ -1120,6 +1120,8 @@ impl DuckStore {
             preview_rows,
             provenance,
             columns: cols,
+            is_pinned: false,
+            user_note: None,
         })
     }
 

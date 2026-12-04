@@ -164,6 +164,12 @@ pub struct FolioTableCard {
     /// 全量表列元数据（含精确数据类型与空气锁涉密分级，供展厅右侧结构检查舱 0 ms 瞬开及按列名反查表）
     #[serde(default)]
     pub columns: Vec<SheetColumn>,
+    /// 是否为核心置顶表（置顶表优先浮现于展厅前排）
+    #[serde(default)]
+    pub is_pinned: bool,
+    /// 用户自定义业务备注/口径说明（持久化于内务库，重命名与迁分区无损继承）
+    #[serde(default)]
+    pub user_note: Option<String>,
 }
 
 /// Schema 分区摘要
@@ -2184,4 +2190,8 @@ pub enum WorkbenchAction {
     SetImportCleanOptions(ImportCleanOptions),
     /// 从待解锁队列移除单个加密文件
     RemoveLockedImportFile { id: String },
+    /// 置顶或取消置顶核心数据表（持久化于内务库）
+    TogglePinTable { table: TableRef },
+    /// 设置或清空数据表的用户自定义业务备注
+    SetTableNote { table: TableRef, note: String },
 }

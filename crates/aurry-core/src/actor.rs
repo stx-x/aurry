@@ -38,6 +38,8 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         WorkbenchAction::CreateSchema { .. }
         | WorkbenchAction::RenameTable { .. }
         | WorkbenchAction::MoveTableToSchema { .. }
+        | WorkbenchAction::TogglePinTable { .. }
+        | WorkbenchAction::SetTableNote { .. }
         | WorkbenchAction::SoftDeleteTable { .. }
         | WorkbenchAction::RestoreLastDeletedTable
         | WorkbenchAction::AttachExternalDatabase { .. }
@@ -527,6 +529,33 @@ impl KernelHandle {
             let snap = k.snapshot()?;
             snap_ref.store(Arc::new(snap.clone()));
             let _ = event_tx.send(event);
+            let pool = k.read_pool().load_full();
+            Ok::<_, anyhow::Error>((snap, pool))
+        })
+        .await?
+    }
+
+    /// 原子串行派发一组 `WorkbenchAction`（如批量迁移分区 / 批量移除表），仅在末尾生成一次快照并刷新镜像，
+    /// 彻底避免前端循环调用 `apply_action` 触发 `LatestTask` 覆盖取消导致前序动作丢失！
+    pub async fn dispatch_batch_and_snapshot(
+        &self,
+        actions: Vec<WorkbenchAction>,
+        actor: impl Into<String>,
+    ) -> Result<(WorkbenchSnapshot, Arc<DuckReadConnections>)> {
+        let actor_owned = actor.into();
+        let last_event = actions
+            .last()
+            .map(classify_action_event)
+            .unwrap_or(KernelEvent::CatalogChanged);
+        let snap_ref = Arc::clone(&self.latest_snapshot);
+        let event_tx = self.event_tx.clone();
+        self.call(move |k| {
+            for act in actions {
+                k.dispatch(act, &actor_owned)?;
+            }
+            let snap = k.snapshot()?;
+            snap_ref.store(Arc::new(snap.clone()));
+            let _ = event_tx.send(last_event);
             let pool = k.read_pool().load_full();
             Ok::<_, anyhow::Error>((snap, pool))
         })

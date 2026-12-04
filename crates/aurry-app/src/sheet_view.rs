@@ -5,7 +5,7 @@ use aurry_core::DEFAULT_SHEET_WINDOW;
 use aurry_proto::{SensitivityLevel, SheetColumn, SheetPage, SpatialStage, WorkbenchAction};
 use aurry_storage::cn_format::{format_cn_rows, visual_char_width};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -1210,6 +1210,14 @@ impl AurryWorkspace {
             .relative()
             .flex()
             .flex_col()
+            .when_some(
+                if pending_mut.is_none() {
+                    self.render_sheet_tab_strip(pal, ts, cx)
+                } else {
+                    None
+                },
+                |el, tab_bar| el.child(tab_bar),
+            )
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("sheet-sql-split").children([
@@ -1250,6 +1258,12 @@ impl AurryWorkspace {
                 }),
                 |el, page| el.child(self.render_sheet_spotlight_bar(page, pal, ts, cx)),
             )
+            .when(self.folio.quick_switcher_open && pending_mut.is_none(), |el| {
+                el.child(self.render_sheet_quick_switcher_popover(pal, ts, cx))
+            })
+            .when_some(self.folio.inspected_cell.clone(), |el, cell| {
+                el.child(self.render_sheet_cell_inspector_modal(&cell, pal, ts, cx))
+            })
     }
 
     /// 120 FPS 千万行 64 位双向虚拟数据表（零 f32 精度溢出 · 水平列虚拟化 · 行+当前格跟手 · 精准列锚定漏斗筛选）
@@ -1731,9 +1745,11 @@ impl AurryWorkspace {
                     });
                     let is_col_hi = hi_col == Some(c_idx);
                     let just_copied = copied_flash == Some((global_r, c_idx));
-                    let copy_val = val_opt.clone().unwrap_or_default();
+                    let has_multi_row_sel = sel_rect.is_some_and(|(r1, r2, _, _)| r2 > r1);
+                    let dbl_val = val_opt.clone();
+                    let dbl_col = col.clone();
                     let ctx_val = val_opt.clone();
-                    let col_ctx_name = col.name.clone();
+                    let ctx_col = col.clone();
                     let vc = view_for_cells.clone();
 
                     div()
@@ -1773,17 +1789,10 @@ impl AurryWorkspace {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 if ev.click_count >= 2 {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_val.clone(),
-                                    ));
-                                    let preview: String = if copy_val.is_empty() {
-                                        "空值".into()
-                                    } else {
-                                        copy_val.chars().take(28).collect()
-                                    };
-                                    this.flash_copied_cell(global_r, c_idx, cx);
-                                    this.show_ephemeral_toast(
-                                        format!("已复制：{}", preview),
+                                    this.open_cell_inspector(
+                                        &dbl_col,
+                                        global_r_u64 + 1,
+                                        dbl_val.clone(),
                                         cx,
                                     );
                                 } else if ev.modifiers.shift && this.sheet.selection_anchor.is_some() {
@@ -1796,79 +1805,14 @@ impl AurryWorkspace {
                             }),
                         )
                         .context_menu(move |menu, _win, _cx| {
-                            let v_copy = vc.clone();
-                            let txt_copy = ctx_val.clone().unwrap_or_default();
-                            let v_eq = vc.clone();
-                            let c_eq = col_ctx_name.clone();
-                            let val_eq = ctx_val.clone();
-                            let v_ne = vc.clone();
-                            let c_ne = col_ctx_name.clone();
-                            let val_ne = ctx_val.clone();
-                            let v_row = vc.clone();
-
-                            menu.item(
-                                PopupMenuItem::new("复制单元格")
-                                    .icon(IconName::Copy)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            txt_copy.clone(),
-                                        ));
-                                        v_copy.update(cx, |this, cx| {
-                                            this.show_ephemeral_toast("已复制单元格", cx);
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("复制整行数据")
-                                    .icon(IconName::Table2)
-                                    .on_click(move |_, _, cx| {
-                                        v_row.update(cx, |this, cx| {
-                                            this.copy_entire_row(global_r_u64, cx);
-                                        });
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("按此值筛选 (=)")
-                                    .icon(IconName::Funnel)
-                                    .on_click(move |_, win, cx| {
-                                        let expr = match &val_eq {
-                                            None => "null".to_string(),
-                                            Some(s) => format!("={}", s),
-                                        };
-                                        v_eq.update(cx, |this, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::SetColumnFilter {
-                                                    column: c_eq.clone(),
-                                                    expression: Some(expr),
-                                                },
-                                                "用户",
-                                                win,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("排除此值 (!=)")
-                                    .icon(IconName::FunnelX)
-                                    .on_click(move |_, win, cx| {
-                                        let expr = match &val_ne {
-                                            None => "!null".to_string(),
-                                            Some(s) => format!("!={}", s),
-                                        };
-                                        v_ne.update(cx, |this, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::SetColumnFilter {
-                                                    column: c_ne.clone(),
-                                                    expression: Some(expr),
-                                                },
-                                                "用户",
-                                                win,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                            Self::build_sheet_cell_context_menu(
+                                menu,
+                                vc.clone(),
+                                ctx_col.clone(),
+                                c_idx,
+                                global_r_u64,
+                                ctx_val.clone(),
+                                has_multi_row_sel,
                             )
                         })
                         .child(if is_loading_row {

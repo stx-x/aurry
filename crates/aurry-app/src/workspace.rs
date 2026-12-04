@@ -1385,6 +1385,14 @@ impl AurryWorkspace {
             self.folio.inspected_table = None;
             self.folio.renaming_table = None;
             self.folio.rename_error = None;
+            self.folio.creating_schema = false;
+            self.folio.editing_note_table = None;
+            self.folio.insp_move_open = false;
+            self.folio.batch_selected.clear();
+            self.folio.batch_move_open = false;
+            self.folio.open_sheet_tabs.clear();
+            self.folio.quick_switcher_open = false;
+            self.folio.inspected_cell = None;
         }
         let clears_ai_suggest_cache = matches!(
             action,
@@ -1539,6 +1547,8 @@ impl AurryWorkspace {
                     self.sheet.sheet_search_open = false;
                     self.sheet.sheet_search_input
                         .update(cx, |inp, cx| inp.set_value("", window, cx));
+                    self.folio.quick_switcher_open = false;
+                    self.folio.inspected_cell = None;
                 }
 
                 if resets_scroll {
@@ -1566,6 +1576,38 @@ impl AurryWorkspace {
 
                 self.sheet.last_sql_error = None;
                 self.snapshot = next_snap;
+                // 同步多表快速切换标签栈并自动清理已移除表的幽灵引用（检查舱/多选集合/标签栈零失步）
+                {
+                    let live_set: std::collections::HashSet<&aurry_proto::TableRef> = self
+                        .snapshot
+                        .folio_cards
+                        .iter()
+                        .map(|c| &c.table_ref)
+                        .collect();
+                    self.folio.open_sheet_tabs.retain(|t| live_set.contains(t));
+                    self.folio.batch_selected.retain(|t| live_set.contains(t));
+                    if self.folio.batch_selected.is_empty() {
+                        self.folio.batch_move_open = false;
+                    }
+                    if self
+                        .folio
+                        .inspected_table
+                        .as_ref()
+                        .is_some_and(|t| !live_set.contains(t))
+                    {
+                        self.folio.inspected_table = None;
+                        self.folio.insp_move_open = false;
+                    }
+                    if let Some(ref focused) = self.snapshot.focused_table
+                        && live_set.contains(focused)
+                        && !self.folio.open_sheet_tabs.contains(focused)
+                    {
+                        if self.folio.open_sheet_tabs.len() >= 10 {
+                            self.folio.open_sheet_tabs.remove(0);
+                        }
+                        self.folio.open_sheet_tabs.push(focused.clone());
+                    }
+                }
                 self.db_menu_open = false;
                 self.io.export_popover_open = false;
                 self.io.folio_export_popover_open = false;
@@ -2540,8 +2582,26 @@ impl Render for AurryWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &EscapeBack, window, cx| {
-                if this.folio.renaming_table.is_some() {
+                if this.folio.inspected_cell.is_some() {
+                    this.folio.inspected_cell = None;
+                    cx.notify();
+                } else if this.folio.quick_switcher_open {
+                    this.folio.quick_switcher_open = false;
+                    cx.notify();
+                } else if this.folio.renaming_table.is_some() {
                     this.cancel_table_rename(cx);
+                } else if this.folio.creating_schema {
+                    this.folio.creating_schema = false;
+                    cx.notify();
+                } else if this.folio.editing_note_table.is_some() {
+                    this.folio.editing_note_table = None;
+                    cx.notify();
+                } else if this.snapshot.stage == SpatialStage::Folio
+                    && !this.folio.batch_selected.is_empty()
+                {
+                    this.folio.batch_selected.clear();
+                    this.folio.batch_move_open = false;
+                    cx.notify();
                 } else if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
