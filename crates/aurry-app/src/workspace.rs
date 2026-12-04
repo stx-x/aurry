@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_view::{AgentRightTab, ArtifactChartMode};
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
+use crate::folio_inspector::FolioDomainState;
 use crate::latest_task::LatestTask;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
@@ -123,7 +124,8 @@ pub struct AurryWorkspace {
     pub(crate) allow_immediate_close: Arc<Mutex<bool>>,
     pub(crate) status_toast: Option<String>,
 
-    /// 5 大高内聚领域状态舱（表格 / 智能助手 / 设置治理 / 导入导出 / 异步任务槽）
+    /// 6 大高内聚领域状态舱（目录检查 / 表格 / 智能助手 / 设置治理 / 导入导出 / 异步任务槽）
+    pub(crate) folio: FolioDomainState,
     pub(crate) sheet: SheetDomainState,
     pub(crate) agent: AgentDomainState,
     pub(crate) control: ControlDomainState,
@@ -165,7 +167,7 @@ impl AurryWorkspace {
             InputState::new(window, cx).placeholder("搜索本机已安装字体名称…")
         });
         let folio_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按表名或分区筛选…")
+            InputState::new(window, cx).placeholder("搜表名、列名或拼音…")
         });
 
         let vault_label_input = cx.new(|cx| {
@@ -218,6 +220,7 @@ impl AurryWorkspace {
             InputState::new(window, cx).placeholder("复用指令模板（如：核查空值与重复并按街道汇总）")
         });
         let io_state = IoTransferState::init_for_workspace(window, cx);
+        let folio_state = FolioDomainState::init_for_workspace(window, cx);
 
         let init_ui_sz = snapshot.settings.ui_font_size;
         let ui_font_slider = cx.new(|_| {
@@ -716,6 +719,7 @@ impl AurryWorkspace {
             close_confirm_open: false,
             allow_immediate_close,
             status_toast,
+            folio: folio_state,
             sheet: SheetDomainState {
                 focused_sheet_column: None,
                 sql_pane_open: false,
@@ -1373,6 +1377,14 @@ impl AurryWorkspace {
         );
         if !is_adopt_global && (resets_scroll || clears_profile) {
             self.cancel_live_global_filter(cx);
+        }
+        if matches!(
+            action,
+            WorkbenchAction::OpenMemoryWorkspace | WorkbenchAction::OpenUserDatabase { .. }
+        ) {
+            self.folio.inspected_table = None;
+            self.folio.renaming_table = None;
+            self.folio.rename_error = None;
         }
         let clears_ai_suggest_cache = matches!(
             action,
@@ -2528,8 +2540,15 @@ impl Render for AurryWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &EscapeBack, window, cx| {
-                if this.close_confirm_open {
+                if this.folio.renaming_table.is_some() {
+                    this.cancel_table_rename(cx);
+                } else if this.close_confirm_open {
                     this.close_confirm_open = false;
+                    cx.notify();
+                } else if this.snapshot.stage == SpatialStage::Folio
+                    && this.folio.inspected_table.is_some()
+                {
+                    this.folio.inspected_table = None;
                     cx.notify();
                 } else if this.sheet.sheet_search_open || this.sheet.column_spotlight_open {
                     this.close_sheet_search(cx);

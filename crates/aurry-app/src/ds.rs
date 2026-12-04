@@ -157,6 +157,7 @@ mod guard {
         ("control_view.rs", include_str!("control_view.rs")),
         ("export_studio_tabs.rs", include_str!("export_studio_tabs.rs")),
         ("export_view.rs", include_str!("export_view.rs")),
+        ("folio_inspector.rs", include_str!("folio_inspector.rs")),
         ("folio_view.rs", include_str!("folio_view.rs")),
         ("import_studio_tabs.rs", include_str!("import_studio_tabs.rs")),
         ("import_view.rs", include_str!("import_view.rs")),

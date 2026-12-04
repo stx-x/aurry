@@ -18,6 +18,7 @@ mod control_view;
 mod ds;
 mod export_studio_tabs;
 mod export_view;
+mod folio_inspector;
 mod folio_view;
 mod import_studio_tabs;
 mod import_view;

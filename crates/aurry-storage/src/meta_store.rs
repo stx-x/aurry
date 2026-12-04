@@ -488,6 +488,40 @@ impl MetaStore {
             .flatten()
     }
 
+    /// 重命名表时原子迁移该表的来源血缘、列涉密覆写与最近打开记录（确保空气锁安全标记零丢失）
+    pub fn rename_table_metadata(
+        &self,
+        db_key: &str,
+        catalog: &str,
+        schema: &str,
+        old_table: &str,
+        new_table: &str,
+    ) -> Result<()> {
+        if old_table == new_table {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "UPDATE OR REPLACE table_provenance
+             SET table_name = ?4, updated_ts = ?5
+             WHERE db_key = ?1 AND schema_name = ?2 AND table_name = ?3",
+            params![db_key, schema, old_table, new_table, now],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE column_sensitivity_overrides
+             SET table_name = ?4, updated_ts = ?5
+             WHERE db_key = ?1 AND schema_name = ?2 AND table_name = ?3",
+            params![db_key, schema, old_table, new_table, now],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE recent_tables
+             SET table_name = ?5
+             WHERE db_key = ?1 AND catalog_name = ?2 AND schema_name = ?3 AND table_name = ?4",
+            params![db_key, catalog, schema, old_table, new_table],
+        )?;
+        Ok(())
+    }
+
     /// 一次性批量读取当前库所有表来源备注（避免百表场景 N+1 SQLite 查询）
     pub fn list_all_provenance(
         &self,

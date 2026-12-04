@@ -988,7 +988,7 @@ impl DuckStore {
     fn build_folio_card_with_cols(
         &self,
         table_ref: TableRef,
-        cols: Vec<SheetColumn>,
+        mut cols: Vec<SheetColumn>,
         fallback_col_count: usize,
         est_rows: u64,
         provenance: Option<String>,
@@ -1082,12 +1082,14 @@ impl DuckStore {
             }
         }
 
+        let preview_col_len = preview_cols.len();
         let mut has_secret_columns = false;
-        let mut preview_secret = vec![false; preview_cols.len()];
-        for (idx, col) in cols.iter().enumerate() {
+        let mut preview_secret = vec![false; preview_col_len];
+        for (idx, col) in cols.iter_mut().enumerate() {
             let samples: &[String] = col_samples.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             let level = sens_override(&col.name)
                 .unwrap_or_else(|| classify_column_sensitivity(&col.name, samples));
+            col.sensitivity = level;
             if level == SensitivityLevel::Secret {
                 has_secret_columns = true;
                 if idx < preview_secret.len() {
@@ -1117,6 +1119,7 @@ impl DuckStore {
             preview_secret,
             preview_rows,
             provenance,
+            columns: cols,
         })
     }
 

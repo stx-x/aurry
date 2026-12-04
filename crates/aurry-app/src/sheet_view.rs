@@ -678,18 +678,88 @@ impl AurryWorkspace {
                                 .child("/"),
                         )
                     })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(340.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(ts.body)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_primary)
-                            .child(table_title),
-                    )
+                    .child({
+                        let focused_opt = self.snapshot.focused_table.clone();
+                        let is_renaming_sheet = focused_opt.is_some()
+                            && self.folio.renaming_table.as_ref() == focused_opt.as_ref();
+                        let can_rename_sheet = focused_opt.as_ref().is_some_and(|t| !t.is_external);
+                        if is_renaming_sheet {
+                            div()
+                                .w(px(280.0))
+                                .flex_shrink_0()
+                                .child(self.render_inline_table_rename_editor(
+                                    "sheet-tb-rn",
+                                    true,
+                                    pal,
+                                    ts,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        } else {
+                            let full_tip = match &focused_opt {
+                                Some(t) if t.is_external => {
+                                    format!("{}.{}.{}\n外部只读参考库", t.catalog, t.schema, t.name)
+                                }
+                                Some(t) => format!(
+                                    "{}\n点击右侧铅笔图标可原地重命名此表",
+                                    t.name
+                                ),
+                                None => table_title.clone(),
+                            };
+                            let tbl_for_rn = focused_opt.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id("sheet-tb-title")
+                                        .min_w_0()
+                                        .max_w(px(360.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(ts.body)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.ink_primary)
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(full_tip.clone()).build(w, cx)
+                                        })
+                                        .child(table_title),
+                                )
+                                .when(can_rename_sheet, |d| {
+                                    let t_rn = tbl_for_rn.clone();
+                                    d.child(
+                                        div()
+                                            .id("sheet-tb-rename-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .size(px(22.0))
+                                            .rounded(px(5.5))
+                                            .hover(|s| s.bg(pal.surface_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(|w, cx| Tooltip::new("重命名当前表").build(w, cx))
+                                            .on_click(cx.listener(move |this, _, win, cx| {
+                                                if let Some(t) = t_rn.clone() {
+                                                    this.begin_table_rename(t, win, cx);
+                                                }
+                                            }))
+                                            .child(vec_icon(
+                                                IconName::FilePenLine,
+                                                12.0,
+                                                pal.ink_muted,
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    })
                     .when(!stats_badge.is_empty(), |el| {
                         el.child(
                             div()

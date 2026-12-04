@@ -771,9 +771,15 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::RenameTable { table, new_name } => {
                 let updated = self.duck.rename_table(&table, &new_name)?;
-                self.invalidate_catalog_cache();
                 let db_key = self.duck.db_key();
-                let _ = self.meta.remove_recent_table(&db_key, &table);
+                let _ = self.meta.rename_table_metadata(
+                    &db_key,
+                    &table.catalog,
+                    &table.schema,
+                    &table.name,
+                    &updated.name,
+                );
+                self.invalidate_catalog_cache();
                 self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
@@ -4649,6 +4655,84 @@ mod tests {
             page.columns[1].sensitivity,
             SensitivityLevel::Secret,
             "入库前预标的涉密分级必须自动持久化至内务库并即时生效"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn folio_card_carries_full_columns_and_rename_migrates_metadata_and_recents() -> Result<()> {
+        let dir = tempdir()?;
+        let meta = dir.path().join("meta.sqlite");
+        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta), None)?;
+
+        // 构造 10 列宽表（远超旧版 6 列 preview_headers 上限），通过导入写出来源血缘
+        let tsv = "编号\t部门\t姓名\t手机号\t身份证号\t入职日期\t基本工资\t绩效奖金\t交通补贴\t备注说明\n\
+                   1\t研发部\t张建国\t13800138000\t33010619850612341X\t2024-01-10\t20000\t5000\t800\t核心骨干\n";
+        kernel.dispatch(
+            WorkbenchAction::StageClipboardText {
+                text: tsv.into(),
+                suggested_name: Some("原始宽表".into()),
+            },
+            "用户",
+        )?;
+        kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
+
+        let snap1 = kernel.snapshot()?;
+        let card1 = snap1
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.name == "原始宽表")
+            .expect("folio card exists");
+        assert_eq!(card1.column_count, 10);
+        assert_eq!(
+            card1.columns.len(),
+            10,
+            "FolioTableCard.columns 必须完整携带全部 10 列以支撑右侧检查舱 0ms 瞬开"
+        );
+        assert_eq!(card1.columns[9].name, "备注说明");
+        let orig_prov = card1.provenance.clone().expect("导入表应带来源血缘");
+
+        // 手动将「备注说明」标记为涉密，验证重命名后涉密标记、血缘来源与最近打开全部无损迁移
+        let tbl_ref = card1.table_ref.clone();
+        kernel.dispatch(
+            WorkbenchAction::SetColumnSensitivity {
+                table: tbl_ref.clone(),
+                column: "备注说明".into(),
+                level: SensitivityLevel::Secret,
+            },
+            "用户",
+        )?;
+        kernel.dispatch(
+            WorkbenchAction::RenameTable {
+                table: tbl_ref,
+                new_name: "2026年第一季度研发补贴核查明细表_终版".into(),
+            },
+            "用户",
+        )?;
+
+        let snap2 = kernel.snapshot()?;
+        let card2 = snap2
+            .folio_cards
+            .iter()
+            .find(|c| c.table_ref.name == "2026年第一季度研发补贴核查明细表_终版")
+            .expect("renamed folio card exists");
+        assert_eq!(card2.columns.len(), 10);
+        assert_eq!(
+            card2.columns[9].sensitivity,
+            SensitivityLevel::Secret,
+            "重命名表后，用户手工标记的空气锁涉密分级必须 100% 延续保留"
+        );
+        assert_eq!(
+            card2.provenance.as_deref(),
+            Some(orig_prov.as_str()),
+            "重命名表后，表来源血缘备注必须无损迁移"
+        );
+        assert!(
+            snap2
+                .recent_tables
+                .iter()
+                .any(|r| r.name == "2026年第一季度研发补贴核查明细表_终版"),
+            "重命名表后，最近打开清单应自动同步为新表名而非消失"
         );
         Ok(())
     }

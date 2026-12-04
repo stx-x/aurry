@@ -161,6 +161,9 @@ pub struct FolioTableCard {
     pub preview_rows: Vec<Vec<String>>,
     /// 数据来源标记
     pub provenance: Option<String>,
+    /// 全量表列元数据（含精确数据类型与空气锁涉密分级，供展厅右侧结构检查舱 0 ms 瞬开及按列名反查表）
+    #[serde(default)]
+    pub columns: Vec<SheetColumn>,
 }
 
 /// Schema 分区摘要
