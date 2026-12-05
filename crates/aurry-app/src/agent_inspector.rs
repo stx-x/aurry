@@ -45,14 +45,20 @@ impl AurryWorkspace {
                 .is_some_and(|d| d.fpe_count + d.entity_count > 0)
         });
 
+        let active_glow = match active_tab {
+            AgentRightTab::ContextLens => pal.accent,
+            AgentRightTab::Artifacts => pal.pulse,
+            AgentRightTab::AirlockDiff => pal.jade_ok,
+        };
+
         let tabs = [
-            (AgentRightTab::ContextLens, "上下文", IconName::Eye, false, pal.accent),
+            (AgentRightTab::ContextLens, "AI 视界", IconName::Eye, false, pal.accent),
             (
                 AgentRightTab::Artifacts,
-                "结果与图表",
+                "过程与产物",
                 IconName::ChartColumn,
                 has_artifact,
-                pal.accent,
+                pal.pulse,
             ),
             (
                 AgentRightTab::AirlockDiff,
@@ -65,27 +71,48 @@ impl AurryWorkspace {
 
         div()
             .size_full()
-            .bg(pal.surface)
-            .border_l_1()
-            .border_color(pal.hairline)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            // 极净无框底划线三段导航（Claude Artifacts / Linear 贴边建筑感）
+            .pt(px(12.0))
+            .pr(px(14.0))
+            .pb(px(14.0))
+            .pl(px(6.0))
             .child(
                 div()
-                    .h(px(42.0))
-                    .px(px(16.0))
-                    .border_b_1()
-                    .border_color(pal.hairline)
+                    .size_full()
+                    .relative()
+                    .rounded(px(16.0))
+                    .bg(pal.glass_panel)
+                    .border_1()
+                    .border_color(pal.glass_border)
+                    .shadow(pal.glass_panel_shadow(Some(active_glow)))
+                    .overflow_hidden()
                     .flex()
-                    .items_stretch()
-                    .gap(px(20.0))
-                    .children(tabs.into_iter().map(
-                        |(tab, label, icon, has_dot, tab_col)| {
-                            let is_on = tab == active_tab;
-                            div()
-                                .id(("holo-tab", tab as usize))
+                    .flex_col()
+                    // 顶部 1.5px 光谱微光高光丝
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(24.0))
+                            .right(px(24.0))
+                            .h(px(1.5))
+                            .rounded_full()
+                            .bg(active_glow.opacity(0.60)),
+                    )
+                    // 顶部大气无框发光下划线三段导航
+                    .child(
+                        div()
+                            .h(px(46.0))
+                            .px(px(18.0))
+                            .border_b_1()
+                            .border_color(pal.hairline)
+                            .flex()
+                            .items_stretch()
+                            .gap(px(22.0))
+                            .children(tabs.into_iter().map(
+                                |(tab, label, icon, has_dot, tab_col)| {
+                                    let is_on = tab == active_tab;
+                                    div()
+                                        .id(("holo-tab", tab as usize))
                                         .cursor_pointer()
                                         .relative()
                                         .h_full()
@@ -168,7 +195,8 @@ impl AurryWorkspace {
                                     )
                                     .into_any_element(),
                             }),
-                    )
+                    ),
+            )
     }
 
     /// 视界舱 Tab 1：「AI 视界」— 大气开放式遥测仪表 + 精工搜索仪 + 无框表视野微拨片清单

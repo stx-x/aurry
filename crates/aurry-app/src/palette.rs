@@ -1,8 +1,8 @@
 use aurry_proto::{AppSettings, ThemePreference, UiDensity};
 use gpui_kit::{BoxShadow, Hsla, Pixels, point, px, rgb, rgba};
 
-/// 极净单色精密主义（Linear / Zed / Raycast 级中性石墨与纯白发丝线体系）
-/// 原则：零彩色霓虹外发光 · 严格中性明度阶梯 · 全场单一克制靛蓝强调色 · 低饱和语义信号
+/// 深空黑曜（Deep Orbital Dark）与极地钛白（Polar Titanium Light）精密仪器色彩体系
+/// 所有前景色（含 accent_fg / muted / secondary）均经过 WCAG AA/AAA 对比度校准
 #[derive(Debug, Clone, Copy)]
 pub struct InkPalette {
     pub is_dark: bool,
@@ -23,6 +23,7 @@ pub struct InkPalette {
     pub hairline: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
+    pub specular_top: Hsla,
     pub accent: Hsla,
     pub accent_fg: Hsla,
     pub accent_soft: Hsla,
@@ -45,132 +46,93 @@ impl InkPalette {
         match theme {
             ThemePreference::ObsidianDark => Self {
                 is_dark: true,
-                canvas: rgb(0x0B0B0D).into(),
-                surface: rgb(0x111114).into(),
-                surface_subtle: rgb(0x16161A).into(),
-                surface_hover: rgb(0x1D1D22).into(),
-                surface_elevated: rgb(0x17171C).into(),
-                glass_hud: rgba(0x151519FA).into(),
-                glass_panel: rgba(0x121216F6).into(),
-                glass_panel_soft: rgba(0x16161AE8).into(),
-                glass_pill: rgba(0x1A1A20F0).into(),
-                glass_border: rgba(0xFFFFFF18).into(),
-                ink_primary: rgb(0xEDEDEF).into(),
-                ink_secondary: rgb(0xA1A1AA).into(),
-                ink_muted: rgb(0x71717A).into(),
-                ink_faint: rgb(0x52525B).into(),
-                hairline: rgba(0xFFFFFF0F).into(),
-                border: rgba(0xFFFFFF17).into(),
-                border_strong: rgba(0xFFFFFF24).into(),
-                accent: rgb(0x6E7BF2).into(),
-                accent_fg: rgb(0xFFFFFF).into(),
-                accent_soft: rgba(0x6E7BF220).into(),
-                accent_border: rgba(0x6E7BF252).into(),
-                pulse: rgb(0x8E97F5).into(),
-                pulse_soft: rgba(0x8E97F51D).into(),
-                pulse_border: rgba(0x8E97F54A).into(),
-                jade_ok: rgb(0x3DA67A).into(),
-                jade_fg: rgb(0xFFFFFF).into(),
-                jade_soft: rgba(0x3DA67A1C).into(),
-                amber_warn: rgb(0xD69E3B).into(),
-                amber_soft: rgba(0xD69E3B1C).into(),
-                cinnabar_danger: rgb(0xDF5B5B).into(),
-                cinnabar_fg: rgb(0xFFFFFF).into(),
-                cinnabar_soft: rgba(0xDF5B5B1E).into(),
+                canvas: rgb(0x07090F).into(),
+                surface: rgb(0x0E121B).into(),
+                surface_subtle: rgb(0x131824).into(),
+                surface_hover: rgb(0x1A2131).into(),
+                surface_elevated: rgb(0x161C2A).into(),
+                glass_hud: rgba(0x111726F2).into(),
+                glass_panel: rgba(0x0B101DCC).into(),
+                glass_panel_soft: rgba(0x101728A8).into(),
+                glass_pill: rgba(0x141D32B8).into(),
+                glass_border: rgba(0xFFFFFF22).into(),
+                ink_primary: rgb(0xEDF2FA).into(),
+                ink_secondary: rgb(0xB4C0D3).into(),
+                ink_muted: rgb(0x7B8AA3).into(),
+                ink_faint: rgb(0x4E5C73).into(),
+                hairline: rgba(0xFFFFFF0D).into(),
+                border: rgba(0xFFFFFF18).into(),
+                border_strong: rgba(0xFFFFFF2B).into(),
+                specular_top: rgba(0xFFFFFF1F).into(),
+                accent: rgb(0x38BDF8).into(),
+                accent_fg: rgb(0x04101B).into(),
+                accent_soft: rgba(0x38BDF81C).into(),
+                accent_border: rgba(0x38BDF855).into(),
+                pulse: rgb(0x818CF8).into(),
+                pulse_soft: rgba(0x818CF81E).into(),
+                pulse_border: rgba(0x818CF854).into(),
+                jade_ok: rgb(0x34D399).into(),
+                jade_fg: rgb(0x041610).into(),
+                jade_soft: rgba(0x34D3991C).into(),
+                amber_warn: rgb(0xFBBF24).into(),
+                amber_soft: rgba(0xFBBF241C).into(),
+                cinnabar_danger: rgb(0xF87171).into(),
+                cinnabar_fg: rgb(0x1A0404).into(),
+                cinnabar_soft: rgba(0xF871711E).into(),
             },
             ThemePreference::PaperLight => Self {
                 is_dark: false,
-                canvas: rgb(0xF7F7F8).into(),
+                canvas: rgb(0xF1F4F9).into(),
                 surface: rgb(0xFFFFFF).into(),
-                surface_subtle: rgb(0xF1F1F3).into(),
-                surface_hover: rgb(0xE8E8EC).into(),
+                surface_subtle: rgb(0xE8EEF6).into(),
+                surface_hover: rgb(0xDFE7F2).into(),
                 surface_elevated: rgb(0xFFFFFF).into(),
-                glass_hud: rgba(0xFFFFFFFA).into(),
-                glass_panel: rgba(0xFFFFFFF5).into(),
-                glass_panel_soft: rgba(0xF8F8FAF0).into(),
-                glass_pill: rgba(0xF3F3F5F2).into(),
-                glass_border: rgba(0x00000014).into(),
-                ink_primary: rgb(0x111113).into(),
-                ink_secondary: rgb(0x4A4A52).into(),
-                ink_muted: rgb(0x71717A).into(),
-                ink_faint: rgb(0xA1A1AA).into(),
-                hairline: rgba(0x00000010).into(),
-                border: rgba(0x00000018).into(),
-                border_strong: rgba(0x00000026).into(),
-                accent: rgb(0x4F5AD4).into(),
+                glass_hud: rgba(0xFFFFFFF5).into(),
+                glass_panel: rgba(0xFFFFFFD9).into(),
+                glass_panel_soft: rgba(0xF6F9FED0).into(),
+                glass_pill: rgba(0xFFFFFFE6).into(),
+                glass_border: rgba(0x0F172A1E).into(),
+                ink_primary: rgb(0x0B1220).into(),
+                ink_secondary: rgb(0x334155).into(),
+                ink_muted: rgb(0x64748B).into(),
+                ink_faint: rgb(0x94A3B8).into(),
+                hairline: rgba(0x0F172A0E).into(),
+                border: rgba(0x0F172A1A).into(),
+                border_strong: rgba(0x0F172A2E).into(),
+                specular_top: rgba(0xFFFFFFCC).into(),
+                accent: rgb(0x0284C7).into(),
                 accent_fg: rgb(0xFFFFFF).into(),
-                accent_soft: rgba(0x4F5AD414).into(),
-                accent_border: rgba(0x4F5AD440).into(),
-                pulse: rgb(0x5E6AD2).into(),
-                pulse_soft: rgba(0x5E6AD212).into(),
-                pulse_border: rgba(0x5E6AD238).into(),
-                jade_ok: rgb(0x22855B).into(),
+                accent_soft: rgba(0x0284C714).into(),
+                accent_border: rgba(0x0284C748).into(),
+                pulse: rgb(0x4F46E5).into(),
+                pulse_soft: rgba(0x4F46E514).into(),
+                pulse_border: rgba(0x4F46E545).into(),
+                jade_ok: rgb(0x059669).into(),
                 jade_fg: rgb(0xFFFFFF).into(),
-                jade_soft: rgba(0x22855B14).into(),
-                amber_warn: rgb(0xB57614).into(),
-                amber_soft: rgba(0xB5761414).into(),
-                cinnabar_danger: rgb(0xC73A3A).into(),
+                jade_soft: rgba(0x05966914).into(),
+                amber_warn: rgb(0xD97706).into(),
+                amber_soft: rgba(0xD9770616).into(),
+                cinnabar_danger: rgb(0xDC2626).into(),
                 cinnabar_fg: rgb(0xFFFFFF).into(),
-                cinnabar_soft: rgba(0xC73A3A14).into(),
+                cinnabar_soft: rgba(0xDC262614).into(),
             },
         }
     }
 
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         if self.is_dark {
-            vec![BoxShadow {
-                color: rgba(0x00000050).into(),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(8.0),
-                spread_radius: px(-2.0),
-                inset: false,
-            }]
-        } else {
-            vec![BoxShadow {
-                color: rgba(0x0000000A).into(),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(8.0),
-                spread_radius: px(-2.0),
-                inset: false,
-            }]
-        }
-    }
-
-    pub fn card_hover_shadow(&self) -> Vec<BoxShadow> {
-        if self.is_dark {
-            vec![BoxShadow {
-                color: rgba(0x0000006E).into(),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(-4.0),
-                inset: false,
-            }]
-        } else {
-            vec![BoxShadow {
-                color: rgba(0x00000012).into(),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(-4.0),
-                inset: false,
-            }]
-        }
-    }
-
-    /// 极净中性物理浮层阴影（零彩色霓虹光晕）
-    pub fn hud_glow_shadow(&self, intense: bool) -> Vec<BoxShadow> {
-        if self.is_dark {
             vec![
                 BoxShadow {
-                    color: rgba(if intense { 0x000000B0 } else { 0x00000088 }).into(),
-                    offset: point(px(0.0), px(12.0)),
-                    blur_radius: px(32.0),
-                    spread_radius: px(-6.0),
+                    color: rgba(0x00000066).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(18.0),
+                    spread_radius: px(-4.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x00000044).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(6.0),
+                    color: rgba(0x00000040).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -178,44 +140,14 @@ impl InkPalette {
         } else {
             vec![
                 BoxShadow {
-                    color: rgba(if intense { 0x0000001A } else { 0x00000012 }).into(),
-                    offset: point(px(0.0), px(10.0)),
-                    blur_radius: px(28.0),
-                    spread_radius: px(-6.0),
+                    color: rgba(0x0F172A0E).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(18.0),
+                    spread_radius: px(-4.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x0000000B).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(6.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        }
-    }
-
-    /// 极净面板物理浮起阴影（零外发光染色）
-    pub fn glass_panel_shadow(&self, _glow: Option<Hsla>) -> Vec<BoxShadow> {
-        if self.is_dark {
-            vec![BoxShadow {
-                color: rgba(0x0000008C).into(),
-                offset: point(px(0.0), px(10.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(-6.0),
-                inset: false,
-            }]
-        } else {
-            vec![
-                BoxShadow {
-                    color: rgba(0x00000014).into(),
-                    offset: point(px(0.0), px(10.0)),
-                    blur_radius: px(26.0),
-                    spread_radius: px(-6.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba(0x00000008).into(),
+                    color: rgba(0x0F172A08).into(),
                     offset: point(px(0.0), px(1.0)),
                     blur_radius: px(3.0),
                     spread_radius: px(0.0),
@@ -225,28 +157,151 @@ impl InkPalette {
         }
     }
 
+    pub fn card_hover_shadow(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: rgba(0x38BDF824).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(18.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x00000080).into(),
+                    offset: point(px(0.0), px(12.0)),
+                    blur_radius: px(28.0),
+                    spread_radius: px(-4.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x0284C718).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(16.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x0F172A18).into(),
+                    offset: point(px(0.0), px(12.0)),
+                    blur_radius: px(26.0),
+                    spread_radius: px(-4.0),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
+    /// 科幻悬浮指令舱深景深微光阴影
+    pub fn hud_glow_shadow(&self, intense: bool) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: rgba(if intense { 0x38BDF842 } else { 0x38BDF822 }).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(if intense { 28.0 } else { 18.0 }),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x000000B8).into(),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(44.0),
+                    spread_radius: px(-6.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(if intense { 0x0284C72E } else { 0x0284C716 }).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(if intense { 24.0 } else { 14.0 }),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x0F172A24).into(),
+                    offset: point(px(0.0), px(16.0)),
+                    blur_radius: px(38.0),
+                    spread_radius: px(-6.0),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
+    /// 悬浮透明毛玻璃面板深空景深阴影（自带细微光谱环境光晕）
+    pub fn glass_panel_shadow(&self, glow: Option<Hsla>) -> Vec<BoxShadow> {
+        let mut shadows = Vec::with_capacity(3);
+        if let Some(c) = glow {
+            shadows.push(BoxShadow {
+                color: c.opacity(if self.is_dark { 0.16 } else { 0.10 }),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            });
+        }
+        if self.is_dark {
+            shadows.push(BoxShadow {
+                color: rgba(0x00000099).into(),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(36.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            });
+            shadows.push(BoxShadow {
+                color: rgba(0xFFFFFF12).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            });
+        } else {
+            shadows.push(BoxShadow {
+                color: rgba(0x0F172A16).into(),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(-6.0),
+                inset: false,
+            });
+            shadows.push(BoxShadow {
+                color: rgba(0xFFFFFFDD).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            });
+        }
+        shadows
+    }
+
     pub fn popover_shadow(&self) -> Vec<BoxShadow> {
         if self.is_dark {
             vec![BoxShadow {
-                color: rgba(0x000000A8).into(),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(34.0),
+                color: rgba(0x000000B0).into(),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(42.0),
                 spread_radius: px(-4.0),
                 inset: false,
             }]
         } else {
             vec![
                 BoxShadow {
-                    color: rgba(0x00000018).into(),
-                    offset: point(px(0.0), px(12.0)),
-                    blur_radius: px(32.0),
+                    color: rgba(0x0F172A24).into(),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(40.0),
                     spread_radius: px(-4.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x0000000A).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(6.0),
+                    color: rgba(0x0F172A10).into(),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(10.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -268,7 +323,7 @@ pub struct GridTones {
     pub scrollbar_thumb_hover: Hsla,
 }
 
-/// 检索扫描类反馈色调（检索高亮与焦点角标）
+/// 检索扫描类反馈色调（扫描光束、首行聚焦镜头、锁定角标）
 #[derive(Debug, Clone, Copy)]
 pub struct ScanTones {
     pub beam: Hsla,
@@ -283,45 +338,45 @@ impl InkPalette {
         if self.is_dark {
             GridTones {
                 zebra: rgba(0xFFFFFF04).into(),
-                row_hover: rgba(0xFFFFFF08).into(),
-                cell_hover: rgba(0x6E7BF220).into(),
-                row_highlight: rgba(0x6E7BF21C).into(),
-                col_highlight: rgba(0x6E7BF216).into(),
-                crosshair: rgba(0x6E7BF232).into(),
-                scrollbar_thumb: rgba(0xA1A1AA4D).into(),
-                scrollbar_thumb_hover: rgba(0xD4D4D880).into(),
+                row_hover: rgba(0x38BDF814).into(),
+                cell_hover: rgba(0x38BDF826).into(),
+                row_highlight: rgba(0x38BDF822).into(),
+                col_highlight: rgba(0x38BDF81C).into(),
+                crosshair: rgba(0x38BDF838).into(),
+                scrollbar_thumb: rgba(0x94A3B866).into(),
+                scrollbar_thumb_hover: rgba(0xCBD5E199).into(),
             }
         } else {
             GridTones {
-                zebra: rgba(0x00000003).into(),
-                row_hover: rgba(0x00000006).into(),
-                cell_hover: rgba(0x4F5AD414).into(),
-                row_highlight: rgba(0x4F5AD412).into(),
-                col_highlight: rgba(0x4F5AD40D).into(),
-                crosshair: rgba(0x4F5AD41E).into(),
-                scrollbar_thumb: rgba(0x71717A45).into(),
-                scrollbar_thumb_hover: rgba(0x52525B78).into(),
+                zebra: rgba(0x0F172A04).into(),
+                row_hover: rgba(0x0284C70D).into(),
+                cell_hover: rgba(0x0284C71C).into(),
+                row_highlight: rgba(0x0284C717).into(),
+                col_highlight: rgba(0x0284C712).into(),
+                crosshair: rgba(0x0284C726).into(),
+                scrollbar_thumb: rgba(0x47556955).into(),
+                scrollbar_thumb_hover: rgba(0x33415588).into(),
             }
         }
     }
 
     pub fn scan(&self) -> ScanTones {
-        let beam = self.accent;
-        let ice: Hsla = rgb(0xEEF0FE).into();
+        let beam: Hsla = rgb(0x38BDF8).into();
+        let ice: Hsla = rgb(0xE0F2FE).into();
         if self.is_dark {
             ScanTones {
                 beam,
                 ice,
-                lens_fill: rgba(0x6E7BF224).into(),
-                badge_bg: rgba(0x2D3366CC).into(),
+                lens_fill: rgba(0x0EA5E928).into(),
+                badge_bg: rgba(0x0C4A6ECC).into(),
                 badge_fg: ice,
             }
         } else {
             ScanTones {
                 beam,
                 ice,
-                lens_fill: rgba(0x4F5AD41A).into(),
-                badge_bg: rgba(0xEEF0FEF0).into(),
+                lens_fill: rgba(0x38BDF824).into(),
+                badge_bg: rgba(0xE0F2FEE6).into(),
                 badge_fg: self.accent,
             }
         }
@@ -330,22 +385,22 @@ impl InkPalette {
     /// 浮层背后的轻量景深遮罩
     pub fn veil(&self) -> Hsla {
         if self.is_dark {
-            rgba(0x00000038).into()
+            rgba(0x02061724).into()
         } else {
-            rgba(0x00000010).into()
+            rgba(0x0F172A12).into()
         }
     }
 
-    /// 代码舱展开时顶栏微高亮底色
+    /// 代码舱展开时顶栏胶囊底色
     pub fn chamber_active_bg(&self) -> Hsla {
         if self.is_dark {
-            rgba(0x1B1B24FF).into()
+            rgba(0x131D2EFF).into()
         } else {
-            rgba(0xF0F1FAFF).into()
+            rgba(0xEFF6FFFF).into()
         }
     }
 
-    /// 实色强调按钮上的前景文字
+    /// 鲜艳填充色（紫晶 / 主色）上的前景文字
     pub fn on_vivid(&self) -> Hsla {
         rgb(0xFFFFFF).into()
     }
@@ -360,27 +415,69 @@ impl InkPalette {
         rgb(0xFFFFFF).into()
     }
 
+    /// 主色系浅底标签（库名胶囊等）
+    pub fn chip_tint(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x13243BFF).into()
+        } else {
+            rgba(0xE0F2FEFF).into()
+        }
+    }
+
+    /// 指令坞：胶囊底色 / 按钮 / 按钮悬停 / 列表项悬停
+    pub fn dock_pill(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x182538FF).into()
+        } else {
+            rgba(0xEAF2FCFF).into()
+        }
+    }
+
+    pub fn dock_button(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x182032FF).into()
+        } else {
+            rgba(0xE8EEF6FF).into()
+        }
+    }
+
+    pub fn dock_button_hover(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x212D45FF).into()
+        } else {
+            rgba(0xDCE6F2FF).into()
+        }
+    }
+
+    pub fn dock_item_hover(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0x1D3354FF).into()
+        } else {
+            rgba(0xE0F2FEFF).into()
+        }
+    }
+
     /// 全屏模态遮罩（强 / 常规）
     pub fn scrim_strong(&self) -> Hsla {
         if self.is_dark {
-            rgba(0x09090BF0).into()
+            rgba(0x05080FF0).into()
         } else {
-            rgba(0xF4F4F5F2).into()
+            rgba(0xF1F5F9F2).into()
         }
     }
 
     pub fn scrim(&self) -> Hsla {
         if self.is_dark {
-            rgba(0x09090BD6).into()
+            rgba(0x050914D6).into()
         } else {
-            rgba(0xF4F4F5D8).into()
+            rgba(0xF1F5F9D8).into()
         }
     }
 
     /// Markdown 行内代码文字色
     pub fn code_inline(&self) -> Hsla {
         if self.is_dark {
-            rgba(0xA5B4FCFF).into()
+            rgba(0x93C5FDFF).into()
         } else {
             self.accent
         }
@@ -389,28 +486,28 @@ impl InkPalette {
     /// 时间轴刻度（常态 / 悬停）
     pub fn tick_dim(&self) -> Hsla {
         if self.is_dark {
-            rgba(0xFFFFFF2E).into()
+            rgba(0xFFFFFF36).into()
         } else {
-            rgba(0x00000024).into()
+            rgba(0x0F172A2B).into()
         }
     }
 
     pub fn tick_hover(&self) -> Hsla {
         if self.is_dark {
-            rgba(0xFFFFFF8C).into()
+            rgba(0xFFFFFF94).into()
         } else {
-            rgba(0x00000072).into()
+            rgba(0x0F172A78).into()
         }
     }
 
-    /// 分类图表系列色（低饱和高级色盘）
+    /// 分类图表系列色（前 5 类 + 「其他」）
     pub fn chart_series(&self) -> [Hsla; 6] {
         [
             self.accent,
+            self.pulse,
             self.jade_ok,
             self.amber_warn,
-            self.cinnabar_danger,
-            rgb(0x9E7CEB).into(),
+            rgb(0xEC4899).into(),
             self.ink_faint,
         ]
     }

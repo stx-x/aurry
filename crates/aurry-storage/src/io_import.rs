@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aurry_proto::{
-    ImportCleanOptions, ImportColumnPlan, ImportColumnTypeOverride, ImportStorageMode,
-    LockedImportFile, SensitivityLevel, SheetColumn, StagedImportTable,
+    ImportStorageMode, LockedImportFile, SensitivityLevel, SheetColumn, StagedImportTable,
 };
 use calamine::{Data, Range, Reader, open_workbook_auto, open_workbook_auto_from_rs};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -1413,7 +1412,6 @@ pub fn stage_parsed_sheet_into_duck(
         direct_reader_sql: None,
         row_count: loaded_rows,
         column_count: col_count,
-        column_plans: default_import_column_plans(&columns),
         columns,
         preview_headers,
         preview_rows,
@@ -1830,7 +1828,6 @@ fn stream_calamine_range_into_duck(
         direct_reader_sql: None,
         row_count: loaded_rows,
         column_count: col_count,
-        column_plans: default_import_column_plans(&columns),
         columns,
         preview_headers,
         preview_rows,
@@ -2159,7 +2156,6 @@ pub fn stage_direct_file_into_duck(
         direct_reader_sql: Some(active_reader_sql),
         row_count,
         column_count: columns.len(),
-        column_plans: default_import_column_plans(&columns),
         columns,
         preview_headers,
         preview_rows,
@@ -2193,121 +2189,6 @@ fn build_clean_headers(header_row: &[RawCell], col_count: usize) -> Vec<String> 
         }
     }
     out
-}
-
-/// 根据暂存表的探测列结构生成默认列级导入规划（默认全部纳入、沿用自动类型推断）
-pub fn default_import_column_plans(columns: &[SheetColumn]) -> Vec<ImportColumnPlan> {
-    columns
-        .iter()
-        .map(|c| ImportColumnPlan {
-            source_name: c.name.clone(),
-            target_name: c.name.clone(),
-            include: true,
-            type_override: ImportColumnTypeOverride::Auto,
-            sensitivity_override: None,
-        })
-        .collect()
-}
-
-/// 为单张暂存表构造融合「列裁剪 / 改名 / 目标类型覆写 / 四项清洗开关」的原生向量化 DuckDB SELECT SQL
-pub fn build_staged_import_select_sql(
-    temp_table_name: &str,
-    columns: &[SheetColumn],
-    column_plans: &[ImportColumnPlan],
-    clean: ImportCleanOptions,
-    extra_source_literal: Option<&str>,
-) -> Result<(String, Vec<(String, SensitivityLevel)>)> {
-    let q_src_tbl = format!("temp.{}", quote_ident(temp_table_name));
-    let mut projections: Vec<String> = Vec::new();
-    let mut non_empty_checks: Vec<String> = Vec::new();
-    let mut used_targets: HashSet<String> = HashSet::new();
-    let mut sens_overrides: Vec<(String, SensitivityLevel)> = Vec::new();
-
-    for col in columns {
-        let plan = column_plans.iter().find(|p| p.source_name == col.name);
-        if let Some(p) = plan
-            && !p.include
-        {
-            continue;
-        }
-        let raw_target = plan
-            .map(|p| p.target_name.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(col.name.as_str());
-        let mut target_name = raw_target.to_string();
-        let mut dup = 2usize;
-        while !used_targets.insert(target_name.to_ascii_lowercase()) {
-            target_name = format!("{}_{}", raw_target, dup);
-            dup += 1;
-        }
-
-        if let Some(ov) = plan.and_then(|p| p.sensitivity_override) {
-            sens_overrides.push((target_name.clone(), ov));
-        }
-
-        let q_src = quote_ident(&col.name);
-        let q_dst = quote_ident(&target_name);
-        let is_text_col = !col.is_numeric && !col.is_temporal();
-        let type_ov = plan.map(|p| p.type_override).unwrap_or(ImportColumnTypeOverride::Auto);
-
-        // 先对文本列或待强转列做去空白 & 占位符归 NULL 清洗
-        let mut base_expr = q_src.clone();
-        if is_text_col || type_ov != ImportColumnTypeOverride::Auto {
-            if clean.trim_whitespace {
-                base_expr = format!("TRIM(REPLACE(CAST({} AS VARCHAR), CHR(12288), ' '))", base_expr);
-            }
-            if clean.normalize_null_literals {
-                base_expr = format!(
-                    "CASE WHEN UPPER(TRIM(CAST({e} AS VARCHAR))) IN ('', 'NULL', 'N/A', 'NA', 'NONE', '—', '-', '无', '暂无') THEN NULL ELSE {e} END",
-                    e = base_expr
-                );
-            }
-        }
-
-        let final_expr = match type_ov {
-            ImportColumnTypeOverride::Auto => base_expr,
-            ImportColumnTypeOverride::Varchar => format!("CAST({} AS VARCHAR)", base_expr),
-            ImportColumnTypeOverride::BigInt => format!(
-                "TRY_CAST(REGEXP_REPLACE(TRIM(CAST({} AS VARCHAR)), '[,¥￥$\\s元]', '', 'g') AS BIGINT)",
-                base_expr
-            ),
-            ImportColumnTypeOverride::Double => format!(
-                "TRY_CAST(REGEXP_REPLACE(TRIM(CAST({} AS VARCHAR)), '[,¥￥$\\s元]', '', 'g') AS DOUBLE)",
-                base_expr
-            ),
-            ImportColumnTypeOverride::Date => format!(
-                "TRY_CAST(REPLACE(REPLACE(TRIM(CAST({} AS VARCHAR)), '/', '-'), '.', '-') AS DATE)",
-                base_expr
-            ),
-        };
-
-        projections.push(format!("{} AS {}", final_expr, q_dst));
-        non_empty_checks.push(format!("({} IS NOT NULL AND TRIM(CAST({} AS VARCHAR)) <> '')", q_dst, q_dst));
-    }
-
-    if projections.is_empty() {
-        bail!("请至少保留 1 个导入列后再确认入库");
-    }
-    if let Some(src_lbl) = extra_source_literal {
-        projections.push(format!("'{}' AS \"来源表\"", src_lbl.replace('\'', "''")));
-    }
-
-    let inner = format!("SELECT {} FROM {}", projections.join(", "), q_src_tbl);
-    let filtered = if clean.drop_empty_rows && !non_empty_checks.is_empty() {
-        format!(
-            "SELECT * FROM ({}) AS __imp_c WHERE {}",
-            inner,
-            non_empty_checks.join(" OR ")
-        )
-    } else {
-        inner
-    };
-    let final_sql = if clean.deduplicate_rows {
-        format!("SELECT DISTINCT * FROM ({}) AS __imp_d", filtered)
-    } else {
-        filtered
-    };
-    Ok((final_sql, sens_overrides))
 }
 
 fn infer_column_types(
@@ -2661,66 +2542,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn import_studio_cleaning_pipeline_and_column_plans_work_end_to_end() -> Result<()> {
-        let conn = duckdb::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TEMP TABLE __stg_clean (
-                \"部门\" VARCHAR,
-                \"姓名\" VARCHAR,
-                \"原始金额\" VARCHAR,
-                \"日期\" VARCHAR,
-                \"备注\" VARCHAR,
-                \"杂音列\" VARCHAR
-            );
-            INSERT INTO __stg_clean VALUES
-                ('\u{3000}研发部\u{3000}', '  张明  ', '¥12,345.50元', '2025/01/02', 'N/A', 'drop1'),
-                ('\u{3000}研发部\u{3000}', '  张明  ', '¥12,345.50元', '2025/01/02', '暂无', 'drop2'),
-                ('   ', '\u{3000}', '', '  ', '—', 'drop3'),
-                ('财务部', '李清和', '$8,000', '2025.03.15', '正常发放', 'drop4');",
-        )?;
-
-        let cols = vec![
-            SheetColumn { name: "部门".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-            SheetColumn { name: "姓名".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-            SheetColumn { name: "原始金额".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-            SheetColumn { name: "日期".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-            SheetColumn { name: "备注".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-            SheetColumn { name: "杂音列".into(), data_type: "VARCHAR".into(), is_numeric: false, sensitivity: SensitivityLevel::Public },
-        ];
-        let mut plans = default_import_column_plans(&cols);
-        plans[1].sensitivity_override = Some(SensitivityLevel::Secret);
-        plans[2].target_name = "实发金额".into();
-        plans[2].type_override = ImportColumnTypeOverride::Double;
-        plans[3].type_override = ImportColumnTypeOverride::Date;
-        plans[5].include = false;
-
-        let clean = ImportCleanOptions {
-            trim_whitespace: true,
-            drop_empty_rows: true,
-            normalize_null_literals: true,
-            deduplicate_rows: true,
-        };
-        let (sql, sens_ov) = build_staged_import_select_sql("__stg_clean", &cols, &plans, clean, None)?;
-        assert_eq!(sens_ov, vec![("姓名".to_string(), SensitivityLevel::Secret)]);
-
-        conn.execute_batch(&format!("CREATE TABLE clean_out AS {};", sql))?;
-        let row_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM clean_out", [], |r| r.get(0))?;
-        // 4 行中：1 行全空被剔除，1 行与第 1 行在清洗后完全相同被 DISTINCT 去重 → 精准剩 2 行
-        assert_eq!(row_cnt, 2, "清洗后应精准剩余 2 行，sql={sql}");
-
-        let (dept, name, amt, dt, note): (String, String, f64, String, Option<String>) = conn.query_row(
-            "SELECT \"部门\", \"姓名\", \"实发金额\", CAST(\"日期\" AS VARCHAR), \"备注\" FROM clean_out WHERE \"部门\" = '研发部'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        assert_eq!(dept, "研发部");
-        assert_eq!(name, "张明");
-        assert!((amt - 12345.5).abs() < 1e-6);
-        assert_eq!(dt, "2025-01-02");
-        assert!(note.is_none(), "N/A 与 暂无 应被规范化为真 SQL NULL");
-        Ok(())
     }
 }

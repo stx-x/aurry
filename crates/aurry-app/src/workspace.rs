@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use aurry_agent::AgentRuntime;
 use aurry_core::{KernelEvent, KernelHandle, WorkbenchSnapshot};
 use aurry_proto::{
-    AppSettings, FocusContext, SpatialStage, TableRef, TemporalGranularity,
+    AppSettings, ExportFormat, FocusContext, SpatialStage, TableRef, TemporalGranularity,
     ThemePreference, WorkbenchAction,
 };
 use gpui_kit::assets::IconName;
@@ -24,13 +24,14 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_view::{AgentRightTab, ArtifactChartMode};
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
-use crate::folio_inspector::FolioDomainState;
+use crate::hud_motion::HudMotionState;
 use crate::latest_task::LatestTask;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
     PythonLspProvider, SqlLspCompletionProvider, apply_duckdb_diagnostic,
     apply_ruff_python_diagnostics, clear_duckdb_diagnostics,
 };
+use crate::table_sidebar::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TableSidebarState};
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
 use crate::workspace_state::{
     AgentDomainState, ControlDomainState, IoTransferState, SheetDomainState, WorkspaceTasks,
@@ -102,8 +103,9 @@ pub struct AurryWorkspace {
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) focus_handle: FocusHandle,
 
-    /// 左侧表树 Schema 过滤与快搜输入
+    /// 全屏画卷 Schema 过滤、列表滚动与快搜输入
     pub(crate) selected_schema_filter: Option<(String, String)>,
+    pub(crate) folio_list_scroll_handle: UniformListScrollHandle,
     pub(crate) folio_search_input: Entity<InputState>,
     /// 左上角数据库切换面板开关
     pub(crate) db_menu_open: bool,
@@ -123,8 +125,7 @@ pub struct AurryWorkspace {
     pub(crate) allow_immediate_close: Arc<Mutex<bool>>,
     pub(crate) status_toast: Option<String>,
 
-    /// 6 大高内聚领域状态舱（目录检查 / 表格 / 智能助手 / 设置治理 / 导入导出 / 异步任务槽）
-    pub(crate) folio: FolioDomainState,
+    /// 5 大高内聚领域状态舱（表格 / 智能助手 / 设置治理 / 导入导出 / 异步任务槽）
     pub(crate) sheet: SheetDomainState,
     pub(crate) agent: AgentDomainState,
     pub(crate) control: ControlDomainState,
@@ -147,11 +148,12 @@ impl AurryWorkspace {
 
         let omni_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 6)
+                .auto_grow(1, 5)
                 .submit_on_enter(true)
-                .placeholder("向 Aurry 提问、输入 @ 引用或直达表、/ 调用配方…")
+                .placeholder("输入指令、SQL，或敲 @ 引用表与字段…")
         });
 
+        let sidebar = TableSidebarState::new(window, cx);
         let column_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入包含词、>33 或 10..50")
         });
@@ -166,7 +168,10 @@ impl AurryWorkspace {
             InputState::new(window, cx).placeholder("搜索本机已安装字体名称…")
         });
         let folio_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜表名、列名或拼音…")
+            InputState::new(window, cx).placeholder("按表名或分区筛选…")
+        });
+        let folio_export_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("快速筛表名…")
         });
 
         let vault_label_input = cx.new(|cx| {
@@ -218,8 +223,24 @@ impl AurryWorkspace {
         let skill_prompt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("复用指令模板（如：核查空值与重复并按街道汇总）")
         });
-        let io_state = IoTransferState::init_for_workspace(window, cx);
-        let folio_state = FolioDomainState::init_for_workspace(window, cx);
+        let import_table_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入入库表名")
+        });
+        let import_header_row_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("1");
+            st.set_value("1", window, cx);
+            st
+        });
+        let import_merged_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入合并后的总表名")
+        });
+        let import_new_schema_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入新分区名（如：2026审计）")
+        });
+        let import_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入 1 个或多个密码（逗号 / 分号 / 空格分隔），回车批量解锁全部")
+        });
 
         let init_ui_sz = snapshot.settings.ui_font_size;
         let ui_font_slider = cx.new(|_| {
@@ -336,12 +357,27 @@ impl AurryWorkspace {
         cx.subscribe_in(
             &omni_input,
             window,
-            |this, _state, event: &InputEvent, window, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
-                    this.handle_omni_enter_submit(window, cx);
+                    let raw = state.read(cx).value().to_string();
+                    let trimmed = raw.trim().to_string();
+                    if !trimmed.is_empty() {
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.handle_omni_submit(&trimmed, window, cx);
+                    }
+                }
+                InputEvent::Focus => {
+                    this.agent.hud_motion.input_focused = true;
+                    this.expand_floating_hud(cx);
+                }
+                InputEvent::Blur => {
+                    this.agent.hud_motion.input_focused = false;
+                    this.schedule_floating_hud_auto_retract(cx);
                 }
                 InputEvent::Change => {
-                    this.agent.omni_popup_selected = 0;
+                    if !state.read(cx).value().trim().is_empty() {
+                        this.expand_floating_hud(cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -421,6 +457,17 @@ impl AurryWorkspace {
         .detach();
 
         cx.subscribe_in(
+            &folio_export_search_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &secret_term_input,
             window,
             |this, state, event: &InputEvent, window, cx| {
@@ -435,6 +482,167 @@ impl AurryWorkspace {
                         );
                         state.update(cx, |s, cx| s.set_value("", window, cx));
                         this.show_ephemeral_toast("已加入自定义涉密词库", cx);
+                    }
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &import_table_name_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let val = state.read(cx).value().trim().to_string();
+                    if let Some(staged) = this
+                        .snapshot
+                        .import_session
+                        .as_ref()
+                        .and_then(|s| {
+                            s.inspected_table_id
+                                .as_deref()
+                                .and_then(|id| s.tables.iter().find(|t| t.id == id))
+                                .or_else(|| s.tables.first())
+                        })
+                    {
+                        if !val.is_empty() && val != staged.target_table_name {
+                            this.apply_action(
+                                WorkbenchAction::UpdateStagedImport {
+                                    id: staged.id.clone(),
+                                    target_name: Some(val),
+                                    target_schema: None,
+                                    selected: None,
+                                    header_row_idx: None,
+                                },
+                                "用户",
+                                window,
+                                cx,
+                            );
+                        } else if val.is_empty() {
+                            let restore = staged.target_table_name.clone();
+                            state.update(cx, |s, cx| s.set_value(restore, window, cx));
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &import_header_row_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = state.read(cx).value().trim().to_string();
+                    let Some(staged) = this
+                        .snapshot
+                        .import_session
+                        .as_ref()
+                        .and_then(|s| {
+                            s.inspected_table_id
+                                .as_deref()
+                                .and_then(|id| s.tables.iter().find(|t| t.id == id))
+                                .or_else(|| s.tables.first())
+                        })
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    if let Ok(one_based) = raw.parse::<usize>()
+                        && one_based >= 1
+                    {
+                        let target_idx = one_based - 1;
+                        if target_idx != staged.header_row_idx {
+                            this.commit_active_import_name_edit(window, cx);
+                            this.apply_action(
+                                WorkbenchAction::UpdateStagedImport {
+                                    id: staged.id,
+                                    target_name: None,
+                                    target_schema: None,
+                                    selected: None,
+                                    header_row_idx: Some(target_idx),
+                                },
+                                "用户",
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    let canonical = format!("{}", staged.header_row_idx + 1);
+                    if raw != canonical {
+                        state.update(cx, |s, cx| s.set_value(canonical, window, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &import_merged_name_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let val = state.read(cx).value().to_string();
+                    this.apply_action(
+                        WorkbenchAction::SetImportOptions {
+                            conflict_policy: None,
+                            merge_into_single: None,
+                            merged_table_name: Some(val),
+                            add_source_column: None,
+                        },
+                        "用户",
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &import_new_schema_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = state.read(cx).value().trim().to_string();
+                    if !raw.is_empty() {
+                        let apply_all = this
+                            .snapshot
+                            .import_session
+                            .as_ref()
+                            .is_some_and(|s| s.merge_into_single);
+                        this.apply_import_target_schema(raw, apply_all, window, cx);
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &import_password_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = state.read(cx).value().to_string();
+                    let has_locked = this
+                        .snapshot
+                        .import_session
+                        .as_ref()
+                        .is_some_and(|s| !s.locked_files.is_empty());
+                    if has_locked {
+                        let rem = this.io.import_remember_password;
+                        this.apply_action(
+                            WorkbenchAction::UnlockAllLockedImportFiles {
+                                passwords: vec![raw],
+                                remember_in_vault: rem,
+                            },
+                            "用户",
+                            window,
+                            cx,
+                        );
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                 }
             },
@@ -705,6 +913,7 @@ impl AurryWorkspace {
             snapshot,
             focus_handle: cx.focus_handle(),
             selected_schema_filter: None,
+            folio_list_scroll_handle: UniformListScrollHandle::new(),
             folio_search_input,
             db_menu_open: false,
             base_stage: initial_base,
@@ -715,7 +924,6 @@ impl AurryWorkspace {
             close_confirm_open: false,
             allow_immediate_close,
             status_toast,
-            folio: folio_state,
             sheet: SheetDomainState {
                 focused_sheet_column: None,
                 sql_pane_open: false,
@@ -762,6 +970,7 @@ impl AurryWorkspace {
                 sheet_cached_col_widths_epoch: 0,
                 sheet_epoch: 1,
                 sheet_fetch_cancel: CancellationToken::new(),
+                sidebar,
             },
             agent: AgentDomainState {
                 agent_runtime: Arc::new(AgentRuntime::new()),
@@ -778,7 +987,7 @@ impl AurryWorkspace {
                 agent_floating_bubble_open: false,
                 agent_thinking_expanded: HashSet::new(),
                 agent_right_tab: AgentRightTab::ContextLens,
-                agent_right_pane_open: false,
+                agent_right_pane_open: true,
                 agent_chart_mode: ArtifactChartMode::Auto,
                 agent_resizable_state,
                 agent_scroll_handle: ScrollHandle::new(),
@@ -795,10 +1004,7 @@ impl AurryWorkspace {
                 ai_suggestions_cache: HashMap::new(),
                 ai_suggestions_loading_key: None,
                 agent_model_menu_open: false,
-                omni_popup_selected: 0,
-                prompt_history: Vec::new(),
-                prompt_history_idx: None,
-                prompt_history_draft: String::new(),
+                hud_motion: HudMotionState::default(),
             },
             control: ControlDomainState {
                 control_section: ControlSection::General,
@@ -834,7 +1040,31 @@ impl AurryWorkspace {
                 skill_trigger_input,
                 skill_prompt_input,
             },
-            io: io_state,
+            io: IoTransferState {
+                import_table_name_input,
+                import_header_row_input,
+                import_merged_name_input,
+                import_new_schema_input,
+                import_schema_popover_open: false,
+                import_password_input,
+                import_remember_password: true,
+                import_inspect_scroll_handle: UniformListScrollHandle::new(),
+                import_inspect_h_scroll_handle: ScrollHandle::new(),
+                export_popover_open: false,
+                export_mask_secret: false,
+                sheet_export_full_table: false,
+                folio_export_popover_open: false,
+                folio_export_selected: HashSet::new(),
+                folio_export_format: ExportFormat::Xlsx,
+                folio_export_excel_per_file: false,
+                folio_export_list_scroll_handle: UniformListScrollHandle::new(),
+                folio_export_search_input,
+                export_inspected_table: None,
+                export_inspect_page: None,
+                export_inspect_scroll_handle: UniformListScrollHandle::new(),
+                export_inspect_h_scroll_handle: ScrollHandle::new(),
+                export_schema_filter: None,
+            },
             tasks: WorkspaceTasks {
                 action_slot: LatestTask::new(),
                 import_slot: LatestTask::new(),
@@ -973,16 +1203,13 @@ impl AurryWorkspace {
             return false;
         }
         match self.snapshot.stage {
-            SpatialStage::Control => true,
+            SpatialStage::Folio | SpatialStage::AgentSpace | SpatialStage::Control => true,
             SpatialStage::ImportStaging => self
                 .snapshot
                 .import_session
                 .as_ref()
                 .is_none_or(|s| s.tables.is_empty()),
-            SpatialStage::Folio
-            | SpatialStage::AgentSpace
-            | SpatialStage::ExportStaging
-            | SpatialStage::Sheet => false,
+            SpatialStage::ExportStaging | SpatialStage::Sheet => false,
         }
     }
 
@@ -1381,16 +1608,6 @@ impl AurryWorkspace {
         if !is_adopt_global && (resets_scroll || clears_profile) {
             self.cancel_live_global_filter(cx);
         }
-        if matches!(
-            action,
-            WorkbenchAction::OpenMemoryWorkspace | WorkbenchAction::OpenUserDatabase { .. }
-        ) {
-            self.folio.expanded_tables.clear();
-            self.folio.renaming_table = None;
-            self.folio.rename_error = None;
-            self.folio.sheet_switcher_open = false;
-            self.folio.inspected_cell = None;
-        }
         let clears_ai_suggest_cache = matches!(
             action,
             WorkbenchAction::OpenMemoryWorkspace
@@ -1544,8 +1761,6 @@ impl AurryWorkspace {
                     self.sheet.sheet_search_open = false;
                     self.sheet.sheet_search_input
                         .update(cx, |inp, cx| inp.set_value("", window, cx));
-                    self.folio.sheet_switcher_open = false;
-                    self.folio.inspected_cell = None;
                 }
 
                 if resets_scroll {
@@ -1573,9 +1788,10 @@ impl AurryWorkspace {
 
                 self.sheet.last_sql_error = None;
                 self.snapshot = next_snap;
-                self.folio.expanded_tables.retain(|t| {
-                    self.snapshot.folio_cards.iter().any(|c| &c.table_ref == t)
-                });
+                self.sync_sidebar_after_snapshot(cx);
+                if self.snapshot.stage == SpatialStage::Sheet {
+                    self.schedule_floating_hud_auto_retract(cx);
+                }
                 self.db_menu_open = false;
                 self.io.export_popover_open = false;
                 self.io.folio_export_popover_open = false;
@@ -2456,43 +2672,22 @@ impl Render for AurryWorkspace {
             self.external_drag_hover = false;
         }
 
+        let hud_t = self.tick_floating_hud_animation(window, cx);
+        let show_sidebar = self.should_show_table_sidebar();
+        let sidebar_pane = show_sidebar.then(|| {
+            self.render_table_sidebar_pane(pal, ts, cx)
+                .into_any_element()
+        });
         let title_bar = self
             .render_integrated_title_bar(pal, ts, cx)
             .into_any_element();
         let stage_body: AnyElement = match self.snapshot.stage {
-            SpatialStage::Folio | SpatialStage::Sheet => {
-                if self.snapshot.folio_cards.is_empty() {
-                    self.render_folio_stage(pal, ts, window, cx)
-                        .into_any_element()
-                } else {
-                    let right_pane: AnyElement = if self.snapshot.stage == SpatialStage::Sheet
-                        || self.snapshot.sheet_page.is_some()
-                        || self.snapshot.pending_mutation.is_some()
-                    {
-                        self.render_sheet_stage(pal, ts, window, cx)
-                            .into_any_element()
-                    } else {
-                        self.render_folio_overview_pane(pal, ts, cx)
-                            .into_any_element()
-                    };
-                    div()
-                        .size_full()
-                        .flex()
-                        .overflow_hidden()
-                        .when(self.folio.sidebar_open, |d| {
-                            d.child(self.render_unified_table_sidebar(pal, ts, cx))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .overflow_hidden()
-                                .child(right_pane),
-                        )
-                        .into_any_element()
-                }
-            }
+            SpatialStage::Folio => self
+                .render_folio_stage(pal, ts, window, cx)
+                .into_any_element(),
+            SpatialStage::Sheet => self
+                .render_sheet_stage(pal, ts, window, cx)
+                .into_any_element(),
             SpatialStage::ImportStaging => self
                 .render_import_staging_stage(pal, ts, window, cx)
                 .into_any_element(),
@@ -2528,23 +2723,15 @@ impl Render for AurryWorkspace {
                 this.handle_external_file_drop(paths, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusOmniInput, window, cx| {
-                if this.snapshot.stage != SpatialStage::AgentSpace {
-                    this.toggle_immersive_agent_mode(window, cx);
-                } else {
-                    this.omni_input.update(cx, |s, cx| s.focus(window, cx));
-                    cx.notify();
-                }
+                this.expand_floating_hud(cx);
+                this.omni_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_table_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleAgentSpace, window, cx| {
                 this.toggle_immersive_agent_mode(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                if matches!(this.snapshot.stage, SpatialStage::Folio | SpatialStage::Sheet)
-                    && !this.snapshot.folio_cards.is_empty()
-                {
-                    this.folio.sidebar_open = !this.folio.sidebar_open;
-                    cx.notify();
-                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSqlChamber, window, cx| {
                 if this.snapshot.stage == SpatialStage::Sheet {
@@ -2589,15 +2776,7 @@ impl Render for AurryWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &EscapeBack, window, cx| {
-                if this.folio.inspected_cell.is_some() {
-                    this.folio.inspected_cell = None;
-                    cx.notify();
-                } else if this.folio.sheet_switcher_open {
-                    this.folio.sheet_switcher_open = false;
-                    cx.notify();
-                } else if this.folio.renaming_table.is_some() {
-                    this.cancel_table_rename(cx);
-                } else if this.close_confirm_open {
+                if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
                 } else if this.sheet.sheet_search_open || this.sheet.column_spotlight_open {
@@ -2669,10 +2848,34 @@ impl Render for AurryWorkspace {
                     this.toggle_immersive_agent_mode(window, cx);
                 } else if this.snapshot.stage == SpatialStage::Control {
                     this.toggle_preferences_stage(window, cx);
+                } else if this.snapshot.stage == SpatialStage::Sheet
+                    && !this.agent.hud_motion.pinned
+                    && this.agent.hud_motion.progress > 0.15
+                {
+                    this.agent.hud_motion.input_focused = false;
+                    this.agent.hud_motion.hovered = false;
+                    window.focus(&this.focus_handle, cx);
+                    this.retract_floating_hud_now(cx);
+                } else if this.snapshot.stage == SpatialStage::Sheet {
+                    this.apply_action(
+                        WorkbenchAction::SwitchStage(SpatialStage::Folio),
+                        "用户",
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if let Some((ref col_name, start_x, start_w)) = this.sheet.resizing_col {
+                if let Some((start_x, start_w)) = this.sheet.sidebar.resizing {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.sheet.sidebar.resizing = None;
+                        return;
+                    }
+                    let delta = f32::from(ev.position.x) - start_x;
+                    this.sheet.sidebar.width =
+                        (start_w + delta).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                    cx.notify();
+                } else if let Some((ref col_name, start_x, start_w)) = this.sheet.resizing_col {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.sheet.resizing_col = None;
                         return;
@@ -2694,6 +2897,9 @@ impl Render for AurryWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut changed = false;
+                    if this.sheet.sidebar.resizing.take().is_some() {
+                        changed = true;
+                    }
                     if this.sheet.resizing_col.take().is_some() {
                         changed = true;
                     }
@@ -2707,23 +2913,27 @@ impl Render for AurryWorkspace {
             )
             // 1. 一体化 42px 精密顶栏（无干扰蓝线）
             .child(title_bar)
-            // 2. 全屏主内容空间
+            // 2. TablePlus 风格左侧库表栏 + 主内容空间
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .flex()
+                    .flex_row()
                     .overflow_hidden()
-                    .child(stage_body),
+                    .children(sidebar_pane)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(stage_body),
+                    ),
             )
-            // 3. 仅在独立 AI 沉浸对话空间内呈现居中写作舱；其余页面 0 常驻底部悬浮框，仅按需轻显瞬态提示
-            .when(self.snapshot.stage == SpatialStage::AgentSpace, |el| {
-                el.child(self.render_floating_agent_hud(pal, ts, window, cx))
-            })
-            .when(
-                self.snapshot.stage != SpatialStage::AgentSpace && self.status_toast.is_some(),
-                |el| el.child(self.render_ephemeral_toast_overlay(pal, ts, cx)),
-            )
+            // 3. Apple Pencil 风格流畅自动收起/展开悬浮对话指令舱
+            .child(self.render_floating_agent_hud(hud_t, pal, ts, window, cx))
             // 4. 数据库切换面板
             .when(self.db_menu_open, |el| {
                 el.child(self.render_db_switcher_sheet(pal, ts, window, cx))

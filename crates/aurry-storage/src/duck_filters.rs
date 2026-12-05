@@ -102,10 +102,8 @@ pub fn compile_column_filter_predicate(
         ));
     }
 
-    // 2. 区间语法 `a..b`（带显式比较/匹配前缀如 `=a..b`、`!=a..b` 时保留为精确字面值，避免误判为区间）
-    if !expr.starts_with(['=', '!', '>', '<', '^', '$', '~'])
-        && let Some((lhs, rhs)) = expr.split_once("..")
-    {
+    // 2. 区间语法 `a..b`
+    if let Some((lhs, rhs)) = expr.split_once("..") {
         let a = lhs.trim();
         let b = rhs.trim();
         if !a.is_empty() && !b.is_empty() {
@@ -299,20 +297,5 @@ pub fn compile_column_filter_predicate(
             display_chip: format!("{} ~{}", col_name, expr),
         },
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explicit_eq_filter_with_double_dots_is_not_misparsed_as_range() {
-        let (pred, chip) = compile_column_filter_predicate("note", "VARCHAR", "=v1..v2").unwrap();
-        assert_eq!(pred, "CAST(\"note\" AS VARCHAR) = 'v1..v2'");
-        assert_eq!(chip.display_chip, "note =v1..v2");
-
-        let (range_pred, _) = compile_column_filter_predicate("score", "DOUBLE", "10..50").unwrap();
-        assert_eq!(range_pred, "TRY_CAST(\"score\" AS DOUBLE) BETWEEN 10 AND 50");
-    }
 }
 

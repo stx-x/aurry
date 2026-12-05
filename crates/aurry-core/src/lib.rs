@@ -11,18 +11,17 @@ pub use actor::{KernelEvent, KernelHandle};
 use aurry_proto::{
     AgentTelemetryEntry, AgentTelemetryKind, AirlockAuditRecord, AppSettings,
     AssetClassificationItem, AttachedDatabaseInfo, AuditReportFormat, AuditReportReceipt,
-    ColumnProfile, ExportReceipt, FolioTableCard, ImportCleanOptions, ImportColumnTypeOverride,
-    ImportConflictPolicy, ImportSession, ImportStorageMode, MutationKind, MutationPreview,
-    PersistedAgentSessionRecord, ProceduralSkill, RecentUserDb, SchemaCompletionItem,
-    SchemaSection, SecurityPosture, SensitivityLevel, SheetPage, SpatialStage, TableRef,
-    TemporalGranularity, VaultPasswordItem, WorkbenchAction, WorkspaceKind, WorkspaceMemoryItem,
+    ColumnProfile, ExportReceipt, FolioTableCard, ImportConflictPolicy, ImportSession,
+    ImportStorageMode, MutationKind, MutationPreview, PersistedAgentSessionRecord, ProceduralSkill,
+    RecentUserDb, SchemaCompletionItem, SchemaSection, SecurityPosture, SensitivityLevel,
+    SheetPage, SpatialStage, TableRef, TemporalGranularity, VaultPasswordItem, WorkbenchAction,
+    WorkspaceKind, WorkspaceMemoryItem,
 };
 use aurry_storage::{
     DiscoveredImportSource, DuckReadConnections, DuckStore, EphemeralSecret, MetaStore,
-    ParsedRawSheet, RawCell, StreamedExcelDescriptor, build_staged_import_select_sql,
-    default_import_column_plans, detect_header_row, discover_file_sources_with_temp_dir,
-    expand_import_paths, is_supported_tabular_path, parse_clipboard_grid, quote_ident,
-    sanitize_table_name,
+    ParsedRawSheet, RawCell, StreamedExcelDescriptor, detect_header_row,
+    discover_file_sources_with_temp_dir, expand_import_paths, is_supported_tabular_path,
+    parse_clipboard_grid, quote_ident, sanitize_table_name,
 };
 
 pub const DEFAULT_SHEET_WINDOW: u64 = 256;
@@ -437,9 +436,7 @@ impl WorkbenchKernel {
         let db_key = self.duck.db_key();
         let prov_map = self.meta.list_all_provenance(&db_key);
         let sens_map = self.meta.list_all_column_sensitivities(&db_key);
-        let pinned_set = self.meta.list_pinned_tables(&db_key);
-        let notes_map = self.meta.list_all_table_user_notes(&db_key);
-        let (schemas, mut folio_cards, completions) = self.duck.load_catalog_bundle(
+        let (schemas, folio_cards, completions) = self.duck.load_catalog_bundle(
             |sc, tbl| prov_map.get(&(sc.to_string(), tbl.to_string())).cloned(),
             |sc, tbl, col| {
                 sens_map
@@ -447,15 +444,6 @@ impl WorkbenchKernel {
                     .copied()
             },
         )?;
-        for card in &mut folio_cards {
-            let key = (
-                card.table_ref.catalog.clone(),
-                card.table_ref.schema.clone(),
-                card.table_ref.name.clone(),
-            );
-            card.is_pinned = pinned_set.contains(&key);
-            card.user_note = notes_map.get(&key).cloned();
-        }
 
         {
             let mut guard = self.catalog_cache.lock();
@@ -782,15 +770,9 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::RenameTable { table, new_name } => {
                 let updated = self.duck.rename_table(&table, &new_name)?;
-                let db_key = self.duck.db_key();
-                let _ = self.meta.rename_table_metadata(
-                    &db_key,
-                    &table.catalog,
-                    &table.schema,
-                    &table.name,
-                    &updated.name,
-                );
                 self.invalidate_catalog_cache();
+                let db_key = self.duck.db_key();
+                let _ = self.meta.remove_recent_table(&db_key, &table);
                 self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
@@ -810,15 +792,9 @@ impl WorkbenchKernel {
                 target_schema,
             } => {
                 let moved = self.duck.move_table_to_schema(&table, &target_schema)?;
-                let db_key = self.duck.db_key();
-                let _ = self.meta.move_table_metadata(
-                    &db_key,
-                    &table.catalog,
-                    &table.schema,
-                    &moved.schema,
-                    &table.name,
-                );
                 self.invalidate_catalog_cache();
+                let db_key = self.duck.db_key();
+                let _ = self.meta.remove_recent_table(&db_key, &table);
                 self.invalidate_meta_recents();
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
@@ -832,16 +808,6 @@ impl WorkbenchKernel {
                 if self.focused_table.as_ref() == Some(&table) {
                     self.focused_table = Some(moved);
                 }
-            }
-            WorkbenchAction::TogglePinTable { table } => {
-                let db_key = self.duck.db_key();
-                let _ = self.meta.toggle_pin_table(&db_key, &table)?;
-                self.invalidate_catalog_cache();
-            }
-            WorkbenchAction::SetTableNote { table, note } => {
-                let db_key = self.duck.db_key();
-                self.meta.set_table_user_note(&db_key, &table, &note)?;
-                self.invalidate_catalog_cache();
             }
             WorkbenchAction::SoftDeleteTable { table } => {
                 self.duck.soft_delete_table(&table)?;
@@ -1918,106 +1884,6 @@ impl WorkbenchKernel {
                     }
                 }
             }
-            WorkbenchAction::UpdateStagedImportColumn {
-                table_id,
-                source_name,
-                include,
-                target_name,
-                type_override,
-                sensitivity_override,
-            } => {
-                if let Some(ref mut session) = self.import_session
-                    && let Some(entry) = session.tables.iter_mut().find(|t| t.id == table_id)
-                {
-                    if entry.column_plans.is_empty() {
-                        entry.column_plans = default_import_column_plans(&entry.columns);
-                    }
-                    if let Some(plan) = entry
-                        .column_plans
-                        .iter_mut()
-                        .find(|p| p.source_name == source_name)
-                    {
-                        if let Some(inc) = include {
-                            plan.include = inc;
-                        }
-                        if let Some(tn) = target_name {
-                            let clean = tn.trim();
-                            plan.target_name = if clean.is_empty() {
-                                plan.source_name.clone()
-                            } else {
-                                clean.to_string()
-                            };
-                        }
-                        if let Some(to) = type_override {
-                            plan.type_override = to;
-                        }
-                        if let Some(so) = sensitivity_override {
-                            plan.sensitivity_override = so;
-                        }
-                    }
-                    entry.has_secret_columns = entry.columns.iter().any(|c| {
-                        let plan = entry.column_plans.iter().find(|p| p.source_name == c.name);
-                        let included = plan.map(|p| p.include).unwrap_or(true);
-                        if !included {
-                            return false;
-                        }
-                        let eff = plan
-                            .and_then(|p| p.sensitivity_override)
-                            .unwrap_or(c.sensitivity);
-                        matches!(eff, SensitivityLevel::Secret)
-                    });
-                }
-            }
-            WorkbenchAction::BatchUpdateStagedImportColumns {
-                table_id,
-                set_all_include,
-                set_all_varchar,
-                trim_header_names,
-            } => {
-                if let Some(ref mut session) = self.import_session
-                    && let Some(entry) = session.tables.iter_mut().find(|t| t.id == table_id)
-                {
-                    if entry.column_plans.is_empty() {
-                        entry.column_plans = default_import_column_plans(&entry.columns);
-                    }
-                    for plan in &mut entry.column_plans {
-                        if let Some(inc) = set_all_include {
-                            plan.include = inc;
-                        }
-                        if set_all_varchar {
-                            plan.type_override = ImportColumnTypeOverride::Varchar;
-                        }
-                        if trim_header_names {
-                            let cleaned: String = plan
-                                .target_name
-                                .replace('\u{3000}', " ")
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join("_");
-                            if !cleaned.is_empty() {
-                                plan.target_name = cleaned;
-                            }
-                        }
-                    }
-                }
-            }
-            WorkbenchAction::SetImportCleanOptions(clean) => {
-                if let Some(ref mut session) = self.import_session {
-                    session.clean_options = clean;
-                }
-            }
-            WorkbenchAction::RemoveLockedImportFile { id } => {
-                let Some(mut session) = self.import_session.take() else {
-                    return Ok(());
-                };
-                session.locked_files.retain(|l| l.id != id);
-                if session.tables.is_empty() && session.locked_files.is_empty() {
-                    self.import_inspect_page = None;
-                    self.stage = self.pre_import_stage.clone();
-                } else {
-                    self.import_session = Some(session);
-                }
-            }
             WorkbenchAction::CommitImportSession => {
                 let Some(session) = self.import_session.take() else {
                     return Ok(());
@@ -2033,58 +1899,11 @@ impl WorkbenchKernel {
                     bail!("请至少勾选一张待入库的数据表");
                 }
 
-                // 预先校验每张表至少保留 1 列并生成原生向量化 SELECT SQL，异常时保留完整暂存会话
                 let db_key = self.duck.db_key();
                 let mut created_tables: Vec<TableRef> = Vec::new();
                 let mut total_rows_imported = 0u64;
 
                 if session.merge_into_single && chosen.len() >= 2 {
-                    let branch_clean = ImportCleanOptions {
-                        deduplicate_rows: false,
-                        ..session.clean_options
-                    };
-                    let mut branch_sqls: Vec<String> = Vec::with_capacity(chosen.len());
-                    let mut merged_sens: HashMap<String, SensitivityLevel> = HashMap::new();
-                    for tbl in &chosen {
-                        let extra_src = session
-                            .add_source_column_on_merge
-                            .then_some(tbl.target_table_name.as_str());
-                        let (sql, sens_list) = match build_staged_import_select_sql(
-                            &tbl.temp_table_name,
-                            &tbl.columns,
-                            &tbl.column_plans,
-                            branch_clean,
-                            extra_src,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                self.import_session = Some(session);
-                                return Err(e);
-                            }
-                        };
-                        branch_sqls.push(format!("({})", sql));
-                        for (col_nm, lvl) in sens_list {
-                            merged_sens
-                                .entry(col_nm)
-                                .and_modify(|cur| {
-                                    if matches!(lvl, SensitivityLevel::Secret)
-                                        || (matches!(lvl, SensitivityLevel::Sensitive)
-                                            && matches!(cur, SensitivityLevel::Public))
-                                    {
-                                        *cur = lvl;
-                                    }
-                                })
-                                .or_insert(lvl);
-                        }
-                    }
-                    let combined_sql = if session.clean_options.deduplicate_rows {
-                        format!(
-                            "SELECT DISTINCT * FROM ({}) AS __imp_merge_u",
-                            branch_sqls.join("\nUNION ALL BY NAME\n")
-                        )
-                    } else {
-                        branch_sqls.join("\nUNION ALL BY NAME\n")
-                    };
                     let target_schema = session
                         .inspected_table_id
                         .as_deref()
@@ -2092,73 +1911,29 @@ impl WorkbenchKernel {
                         .unwrap_or(&chosen[0])
                         .target_schema
                         .clone();
-                    let (created, actual_rows) = match self.duck.materialize_select_query_as_table(
-                        &combined_sql,
+                    let sources: Vec<(String, String)> = chosen
+                        .iter()
+                        .map(|t| (t.temp_table_name.clone(), t.target_table_name.clone()))
+                        .collect();
+                    let created = self.duck.materialize_merged_staged_tables(
+                        &sources,
                         &target_schema,
                         &session.merged_table_name,
+                        session.add_source_column_on_merge,
                         session.conflict_policy,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            self.import_session = Some(session);
-                            return Err(e);
-                        }
-                    };
-                    total_rows_imported = actual_rows;
+                    )?;
+                    total_rows_imported = chosen.iter().map(|t| t.row_count).sum();
                     let note = format!("合并导入自 {} 张表", chosen.len());
                     let _ = self
                         .meta
                         .set_provenance(&db_key, &created.schema, &created.name, &note);
-                    for (col_nm, lvl) in merged_sens {
-                        let _ = self.meta.set_column_sensitivity(
-                            &db_key,
-                            &created.schema,
-                            &created.name,
-                            &col_nm,
-                            lvl,
-                        );
-                    }
                     created_tables.push(created);
                 } else {
-                    // 预校验所有选中表至少有 1 个导入列
-                    let mut prepared: Vec<(Option<String>, Vec<(String, SensitivityLevel)>)> =
-                        Vec::with_capacity(chosen.len());
                     for tbl in &chosen {
-                        let is_zero_copy = tbl.storage_mode
+                        let (created, note) = if tbl.storage_mode
                             == ImportStorageMode::ZeroCopyExternalView
                             && tbl.supports_zero_copy_link
-                            && tbl.direct_reader_sql.is_some();
-                        if is_zero_copy {
-                            let sens: Vec<(String, SensitivityLevel)> = tbl
-                                .column_plans
-                                .iter()
-                                .filter_map(|p| {
-                                    p.sensitivity_override
-                                        .map(|lv| (p.source_name.clone(), lv))
-                                })
-                                .collect();
-                            prepared.push((None, sens));
-                        } else {
-                            match build_staged_import_select_sql(
-                                &tbl.temp_table_name,
-                                &tbl.columns,
-                                &tbl.column_plans,
-                                session.clean_options,
-                                None,
-                            ) {
-                                Ok((sql, sens)) => prepared.push((Some(sql), sens)),
-                                Err(e) => {
-                                    self.import_session = Some(session);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                    }
-
-                    for (tbl, (select_sql_opt, sens_list)) in chosen.iter().zip(prepared) {
-                        let (created, note, actual_rows) = if let Some(ref reader_sql) =
-                            tbl.direct_reader_sql
-                            && select_sql_opt.is_none()
+                            && let Some(ref reader_sql) = tbl.direct_reader_sql
                         {
                             let c = self.duck.materialize_zero_copy_external_view(
                                 reader_sql,
@@ -2166,11 +1941,10 @@ impl WorkbenchKernel {
                                 &tbl.target_table_name,
                                 session.conflict_policy,
                             )?;
-                            (c, format!("零拷贝外链自 {}", tbl.source_file_name), tbl.row_count)
+                            (c, format!("零拷贝外链自 {}", tbl.source_file_name))
                         } else {
-                            let sql = select_sql_opt.as_deref().unwrap_or("");
-                            let (c, rows_n) = self.duck.materialize_select_query_as_table(
-                                sql,
+                            let c = self.duck.materialize_staged_table(
+                                &tbl.temp_table_name,
                                 &tbl.target_schema,
                                 &tbl.target_table_name,
                                 session.conflict_policy,
@@ -2179,24 +1953,15 @@ impl WorkbenchKernel {
                                 Some(sn) => format!("导入自 {} · {}", tbl.source_file_name, sn),
                                 None => format!("导入自 {}", tbl.source_file_name),
                             };
-                            (c, n, rows_n)
+                            (c, n)
                         };
-                        total_rows_imported += actual_rows;
+                        total_rows_imported += tbl.row_count;
                         let _ = self.meta.set_provenance(
                             &db_key,
                             &created.schema,
                             &created.name,
                             &note,
                         );
-                        for (col_nm, lvl) in sens_list {
-                            let _ = self.meta.set_column_sensitivity(
-                                &db_key,
-                                &created.schema,
-                                &created.name,
-                                &col_nm,
-                                lvl,
-                            );
-                        }
                         created_tables.push(created);
                     }
                 }
@@ -4044,7 +3809,6 @@ mod tests {
                     csv_utf8_bom: true,
                     mask_secret_columns: false,
                     sheet_name: Some("明细".into()),
-                    ..Default::default()
                 },
             },
             "用户",
@@ -4060,7 +3824,7 @@ mod tests {
                     format: ExportFormat::Csv,
                     csv_utf8_bom: true,
                     mask_secret_columns: true,
-                    ..Default::default()
+                    sheet_name: None,
                 },
             },
             "用户",
@@ -4192,7 +3956,7 @@ mod tests {
                     format: ExportFormat::Csv,
                     csv_utf8_bom: true,
                     mask_secret_columns: true,
-                    ..Default::default()
+                    sheet_name: None,
                 },
             },
             "用户",
@@ -4317,7 +4081,7 @@ mod tests {
                     format: ExportFormat::Xlsx,
                     csv_utf8_bom: true,
                     mask_secret_columns: true,
-                    ..Default::default()
+                    sheet_name: None,
                 },
             },
             "用户",
@@ -4596,320 +4360,6 @@ mod tests {
         assert!(!tamper_rec.chain_intact);
         let tamper_body = std::fs::read_to_string(&tamper_rec.path)?;
         assert!(tamper_body.contains("\"verdict\": \"TAMPER_DETECTED\""));
-        Ok(())
-    }
-
-    #[test]
-    fn import_studio_commit_persists_cleaning_renames_and_sensitivity_overrides() -> Result<()> {
-        let dir = tempdir()?;
-        let meta = dir.path().join("meta.sqlite");
-        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta), None)?;
-
-        let tsv = "部门\t姓名\t原金额\t备注\t废列\n\
-                   \u{3000}研发部\u{3000}\t张绝密\t¥12,500.50元\t暂无\tx1\n\
-                   \u{3000}研发部\u{3000}\t张绝密\t¥12,500.50元\tN/A\tx2\n\
-                   \t\t\t—\tx3\n\
-                   财务部\t李清和\t¥9,800元\t已复核\tx4\n";
-        kernel.dispatch(
-            WorkbenchAction::StageClipboardText {
-                text: tsv.into(),
-                suggested_name: Some("补贴清单".into()),
-            },
-            "用户",
-        )?;
-
-        let staged_id = kernel
-            .snapshot()?
-            .import_session
-            .as_ref()
-            .expect("staged session")
-            .tables[0]
-            .id
-            .clone();
-
-        // 排除「废列」，重命名「原金额」→「实发金额」并强转 DOUBLE，预标「姓名」为涉密
-        kernel.dispatch(
-            WorkbenchAction::UpdateStagedImportColumn {
-                table_id: staged_id.clone(),
-                source_name: "废列".into(),
-                include: Some(false),
-                target_name: None,
-                type_override: None,
-                sensitivity_override: None,
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::UpdateStagedImportColumn {
-                table_id: staged_id.clone(),
-                source_name: "原金额".into(),
-                include: None,
-                target_name: Some("实发金额".into()),
-                type_override: Some(ImportColumnTypeOverride::Double),
-                sensitivity_override: None,
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::UpdateStagedImportColumn {
-                table_id: staged_id,
-                source_name: "姓名".into(),
-                include: None,
-                target_name: None,
-                type_override: None,
-                sensitivity_override: Some(Some(SensitivityLevel::Secret)),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::SetImportCleanOptions(ImportCleanOptions {
-                trim_whitespace: true,
-                drop_empty_rows: true,
-                normalize_null_literals: true,
-                deduplicate_rows: true,
-            }),
-            "用户",
-        )?;
-        kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
-
-        let snap = kernel.snapshot()?;
-        let page = snap.sheet_page.expect("单表导入完成后自动打开预览页");
-        assert_eq!(page.total_rows, 2, "清洗空行并去重后应为 2 行");
-        assert_eq!(page.columns.len(), 4, "排除废列后应剩 4 列");
-        assert_eq!(page.columns[2].name, "实发金额");
-        assert!(page.columns[2].is_numeric, "强转 DOUBLE 后应为数值列");
-        assert_eq!(
-            page.columns[1].sensitivity,
-            SensitivityLevel::Secret,
-            "入库前预标的涉密分级必须自动持久化至内务库并即时生效"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn folio_card_carries_full_columns_and_rename_migrates_metadata_and_recents() -> Result<()> {
-        let dir = tempdir()?;
-        let meta = dir.path().join("meta.sqlite");
-        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta), None)?;
-
-        // 构造 10 列宽表（远超旧版 6 列 preview_headers 上限），通过导入写出来源血缘
-        let tsv = "编号\t部门\t姓名\t手机号\t身份证号\t入职日期\t基本工资\t绩效奖金\t交通补贴\t备注说明\n\
-                   1\t研发部\t张建国\t13800138000\t33010619850612341X\t2024-01-10\t20000\t5000\t800\t核心骨干\n";
-        kernel.dispatch(
-            WorkbenchAction::StageClipboardText {
-                text: tsv.into(),
-                suggested_name: Some("原始宽表".into()),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
-
-        let snap1 = kernel.snapshot()?;
-        let card1 = snap1
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref.name == "原始宽表")
-            .expect("folio card exists");
-        assert_eq!(card1.column_count, 10);
-        assert_eq!(
-            card1.columns.len(),
-            10,
-            "FolioTableCard.columns 必须完整携带全部 10 列以支撑右侧检查舱 0ms 瞬开"
-        );
-        assert_eq!(card1.columns[9].name, "备注说明");
-        let orig_prov = card1.provenance.clone().expect("导入表应带来源血缘");
-
-        // 手动将「备注说明」标记为涉密，验证重命名后涉密标记、血缘来源与最近打开全部无损迁移
-        let tbl_ref = card1.table_ref.clone();
-        kernel.dispatch(
-            WorkbenchAction::SetColumnSensitivity {
-                table: tbl_ref.clone(),
-                column: "备注说明".into(),
-                level: SensitivityLevel::Secret,
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::RenameTable {
-                table: tbl_ref,
-                new_name: "2026年第一季度研发补贴核查明细表_终版".into(),
-            },
-            "用户",
-        )?;
-
-        let snap2 = kernel.snapshot()?;
-        let card2 = snap2
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref.name == "2026年第一季度研发补贴核查明细表_终版")
-            .expect("renamed folio card exists");
-        assert_eq!(card2.columns.len(), 10);
-        assert_eq!(
-            card2.columns[9].sensitivity,
-            SensitivityLevel::Secret,
-            "重命名表后，用户手工标记的空气锁涉密分级必须 100% 延续保留"
-        );
-        assert_eq!(
-            card2.provenance.as_deref(),
-            Some(orig_prov.as_str()),
-            "重命名表后，表来源血缘备注必须无损迁移"
-        );
-        assert!(
-            snap2
-                .recent_tables
-                .iter()
-                .any(|r| r.name == "2026年第一季度研发补贴核查明细表_终版"),
-            "重命名表后，最近打开清单应自动同步为新表名而非消失"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn folio_pin_note_and_move_schema_migrate_all_metadata_atomically() -> Result<()> {
-        let dir = tempdir()?;
-        let meta = dir.path().join("meta.sqlite");
-        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta), None)?;
-
-        let tsv = "编号\t项目名\t金额\t机密备注\n1\t一期工程\t50000\t内部核定\n";
-        kernel.dispatch(
-            WorkbenchAction::StageClipboardText {
-                text: tsv.into(),
-                suggested_name: Some("项目底账".into()),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(WorkbenchAction::CommitImportSession, "用户")?;
-
-        let orig_ref = kernel
-            .snapshot()?
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref.name == "项目底账")
-            .expect("table imported")
-            .table_ref
-            .clone();
-
-        // 1. 置顶 + 写入业务备注 + 标记涉密列
-        kernel.dispatch(
-            WorkbenchAction::TogglePinTable {
-                table: orig_ref.clone(),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::SetTableNote {
-                table: orig_ref.clone(),
-                note: "财务部月度对账主表（口径：含税）".into(),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::SetColumnSensitivity {
-                table: orig_ref.clone(),
-                column: "机密备注".into(),
-                level: SensitivityLevel::Secret,
-            },
-            "用户",
-        )?;
-
-        let snap1 = kernel.snapshot()?;
-        let c1 = snap1
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref == orig_ref)
-            .expect("card1");
-        assert!(c1.is_pinned);
-        assert_eq!(c1.user_note.as_deref(), Some("财务部月度对账主表（口径：含税）"));
-        let prov1 = c1.provenance.clone();
-
-        // 2. 重命名后再新建「财务归档」分区并跨分区迁移，全部元资产必须 100% 原子继承
-        kernel.dispatch(
-            WorkbenchAction::RenameTable {
-                table: orig_ref,
-                new_name: "核心项目底账".into(),
-            },
-            "用户",
-        )?;
-        let renamed_ref = kernel
-            .snapshot()?
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref.name == "核心项目底账")
-            .expect("renamed")
-            .table_ref
-            .clone();
-        assert!(
-            kernel
-                .snapshot()?
-                .folio_cards
-                .iter()
-                .find(|c| c.table_ref == renamed_ref)
-                .unwrap()
-                .is_pinned
-        );
-
-        kernel.dispatch(
-            WorkbenchAction::CreateSchema {
-                name: "财务归档".into(),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::MoveTableToSchema {
-                table: renamed_ref,
-                target_schema: "财务归档".into(),
-            },
-            "用户",
-        )?;
-
-        let snap2 = kernel.snapshot()?;
-        let moved = snap2
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref.schema == "财务归档" && c.table_ref.name == "核心项目底账")
-            .expect("moved card exists in target schema");
-        assert!(moved.is_pinned, "跨分区迁移必须无损保留置顶状态");
-        assert_eq!(
-            moved.user_note.as_deref(),
-            Some("财务部月度对账主表（口径：含税）"),
-            "跨分区迁移必须无损保留自定义业务备注"
-        );
-        assert_eq!(moved.provenance, prov1, "跨分区迁移必须无损保留来源血缘");
-        assert_eq!(
-            moved.columns[3].sensitivity,
-            SensitivityLevel::Secret,
-            "跨分区迁移必须无损保留空气锁列涉密分级"
-        );
-        assert!(
-            snap2
-                .recent_tables
-                .iter()
-                .any(|r| r.schema == "财务归档" && r.name == "核心项目底账"),
-            "跨分区迁移后最近打开锚点必须同步指向新分区"
-        );
-
-        // 3. 再次 TogglePinTable 应取消置顶，清空备注应移除 user_note
-        kernel.dispatch(
-            WorkbenchAction::TogglePinTable {
-                table: moved.table_ref.clone(),
-            },
-            "用户",
-        )?;
-        kernel.dispatch(
-            WorkbenchAction::SetTableNote {
-                table: moved.table_ref.clone(),
-                note: "   ".into(),
-            },
-            "用户",
-        )?;
-        let snap3 = kernel.snapshot()?;
-        let final_card = snap3
-            .folio_cards
-            .iter()
-            .find(|c| c.table_ref == moved.table_ref)
-            .expect("final card");
-        assert!(!final_card.is_pinned);
-        assert_eq!(final_card.user_note, None);
         Ok(())
     }
 }

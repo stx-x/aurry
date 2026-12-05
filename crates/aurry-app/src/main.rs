@@ -17,19 +17,19 @@ mod control_security;
 mod control_view;
 mod ds;
 mod export_view;
-mod folio_inspector;
 mod folio_view;
+mod hud_motion;
 mod import_view;
 mod latest_task;
 mod omni_dock;
 mod palette;
-mod sheet_cell_actions;
 mod sheet_chamber;
 mod sheet_overlays;
 mod sheet_profile;
 mod sheet_spotlight;
 mod sheet_view;
 mod sql_lsp;
+mod table_sidebar;
 mod ui_kit;
 mod workspace;
 mod workspace_agent;
@@ -56,7 +56,6 @@ actions!(
         QuitApp,
         FocusOmniInput,
         ToggleAgentSpace,
-        ToggleSidebar,
         ToggleSqlChamber,
         ToggleSqlComment,
         OpenControlStage,
@@ -64,6 +63,7 @@ actions!(
         RunActiveSql,
         CopySelectionTsv,
         OpenSheetSearch,
+        ToggleSidebar,
     ]
 );
 
@@ -90,13 +90,13 @@ fn main() {
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("cmd-k", FocusOmniInput, None),
                 KeyBinding::new("cmd-j", ToggleAgentSpace, None),
-                KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-e", ToggleSqlChamber, None),
                 KeyBinding::new("cmd-/", ToggleSqlComment, None),
                 KeyBinding::new("cmd-,", OpenControlStage, None),
                 KeyBinding::new("cmd-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("cmd-f", OpenSheetSearch, None),
+                KeyBinding::new("cmd-\\", ToggleSidebar, None),
                 KeyBinding::new("cmd-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 
@@ -106,13 +106,13 @@ fn main() {
                 KeyBinding::new("ctrl-q", QuitApp, None),
                 KeyBinding::new("ctrl-k", FocusOmniInput, None),
                 KeyBinding::new("ctrl-j", ToggleAgentSpace, None),
-                KeyBinding::new("ctrl-b", ToggleSidebar, None),
                 KeyBinding::new("ctrl-e", ToggleSqlChamber, None),
                 KeyBinding::new("ctrl-/", ToggleSqlComment, None),
                 KeyBinding::new("ctrl-,", OpenControlStage, None),
                 KeyBinding::new("ctrl-enter", RunActiveSql, None),
                 KeyBinding::new("escape", EscapeBack, None),
                 KeyBinding::new("ctrl-f", OpenSheetSearch, None),
+                KeyBinding::new("ctrl-\\", ToggleSidebar, None),
                 KeyBinding::new("ctrl-c", CopySelectionTsv, Some("AurryWorkspace")),
             ]);
 

@@ -56,10 +56,9 @@ impl AurryWorkspace {
                             .into_any_element()
                     }),
             )
-            // SQL 模式：报错横条（零多余占位，仅出错时附带克制的一键 AI 修复文字入口）
+            // SQL 模式：报错横条
             .when(!is_py, |el| {
                 el.when_some(self.sheet.last_sql_error.clone(), |el, err_msg| {
-                    let err_for_ai = err_msg.clone();
                     el.child(
                         div()
                             .px(px(11.0))
@@ -92,57 +91,13 @@ impl AurryWorkspace {
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("sql-err-ai-fix")
-                                            .cursor_pointer()
-                                            .px(px(6.5))
-                                            .py(px(1.5))
-                                            .rounded(px(4.5))
-                                            .hover(|s| s.bg(pal.surface.opacity(0.6)))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.cinnabar_danger)
-                                            .on_click(cx.listener(move |this, _, win, cx| {
-                                                let cur_sql = this
-                                                    .sheet
-                                                    .sql_editor
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                let prompt = format!(
-                                                    "请帮我诊断并修复这段 DuckDB SQL 报错：\n错误：{}\n```sql\n{}\n```",
-                                                    err_for_ai,
-                                                    cur_sql.trim()
-                                                );
-                                                if this.snapshot.stage != aurry_proto::SpatialStage::AgentSpace {
-                                                    this.toggle_immersive_agent_mode(win, cx);
-                                                }
-                                                this.handle_omni_submit(&prompt, win, cx);
-                                            }))
-                                            .child(vec_icon(
-                                                IconName::Sparkles,
-                                                10.5,
-                                                pal.cinnabar_danger,
-                                            ))
-                                            .child("AI 修复"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("dismiss-sql-err")
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.sheet.last_sql_error = None;
-                                                cx.notify();
-                                            }))
-                                            .child(vec_icon(IconName::X, 12.0, pal.cinnabar_danger)),
-                                    ),
+                                    .id("dismiss-sql-err")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sheet.last_sql_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child(vec_icon(IconName::X, 12.0, pal.cinnabar_danger)),
                             ),
                     )
                 })
@@ -291,38 +246,36 @@ impl AurryWorkspace {
                                                     }),
                                             )
                                             .when(!res.created_tables.is_empty(), |row| {
-                                                let first_tbl = res.created_tables[0].0.clone();
-                                                let lbl = res.created_tables.iter().map(|(n, r)| format!("{}({}行)", n, r)).collect::<Vec<_>>().join("、");
+                                                let lbl = res
+                                                    .created_tables
+                                                    .iter()
+                                                    .map(|(n, r)| format!("{}({}行)", n, r))
+                                                    .collect::<Vec<_>>()
+                                                    .join("、");
                                                 row.child(
                                                     div()
-                                                        .id("py-created-tbl-jump").cursor_pointer()
-                                                        .px(px(6.0)).py(px(1.0)).rounded(px(4.0))
-                                                        .bg(pal.jade_soft).hover(|s| s.opacity(0.82))
-                                                        .text_size(px(9.5)).text_color(pal.jade_ok)
-                                                        .on_click(cx.listener(move |this, _, win, cx| {
-                                                            if let Some(c) = this.snapshot.folio_cards.iter().find(|c| c.table_ref.name == first_tbl).cloned() {
-                                                                this.open_table_from_folio(c.table_ref, win, cx);
-                                                            }
-                                                        }))
-                                                        .child(format!("新表: {} ↗", lbl)),
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.jade_soft)
+                                                        .text_size(px(9.5))
+                                                        .text_color(pal.jade_ok)
+                                                        .child(format!("新表: {}", lbl)),
                                                 )
                                             })
                                             .when(!res.exported_files.is_empty(), |row| {
-                                                let exp_paths = res.exported_files.clone();
                                                 row.child(
                                                     div()
-                                                        .id("py-exported-files-reveal").cursor_pointer()
-                                                        .px(px(6.0)).py(px(1.0)).rounded(px(4.0))
-                                                        .bg(pal.accent_soft).hover(|s| s.opacity(0.82))
-                                                        .text_size(px(9.5)).text_color(pal.accent)
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some(p) = exp_paths.first() {
-                                                                cx.reveal_path(std::path::Path::new(p));
-                                                                cx.write_to_clipboard(ClipboardItem::new_string(exp_paths.join("\n")));
-                                                                this.show_ephemeral_toast(format!("已定位并复制路径：{}", p), cx);
-                                                            }
-                                                        }))
-                                                        .child(format!("已导出 {} 份 ↗", res.exported_files.len())),
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.accent_soft)
+                                                        .text_size(px(9.5))
+                                                        .text_color(pal.accent)
+                                                        .child(format!(
+                                                            "已导出 {} 份",
+                                                            res.exported_files.len()
+                                                        )),
                                                 )
                                             })
                                             .when(res.charts_count > 0, |row| {

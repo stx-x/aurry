@@ -5,7 +5,7 @@ use aurry_core::DEFAULT_SHEET_WINDOW;
 use aurry_proto::{SensitivityLevel, SheetColumn, SheetPage, SpatialStage, WorkbenchAction};
 use aurry_storage::cn_format::{format_cn_rows, visual_char_width};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -236,6 +236,7 @@ impl AurryWorkspace {
         {
             self.sheet.sheet_viewport_top_row = next_top;
             self.sheet.sheet_viewport_sub_px = next_sub;
+            self.retract_floating_hud_now(cx);
             cx.notify();
         }
     }
@@ -615,28 +616,34 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(self.render_sidebar_toggle_btn("sheet-sidebar-toggle", pal, cx))
+                    .child(self.render_sidebar_toggle_button(pal, cx))
                     .child(
                         div()
                             .id("sheet-crumb-home")
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .h(px(26.0))
                             .px(px(7.0))
+                            .py(px(3.5))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(pal.surface_hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .tooltip(|w, cx| Tooltip::new("切换数据库").build(w, cx))
+                            .tooltip(|window, cx| Tooltip::new("返回全部数据表").build(window, cx))
                             .flex()
                             .items_center()
-                            .gap(px(5.5))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.db_menu_open = !this.db_menu_open;
-                                cx.notify();
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sheet.open_filter_column = None;
+                                this.apply_action(
+                                    WorkbenchAction::SwitchStage(SpatialStage::Folio),
+                                    "用户",
+                                    window,
+                                    cx,
+                                );
                             }))
+                            .child(vec_icon(IconName::Orbit, 13.5, pal.accent))
                             .child(
                                 div()
-                                    .max_w(px(150.0))
+                                    .max_w(px(160.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -644,8 +651,7 @@ impl AurryWorkspace {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink_muted)
                                     .child(db_title),
-                            )
-                            .child(vec_icon(IconName::ChevronDown, 10.5, pal.ink_faint)),
+                            ),
                     )
                     .child(
                         div()
@@ -674,147 +680,18 @@ impl AurryWorkspace {
                                 .child("/"),
                         )
                     })
-                    .child({
-                        let focused_opt = self.snapshot.focused_table.clone();
-                        let is_renaming_sheet = focused_opt.is_some()
-                            && self.folio.renaming_table.as_ref() == focused_opt.as_ref();
-                        let can_rename_sheet = focused_opt.as_ref().is_some_and(|t| !t.is_external);
-                        if is_renaming_sheet {
-                            div()
-                                .w(px(280.0))
-                                .flex_shrink_0()
-                                .child(self.render_inline_table_rename_editor(
-                                    "sheet-tb-rn",
-                                    true,
-                                    pal,
-                                    ts,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        } else {
-                            let has_multi_tables = self.snapshot.folio_cards.len() >= 2;
-                            let switcher_open = self.folio.sheet_switcher_open;
-                            let full_tip = match &focused_opt {
-                                Some(t) if t.is_external => {
-                                    format!("{}.{}.{}\n外部只读参考库", t.catalog, t.schema, t.name)
-                                }
-                                Some(t) if has_multi_tables => {
-                                    format!("{}\n点击快速切换其他数据表", t.name)
-                                }
-                                Some(t) => format!(
-                                    "{}\n点击右侧铅笔图标可原地重命名此表",
-                                    t.name
-                                ),
-                                None => table_title.clone(),
-                            };
-                            let tbl_for_rn = focused_opt.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .id("sheet-tb-title")
-                                        .min_w_0()
-                                        .max_w(px(360.0))
-                                        .when(has_multi_tables, |d| {
-                                            d.cursor_pointer()
-                                                .px(px(6.5))
-                                                .py(px(2.5))
-                                                .rounded(px(6.5))
-                                                .bg(if switcher_open {
-                                                    pal.accent_soft
-                                                } else {
-                                                    Hsla::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(pal.surface_hover))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(|this, _, win, cx| {
-                                                    this.folio.sheet_switcher_open =
-                                                        !this.folio.sheet_switcher_open;
-                                                    if this.folio.sheet_switcher_open {
-                                                        this.sheet.open_filter_column = None;
-                                                        this.io.export_popover_open = false;
-                                                        this.folio.sheet_switcher_input.update(
-                                                            cx,
-                                                            |s, cx| {
-                                                                s.set_value("", win, cx);
-                                                                s.focus(win, cx);
-                                                            },
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.5))
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(full_tip.clone()).build(w, cx)
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(ts.body)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if switcher_open {
-                                                    pal.accent
-                                                } else {
-                                                    pal.ink_primary
-                                                })
-                                                .child(table_title),
-                                        )
-                                        .when(has_multi_tables, |d| {
-                                            d.child(vec_icon(
-                                                IconName::ChevronDown,
-                                                11.0,
-                                                if switcher_open {
-                                                    pal.accent
-                                                } else {
-                                                    pal.ink_faint
-                                                },
-                                            ))
-                                        }),
-                                )
-                                .when(can_rename_sheet, |d| {
-                                    let t_rn = tbl_for_rn.clone();
-                                    d.child(
-                                        div()
-                                            .id("sheet-tb-rename-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .size(px(22.0))
-                                            .rounded(px(5.5))
-                                            .hover(|s| s.bg(pal.surface_hover))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tooltip(|w, cx| Tooltip::new("重命名当前表").build(w, cx))
-                                            .on_click(cx.listener(move |this, _, win, cx| {
-                                                if let Some(t) = t_rn.clone() {
-                                                    this.begin_table_rename(t, win, cx);
-                                                }
-                                            }))
-                                            .child(vec_icon(
-                                                IconName::FilePenLine,
-                                                12.0,
-                                                pal.ink_faint,
-                                            )),
-                                    )
-                                })
-                                .into_any_element()
-                        }
-                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(340.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(ts.body)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.ink_primary)
+                            .child(table_title),
+                    )
                     .when(!stats_badge.is_empty(), |el| {
                         el.child(
                             div()
@@ -1179,8 +1056,9 @@ impl AurryWorkspace {
                                 )
                             })
                     })
-                    .child(div().mx(px(2.0)).w(px(1.0)).h(px(14.0)).bg(pal.hairline))
-                    // 极净无框单色导出按键（与库表顶栏严格一致）
+                    // 与导出/偏好药丸之间的清晰空间隔离竖线
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(pal.border))
+                    // 共轭纯箭头导出药丸（↑_ 与库表导入 ↓_ 严格对称，无多余文字）
                     .when(page_opt.is_some() && !has_pending_mut, |el| {
                         let exp_open = self.io.export_popover_open;
                         el.child(
@@ -1188,22 +1066,22 @@ impl AurryWorkspace {
                                 .id("sheet-export-pill-btn")
                                 .cursor_pointer()
                                 .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(if exp_open {
-                                    pal.surface_subtle
-                                } else {
-                                    Hsla::transparent_black()
-                                })
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .border_1()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(exp_open, |d| {
+                                    d.bg(pal.jade_ok).border_color(pal.jade_ok)
+                                })
+                                .when(!exp_open, |d| {
+                                    d.bg(pal.jade_soft)
+                                        .border_color(pal.jade_ok.opacity(0.55))
+                                        .hover(|s| s.border_color(pal.jade_ok).opacity(0.92))
+                                })
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(ts.micro)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if exp_open { pal.accent } else { pal.ink_secondary })
-                                .tooltip(|w, cx| Tooltip::new("导出当前数据表").build(w, cx))
+                                .justify_center()
+                                .tooltip(|window, cx| Tooltip::new("导出数据").build(window, cx))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.io.export_popover_open = !this.io.export_popover_open;
                                     this.sheet.open_filter_column = None;
@@ -1212,10 +1090,9 @@ impl AurryWorkspace {
                                 }))
                                 .child(vec_icon(
                                     IconName::ArrowUpFromLine,
-                                    12.5,
-                                    if exp_open { pal.accent } else { pal.ink_secondary },
-                                ))
-                                .child("导出"),
+                                    13.0,
+                                    if exp_open { pal.jade_fg } else { pal.jade_ok },
+                                )),
                         )
                     })
                     .child(self.render_top_utility_cluster(pal, ts, cx)),
@@ -1265,6 +1142,12 @@ impl AurryWorkspace {
             .relative()
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.retract_floating_hud_now(cx);
+                }),
+            )
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("sheet-sql-split").children([
@@ -1305,12 +1188,6 @@ impl AurryWorkspace {
                 }),
                 |el, page| el.child(self.render_sheet_spotlight_bar(page, pal, ts, cx)),
             )
-            .when(self.folio.sheet_switcher_open && pending_mut.is_none(), |el| {
-                el.child(self.render_sheet_titlebar_switcher_popover(pal, ts, cx))
-            })
-            .when_some(self.folio.inspected_cell.clone(), |el, cell| {
-                el.child(self.render_sheet_cell_inspector_modal(&cell, pal, ts, cx))
-            })
     }
 
     /// 120 FPS 千万行 64 位双向虚拟数据表（零 f32 精度溢出 · 水平列虚拟化 · 行+当前格跟手 · 精准列锚定漏斗筛选）
@@ -1489,12 +1366,10 @@ impl AurryWorkspace {
                                     " "
                                 };
                                 let next = format!("{}{}@{} ", cur, sep, col_name_dbl);
-                                this.omni_input.update(cx, |st, cx| st.set_value(next, win, cx));
-                                if this.snapshot.stage != SpatialStage::AgentSpace {
-                                    this.toggle_immersive_agent_mode(win, cx);
-                                } else {
-                                    this.omni_input.update(cx, |st, cx| st.focus(win, cx));
-                                }
+                                this.omni_input.update(cx, |st, cx| {
+                                    st.set_value(next, win, cx);
+                                    st.focus(win, cx);
+                                });
                                 cx.notify();
                             } else if ev.click_count >= 2 {
                                 this.sheet.highlighted_sheet_col = Some(c_idx);
@@ -1794,11 +1669,9 @@ impl AurryWorkspace {
                     });
                     let is_col_hi = hi_col == Some(c_idx);
                     let just_copied = copied_flash == Some((global_r, c_idx));
-                    let has_multi_row_sel = sel_rect.is_some_and(|(r1, r2, _, _)| r2 > r1);
-                    let dbl_val = val_opt.clone();
-                    let dbl_col = col.clone();
+                    let copy_val = val_opt.clone().unwrap_or_default();
                     let ctx_val = val_opt.clone();
-                    let ctx_col = col.clone();
+                    let col_ctx_name = col.name.clone();
                     let vc = view_for_cells.clone();
 
                     div()
@@ -1838,10 +1711,17 @@ impl AurryWorkspace {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 if ev.click_count >= 2 {
-                                    this.open_cell_inspector(
-                                        &dbl_col,
-                                        global_r_u64 + 1,
-                                        dbl_val.clone(),
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_val.clone(),
+                                    ));
+                                    let preview: String = if copy_val.is_empty() {
+                                        "空值".into()
+                                    } else {
+                                        copy_val.chars().take(28).collect()
+                                    };
+                                    this.flash_copied_cell(global_r, c_idx, cx);
+                                    this.show_ephemeral_toast(
+                                        format!("已复制：{}", preview),
                                         cx,
                                     );
                                 } else if ev.modifiers.shift && this.sheet.selection_anchor.is_some() {
@@ -1854,14 +1734,79 @@ impl AurryWorkspace {
                             }),
                         )
                         .context_menu(move |menu, _win, _cx| {
-                            Self::build_sheet_cell_context_menu(
-                                menu,
-                                vc.clone(),
-                                ctx_col.clone(),
-                                c_idx,
-                                global_r_u64,
-                                ctx_val.clone(),
-                                has_multi_row_sel,
+                            let v_copy = vc.clone();
+                            let txt_copy = ctx_val.clone().unwrap_or_default();
+                            let v_eq = vc.clone();
+                            let c_eq = col_ctx_name.clone();
+                            let val_eq = ctx_val.clone();
+                            let v_ne = vc.clone();
+                            let c_ne = col_ctx_name.clone();
+                            let val_ne = ctx_val.clone();
+                            let v_row = vc.clone();
+
+                            menu.item(
+                                PopupMenuItem::new("复制单元格")
+                                    .icon(IconName::Copy)
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            txt_copy.clone(),
+                                        ));
+                                        v_copy.update(cx, |this, cx| {
+                                            this.show_ephemeral_toast("已复制单元格", cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("复制整行数据")
+                                    .icon(IconName::Table2)
+                                    .on_click(move |_, _, cx| {
+                                        v_row.update(cx, |this, cx| {
+                                            this.copy_entire_row(global_r_u64, cx);
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("按此值筛选 (=)")
+                                    .icon(IconName::Funnel)
+                                    .on_click(move |_, win, cx| {
+                                        let expr = match &val_eq {
+                                            None => "null".to_string(),
+                                            Some(s) => format!("={}", s),
+                                        };
+                                        v_eq.update(cx, |this, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::SetColumnFilter {
+                                                    column: c_eq.clone(),
+                                                    expression: Some(expr),
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("排除此值 (!=)")
+                                    .icon(IconName::FunnelX)
+                                    .on_click(move |_, win, cx| {
+                                        let expr = match &val_ne {
+                                            None => "!null".to_string(),
+                                            Some(s) => format!("!={}", s),
+                                        };
+                                        v_ne.update(cx, |this, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::SetColumnFilter {
+                                                    column: c_ne.clone(),
+                                                    expression: Some(expr),
+                                                },
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        });
+                                    }),
                             )
                         })
                         .child(if is_loading_row {

@@ -80,6 +80,7 @@ pub(crate) struct SheetDomainState {
     pub(crate) sheet_cached_col_widths_epoch: u64,
     pub(crate) sheet_epoch: u64,
     pub(crate) sheet_fetch_cancel: CancellationToken,
+    pub(crate) sidebar: crate::table_sidebar::TableSidebarState,
 }
 
 /// 单个并发运行中的后台星轨会话句柄（切换会话不中断；Drop 时自动回收 Task）
@@ -125,10 +126,7 @@ pub(crate) struct AgentDomainState {
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
     pub(crate) agent_model_menu_open: bool,
-    pub(crate) omni_popup_selected: usize,
-    pub(crate) prompt_history: Vec<String>,
-    pub(crate) prompt_history_idx: Option<usize>,
-    pub(crate) prompt_history_draft: String,
+    pub(crate) hud_motion: crate::hud_motion::HudMotionState,
 }
 
 /// 设置中心、涉密护栏治理台与大模型连接控制面领域状态

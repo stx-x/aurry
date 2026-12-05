@@ -182,56 +182,57 @@ impl DuckReadConnections {
         crate::io_export::export_query_with_options(&conn, sql, &columns, target_path, options)
     }
 
-    /// 在独立 `export_conn` 上按指定维度列拆分导出（完整透传 `ExportOptions`，零阻塞 UI 与写队列）
+    /// 在独立 `export_conn` 上按指定维度列拆分导出（多 Sheet 工作簿或每组独立文件，零阻塞 UI 与写队列）
     #[allow(clippy::too_many_arguments)]
     pub fn export_query_split_by_column_on_pool(
         &self,
         sql: &str,
         split_column: &str,
         mode: aurry_proto::SplitExportMode,
+        format: aurry_proto::ExportFormat,
         target_path_or_dir: &Path,
-        options: &ExportOptions,
+        mask_secret_columns: bool,
         max_groups: usize,
         sens_lookup: impl Fn(&str) -> Option<SensitivityLevel>,
     ) -> Result<(ExportReceipt, usize)> {
         self.interrupt_ui();
         let conn = self.export_conn.lock();
         let columns = describe_query_columns_zero_scan(&conn, sql, sens_lookup)?;
-        crate::io_export::export_query_split_by_column_with_options(
+        crate::io_export::export_query_split_by_column(
             &conn,
             sql,
             &columns,
             split_column,
             mode,
+            format,
             target_path_or_dir,
-            options,
+            mask_secret_columns,
             max_groups,
         )
     }
 
-    /// 在独立 `export_conn` 上批量导出多 Sheet Excel 工作簿（完整支持逐表列裁剪/别名/脱敏/行数上限）
+    /// 在独立 `export_conn` 上批量导出多 Sheet Excel 工作簿（不阻塞 UI 主线程）
     pub fn export_tables_to_xlsx_workbook_on_pool(
         &self,
         tables: &[TableRef],
         target_path: &Path,
-        base_options: &ExportOptions,
-        per_table_plans: &std::collections::HashMap<TableRef, Vec<aurry_proto::ExportColumnPlan>>,
+        mask_secret_columns: bool,
         sens_lookup: impl Fn(&TableRef, &str) -> Option<SensitivityLevel>,
     ) -> Result<ExportReceipt> {
         self.interrupt_ui();
         let conn = self.export_conn.lock();
-        let mut items = Vec::with_capacity(tables.len());
+        let mut pairs = Vec::with_capacity(tables.len());
         for tbl in tables {
             let sql = format!("SELECT * FROM {}", tbl.qualified_sql());
             let cols = describe_query_columns_zero_scan(&conn, &sql, |c| sens_lookup(tbl, c))?;
-            let mut tbl_opts = base_options.clone();
-            tbl_opts.format = aurry_proto::ExportFormat::Xlsx;
-            if let Some(plans) = per_table_plans.get(tbl) {
-                tbl_opts.column_plans = plans.clone();
-            }
-            items.push((tbl.clone(), cols, tbl_opts));
+            pairs.push((tbl.clone(), cols));
         }
-        crate::io_export::export_tables_to_xlsx_workbook_with_options(&conn, &items, target_path)
+        crate::io_export::export_tables_to_xlsx_workbook(
+            &conn,
+            &pairs,
+            target_path,
+            mask_secret_columns,
+        )
     }
 
     /// 千万行极速视口分页：

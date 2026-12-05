@@ -25,66 +25,6 @@ struct CategoryPieSlice {
     color: Hsla,
 }
 
-/// Tukey 1.5×IQR 异常极值上下围栏检测：仅当数据实际存在越界极值时才返回对应阈值
-pub(crate) fn compute_tukey_outlier_fences(
-    min: f64,
-    p25: f64,
-    p75: f64,
-    max: f64,
-) -> (Option<f64>, Option<f64>) {
-    let iqr = p75 - p25;
-    if !iqr.is_finite() || iqr <= 1e-9 {
-        return (None, None);
-    }
-    let low_fence = p25 - 1.5 * iqr;
-    let high_fence = p75 + 1.5 * iqr;
-    let low = (min < low_fence).then_some(low_fence);
-    let high = (max > high_fence).then_some(high_fence);
-    (low, high)
-}
-
-/// 生成可直接粘贴至审计底稿、周报或飞书/微信的列分布统计摘要
-pub(crate) fn format_profile_markdown_summary(profile: &ColumnProfile) -> String {
-    let fill_pct = if profile.total_rows == 0 {
-        0.0
-    } else {
-        (profile.non_null_count as f64) / (profile.total_rows as f64) * 100.0
-    };
-    let mut lines = vec![
-        format!("【列画像】{}（{}）", profile.column_name, profile.data_type),
-        format!(
-            "- 总行数：{} ｜ 非空完整度：{:.1}%（空值 {} 行）｜ 唯一值：{}",
-            profile.total_rows, fill_pct, profile.null_count, profile.distinct_count
-        ),
-    ];
-    if let Some(ref m) = profile.numeric {
-        lines.push(format!(
-            "- 数值分布：最小 {:.2} ｜ P25 {:.2} ｜ 中位数 {:.2} ｜ 均值 {:.2} ｜ P75 {:.2} ｜ 最大 {:.2}",
-            m.min, m.p25, m.median, m.mean, m.p75, m.max
-        ));
-        let (low_f, high_f) = compute_tukey_outlier_fences(m.min, m.p25, m.p75, m.max);
-        if low_f.is_some() || high_f.is_some() {
-            let mut notes = Vec::new();
-            if let Some(lo) = low_f {
-                notes.push(format!("低于 {:.2}", lo));
-            }
-            if let Some(hi) = high_f {
-                notes.push(format!("高于 {:.2}", hi));
-            }
-            lines.push(format!("- Tukey 1.5×IQR 疑似异常极值：{}", notes.join("，")));
-        }
-    } else if !profile.buckets.is_empty() {
-        let top: Vec<String> = profile
-            .buckets
-            .iter()
-            .take(5)
-            .map(|b| format!("{}（{}行 / {:.1}%）", b.label, b.count, b.share * 100.0))
-            .collect();
-        lines.push(format!("- 高频 Top 分布：{}", top.join("、")));
-    }
-    lines.join("\n")
-}
-
 impl AurryWorkspace {
     /// 双击表头展开的「右侧列分布与图表透视舱」（全中文商业级：BarChart 直方图 + 精密箱线分位图示 + PieChart 环形分布图）
     pub(crate) fn render_column_profile_drawer(
@@ -138,55 +78,6 @@ impl AurryWorkspace {
         let focused_tbl = self.snapshot.focused_table.clone();
         let sens_col_name = profile.column_name.clone();
         let next_sens = profile.sensitivity.cycle_next();
-        let summary_copy_txt = format_profile_markdown_summary(&profile);
-        let (prev_col_name, next_col_name, col_pos_label) = self
-            .snapshot
-            .sheet_page
-            .as_ref()
-            .and_then(|p| {
-                let idx = p.columns.iter().position(|c| c.name == profile.column_name)?;
-                let total = p.columns.len();
-                let prev = idx.checked_sub(1).map(|i| p.columns[i].name.clone());
-                let next = (idx + 1 < total).then(|| p.columns[idx + 1].name.clone());
-                Some((prev, next, Some(format!("{}/{}", idx + 1, total))))
-            })
-            .unwrap_or((None, None, None));
-
-        // 构造一键数据体检与 Tukey IQR 异常极值筛选胶囊
-        let mut quick_filter_chips: Vec<(String, String, bool)> = Vec::new();
-        if profile.null_count > 0 {
-            quick_filter_chips.push((
-                format!("仅看空值 ({})", format_cn_rows(profile.null_count)),
-                "null".to_string(),
-                false,
-            ));
-            quick_filter_chips.push(("排除空值".to_string(), "!null".to_string(), false));
-        }
-        if profile.sensitivity != SensitivityLevel::Secret
-            && let Some(ref m) = profile.numeric
-        {
-            let (low_f, high_f) = compute_tukey_outlier_fences(m.min, m.p25, m.p75, m.max);
-            if let Some(hi) = high_f {
-                quick_filter_chips.push((
-                    format!("高异常 >{}", Self::fmt_stat(hi)),
-                    format!(">{:.4}", hi),
-                    true,
-                ));
-            }
-            if let Some(lo) = low_f {
-                quick_filter_chips.push((
-                    format!("低异常 <{}", Self::fmt_stat(lo)),
-                    format!("<{:.4}", lo),
-                    true,
-                ));
-            }
-            quick_filter_chips.push((
-                format!("高于均值 >{}", Self::fmt_stat(m.mean)),
-                format!(">{:.4}", m.mean),
-                false,
-            ));
-        }
-        let quick_col_name = profile.column_name.clone();
 
         div()
             .size_full()
@@ -230,111 +121,7 @@ impl AurryWorkspace {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            // 上一列 / 下一列极速步进器（宽表逐列巡检零来回拖滚动条）
-                            .when_some(col_pos_label, |d, pos_lbl| {
-                                let has_prev = prev_col_name.is_some();
-                                let has_next = next_col_name.is_some();
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .px(px(3.0))
-                                        .py(px(1.5))
-                                        .rounded(px(5.5))
-                                        .bg(pal.surface)
-                                        .border_1()
-                                        .border_color(pal.hairline)
-                                        .child(
-                                            div()
-                                                .id("prof-prev-col")
-                                                .when(has_prev, |el| {
-                                                    el.cursor_pointer()
-                                                        .hover(|s| s.bg(pal.surface_hover))
-                                                })
-                                                .size(px(18.0))
-                                                .rounded(px(4.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(|w, cx| {
-                                                    Tooltip::new("剖析上一列").build(w, cx)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ref c) = prev_col_name {
-                                                        this.request_column_profile(c.clone(), cx);
-                                                    }
-                                                }))
-                                                .child(vec_icon(
-                                                    IconName::ChevronLeft,
-                                                    11.0,
-                                                    if has_prev {
-                                                        pal.ink_secondary
-                                                    } else {
-                                                        pal.ink_faint
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(3.0))
-                                                .font_features(tabular_nums())
-                                                .text_size(px(9.5))
-                                                .text_color(pal.ink_muted)
-                                                .child(pos_lbl),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("prof-next-col")
-                                                .when(has_next, |el| {
-                                                    el.cursor_pointer()
-                                                        .hover(|s| s.bg(pal.surface_hover))
-                                                })
-                                                .size(px(18.0))
-                                                .rounded(px(4.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(|w, cx| {
-                                                    Tooltip::new("剖析下一列").build(w, cx)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ref c) = next_col_name {
-                                                        this.request_column_profile(c.clone(), cx);
-                                                    }
-                                                }))
-                                                .child(vec_icon(
-                                                    IconName::ChevronRight,
-                                                    11.0,
-                                                    if has_next {
-                                                        pal.ink_secondary
-                                                    } else {
-                                                        pal.ink_faint
-                                                    },
-                                                )),
-                                        ),
-                                )
-                            })
-                            // 一键复制列统计摘要（适配审计底稿与周报）
-                            .child(
-                                div()
-                                    .id("prof-copy-summary")
-                                    .cursor_pointer()
-                                    .p(px(3.5))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .tooltip(|w, cx| {
-                                        Tooltip::new("复制列分布统计摘要").build(w, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            summary_copy_txt.clone(),
-                                        ));
-                                        this.show_ephemeral_toast("已复制列分布统计摘要", cx);
-                                    }))
-                                    .child(vec_icon(IconName::Copy, 12.0, pal.ink_muted)),
-                            )
+                            .gap(px(6.0))
                             .when_some(focused_tbl, |d, tbl| {
                                 let (s_lbl, s_col, s_bg) = match profile.sensitivity {
                                     SensitivityLevel::Secret => {
@@ -487,68 +274,7 @@ impl AurryWorkspace {
                                         pal,
                                         ts,
                                     )),
-                            )
-                            // 一键空值定位与 Tukey 1.5×IQR 异常极值筛选胶囊
-                            .when(!quick_filter_chips.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .pt(px(2.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(5.0))
-                                        .children(quick_filter_chips.into_iter().enumerate().map(
-                                            |(qi, (lbl, expr, is_warn))| {
-                                                let col_n = quick_col_name.clone();
-                                                div()
-                                                    .id(("prof-qflt", qi))
-                                                    .cursor_pointer()
-                                                    .px(px(7.5))
-                                                    .py(px(2.5))
-                                                    .rounded(px(5.5))
-                                                    .bg(if is_warn {
-                                                        pal.amber_soft
-                                                    } else {
-                                                        pal.surface
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if is_warn {
-                                                        pal.amber_warn.opacity(0.5)
-                                                    } else {
-                                                        pal.border
-                                                    })
-                                                    .hover(|s| {
-                                                        s.border_color(pal.accent_border)
-                                                            .bg(pal.accent_soft)
-                                                    })
-                                                    .text_size(px(10.0))
-                                                    .font_weight(if is_warn {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if is_warn {
-                                                        pal.amber_warn
-                                                    } else {
-                                                        pal.ink_secondary
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, win, cx| {
-                                                            this.apply_action(
-                                                                WorkbenchAction::SetColumnFilter {
-                                                                    column: col_n.clone(),
-                                                                    expression: Some(expr.clone()),
-                                                                },
-                                                                "用户",
-                                                                win,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(lbl)
-                                            },
-                                        )),
-                                )
-                            }),
+                            ),
                     )
                     // 按字段类型呈现交互式图表 + 精密分布矩阵
                     .child(self.render_profile_distribution_section(&profile, pal, ts, cx)),
@@ -1537,31 +1263,5 @@ impl AurryWorkspace {
         } else {
             format!("{:.2}", v)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::compute_tukey_outlier_fences;
-
-    #[test]
-    fn tukey_outlier_fences_flag_only_true_iqr_outliers() {
-        // P25=100, P75=200 => IQR=100 => low=-50, high=350
-        assert_eq!(
-            compute_tukey_outlier_fences(80.0, 100.0, 200.0, 950.0),
-            (None, Some(350.0))
-        );
-        assert_eq!(
-            compute_tukey_outlier_fences(-120.0, 100.0, 200.0, 220.0),
-            (Some(-50.0), None)
-        );
-        assert_eq!(
-            compute_tukey_outlier_fences(90.0, 100.0, 200.0, 260.0),
-            (None, None)
-        );
-        assert_eq!(
-            compute_tukey_outlier_fences(10.0, 10.0, 10.0, 10.0),
-            (None, None)
-        );
     }
 }

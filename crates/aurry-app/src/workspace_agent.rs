@@ -208,7 +208,21 @@ impl AurryWorkspace {
         }
     }
 
-    /// 左侧微刻点精准跳转至指定对话章节顶部，并同步右侧产物栏
+    /// 指令舱上方悬浮回复框滚轮智能吸底控制
+    pub(crate) fn on_hud_reply_wheel(&mut self, ev: &ScrollEvent, _cx: &mut Context<Self>) {
+        let delta_y = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+        let off_y = f32::from(self.agent.hud_reply_scroll_handle.offset().y);
+        let max_y = f32::from(self.agent.hud_reply_scroll_handle.max_offset().y);
+        let predicted_off_y = (off_y + delta_y).clamp(-max_y, 0.0);
+        let dist_from_bottom = (max_y + predicted_off_y).max(0.0);
+        if delta_y > 0.5 && dist_from_bottom > 24.0 {
+            self.agent.hud_reply_auto_follow = false;
+        } else if dist_from_bottom <= 36.0 {
+            self.agent.hud_reply_auto_follow = true;
+        }
+    }
+
+    /// 左侧微刻点精准跳转至指定对话章节顶部，并同步右侧全息视界舱
     pub(crate) fn jump_agent_to_turn(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.agent.agent_turns.len() {
             return;
@@ -1600,11 +1614,6 @@ impl AurryWorkspace {
         let reply: String;
 
         // 1. 10ms 零延迟本地快路（确定性高频指令，不浪费云端往返）
-        if lower == "/new" {
-            self.start_new_agent_session(cx);
-            self.show_ephemeral_toast("已开启新对话", cx);
-            return;
-        }
         if input == "载入示例" || input == "载入示例数据" || lower == "/demo" {
             self.apply_action(
                 WorkbenchAction::SeedSampleAuditWorkspace,

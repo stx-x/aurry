@@ -38,8 +38,6 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         WorkbenchAction::CreateSchema { .. }
         | WorkbenchAction::RenameTable { .. }
         | WorkbenchAction::MoveTableToSchema { .. }
-        | WorkbenchAction::TogglePinTable { .. }
-        | WorkbenchAction::SetTableNote { .. }
         | WorkbenchAction::SoftDeleteTable { .. }
         | WorkbenchAction::RestoreLastDeletedTable
         | WorkbenchAction::AttachExternalDatabase { .. }
@@ -71,10 +69,6 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         | WorkbenchAction::UnlockLockedImportFile { .. }
         | WorkbenchAction::UnlockAllLockedImportFiles { .. }
         | WorkbenchAction::UpdateStagedImport { .. }
-        | WorkbenchAction::UpdateStagedImportColumn { .. }
-        | WorkbenchAction::BatchUpdateStagedImportColumns { .. }
-        | WorkbenchAction::SetImportCleanOptions(_)
-        | WorkbenchAction::RemoveLockedImportFile { .. }
         | WorkbenchAction::RemoveStagedImport { .. }
         | WorkbenchAction::ToggleAllStagedImports { .. }
         | WorkbenchAction::SetAllStagedImportSchema { .. }
@@ -535,33 +529,6 @@ impl KernelHandle {
         .await?
     }
 
-    /// 原子串行派发一组 `WorkbenchAction`（如批量迁移分区 / 批量移除表），仅在末尾生成一次快照并刷新镜像，
-    /// 彻底避免前端循环调用 `apply_action` 触发 `LatestTask` 覆盖取消导致前序动作丢失！
-    pub async fn dispatch_batch_and_snapshot(
-        &self,
-        actions: Vec<WorkbenchAction>,
-        actor: impl Into<String>,
-    ) -> Result<(WorkbenchSnapshot, Arc<DuckReadConnections>)> {
-        let actor_owned = actor.into();
-        let last_event = actions
-            .last()
-            .map(classify_action_event)
-            .unwrap_or(KernelEvent::CatalogChanged);
-        let snap_ref = Arc::clone(&self.latest_snapshot);
-        let event_tx = self.event_tx.clone();
-        self.call(move |k| {
-            for act in actions {
-                k.dispatch(act, &actor_owned)?;
-            }
-            let snap = k.snapshot()?;
-            snap_ref.store(Arc::new(snap.clone()));
-            let _ = event_tx.send(last_event);
-            let pool = k.read_pool().load_full();
-            Ok::<_, anyhow::Error>((snap, pool))
-        })
-        .await?
-    }
-
     /// 异步拉取最新完整快照并原子刷新 `latest_snapshot`
     pub async fn snapshot(&self) -> Result<WorkbenchSnapshot> {
         let snap_ref = Arc::clone(&self.latest_snapshot);
@@ -602,15 +569,16 @@ impl KernelHandle {
         Ok(receipt)
     }
 
-    /// 零写锁独立通道按指定维度列拆分导出（完整透传 `ExportOptions`，支持中途 `interrupt_export` 立即中止）
+    /// 零写锁独立通道按指定维度列拆分导出（多 Sheet 工作簿或每组独立文件，支持中途 `interrupt_export` 立即中止）
     #[allow(clippy::too_many_arguments)]
     pub fn export_query_split_by_column_independent(
         &self,
         sql: &str,
         split_column: &str,
         mode: aurry_proto::SplitExportMode,
+        format: aurry_proto::ExportFormat,
         target_path_or_dir: &PathBuf,
-        options: &ExportOptions,
+        mask_secret_columns: bool,
         focused_table: Option<&TableRef>,
     ) -> Result<(ExportReceipt, usize)> {
         let pool = self.read_pool();
@@ -620,8 +588,9 @@ impl KernelHandle {
             sql,
             split_column,
             mode,
+            format,
             target_path_or_dir,
-            options,
+            mask_secret_columns,
             200,
             move |col_name| {
                 if let Some(ref tbl) = focused
@@ -647,21 +616,19 @@ impl KernelHandle {
         Ok((receipt, group_count))
     }
 
-    /// 零写锁独立通道批量导出多 Sheet Excel 工作簿（完整支持逐表列裁剪/别名/脱敏/排除涉密列/行数上限）
+    /// 零写锁独立通道批量导出多 Sheet Excel 工作簿
     pub fn export_tables_workbook_independent(
         &self,
         tables: &[TableRef],
         target_path: &PathBuf,
-        base_options: &ExportOptions,
-        per_table_plans: &HashMap<TableRef, Vec<aurry_proto::ExportColumnPlan>>,
+        mask_secret_columns: bool,
     ) -> Result<ExportReceipt> {
         let pool = self.read_pool();
         let sens_map = self.sensitivity_overrides();
         let receipt = pool.export_tables_to_xlsx_workbook_on_pool(
             tables,
             target_path,
-            base_options,
-            per_table_plans,
+            mask_secret_columns,
             move |tbl, col| {
                 sens_map
                     .get(&(tbl.schema.clone(), tbl.name.clone(), col.to_string()))
@@ -679,13 +646,13 @@ impl KernelHandle {
         Ok(receipt)
     }
 
-    /// 零写锁独立通道批量导出多表到文件夹（完整支持编码/分隔符/压缩率/JSONL/列裁剪/逐列脱敏/排除涉密列/行数上限）
+    /// 零写锁独立通道批量导出多表到文件夹（每张表单遍流式落盘，支持中途 `interrupt_export` 立即中止）
     pub fn export_tables_to_directory_independent(
         &self,
         tables: &[TableRef],
         target_dir: &PathBuf,
-        base_options: &ExportOptions,
-        per_table_plans: &HashMap<TableRef, Vec<aurry_proto::ExportColumnPlan>>,
+        format: aurry_proto::ExportFormat,
+        mask_secret_columns: bool,
     ) -> Result<ExportReceipt> {
         if tables.is_empty() {
             anyhow::bail!("请至少选择一张需要导出的数据表");
@@ -697,18 +664,17 @@ impl KernelHandle {
         let mut total_rows = 0u64;
         let mut max_cols = 0usize;
         let mut used_names = std::collections::HashSet::new();
-        let format = base_options.format;
 
         for tbl in tables {
             let mut stem = aurry_storage::sanitize_table_name(&tbl.name);
             if stem.is_empty() {
                 stem = "导出表".to_string();
             }
-            if !used_names.insert(stem.to_lowercase()) {
+            if !used_names.insert(stem.clone()) {
                 let mut suffix = 2usize;
                 loop {
                     let cand = format!("{}_{}", stem, suffix);
-                    if used_names.insert(cand.to_lowercase()) {
+                    if used_names.insert(cand.clone()) {
                         stem = cand;
                         break;
                     }
@@ -717,11 +683,12 @@ impl KernelHandle {
             }
             let file_path = target_dir.join(format!("{}.{}", stem, format.extension()));
             let sql = format!("SELECT * FROM {}", tbl.qualified_sql());
-            let mut opts = base_options.clone();
-            opts.sheet_name = Some(tbl.name.clone());
-            if let Some(plans) = per_table_plans.get(tbl) {
-                opts.column_plans = plans.clone();
-            }
+            let opts = ExportOptions {
+                format,
+                csv_utf8_bom: true,
+                mask_secret_columns,
+                sheet_name: Some(tbl.name.clone()),
+            };
             let sc = tbl.schema.clone();
             let tn = tbl.name.clone();
             let r = pool.export_query_on_pool(&sql, &file_path, &opts, |col| {

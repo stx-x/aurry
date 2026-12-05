@@ -988,7 +988,7 @@ impl DuckStore {
     fn build_folio_card_with_cols(
         &self,
         table_ref: TableRef,
-        mut cols: Vec<SheetColumn>,
+        cols: Vec<SheetColumn>,
         fallback_col_count: usize,
         est_rows: u64,
         provenance: Option<String>,
@@ -1082,14 +1082,12 @@ impl DuckStore {
             }
         }
 
-        let preview_col_len = preview_cols.len();
         let mut has_secret_columns = false;
-        let mut preview_secret = vec![false; preview_col_len];
-        for (idx, col) in cols.iter_mut().enumerate() {
+        let mut preview_secret = vec![false; preview_cols.len()];
+        for (idx, col) in cols.iter().enumerate() {
             let samples: &[String] = col_samples.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             let level = sens_override(&col.name)
                 .unwrap_or_else(|| classify_column_sensitivity(&col.name, samples));
-            col.sensitivity = level;
             if level == SensitivityLevel::Secret {
                 has_secret_columns = true;
                 if idx < preview_secret.len() {
@@ -1119,9 +1117,6 @@ impl DuckStore {
             preview_secret,
             preview_rows,
             provenance,
-            columns: cols,
-            is_pinned: false,
-            user_note: None,
         })
     }
 
@@ -2581,49 +2576,6 @@ impl DuckStore {
         })
     }
 
-    /// 按构建好的清洗/列裁剪 SELECT SQL 将暂存数据原子物化至正式分区表，并返回 `(TableRef, 实际入库行数)`
-    pub fn materialize_select_query_as_table(
-        &mut self,
-        select_sql: &str,
-        target_schema: &str,
-        target_name: &str,
-        policy: ImportConflictPolicy,
-    ) -> Result<(TableRef, u64)> {
-        let schema = if target_schema.trim().is_empty() { "main" } else { target_schema.trim() };
-        if schema != "main" {
-            self.create_schema(schema)?;
-        }
-        let final_name = self.resolve_target_table_name(schema, target_name, policy);
-        let q_target = format!("{}.{}", quote_ident(schema), quote_ident(&final_name));
-        let sql = match policy {
-            ImportConflictPolicy::Replace => format!("CREATE OR REPLACE TABLE {} AS {};", q_target, select_sql),
-            ImportConflictPolicy::Append if self.table_exists(schema, &final_name) => {
-                format!("INSERT INTO {} BY NAME {};", q_target, select_sql)
-            }
-            _ => format!("CREATE TABLE {} AS {};", q_target, select_sql),
-        };
-        self.conn.execute_batch(&sql)?;
-        let rows: u64 = self
-            .conn
-            .query_row(&format!("SELECT COUNT(*) FROM {}", q_target), [], |r| {
-                Ok(r.get::<_, i64>(0).unwrap_or(0).max(0) as u64)
-            })
-            .unwrap_or(0);
-        if matches!(self.kind, WorkspaceKind::UserFile(_)) {
-            let _ = self.conn.execute_batch("CHECKPOINT;");
-        }
-        Ok((
-            TableRef {
-                catalog: self.primary_catalog().to_string(),
-                schema: schema.to_string(),
-                name: final_name,
-                is_view: false,
-                is_external: false,
-            },
-            rows,
-        ))
-    }
-
     /// M3：将多张已勾选的暂存表通过 `UNION ALL BY NAME` 纵向合并为一张统一表
     pub fn materialize_merged_staged_tables(
         &mut self,
@@ -3210,7 +3162,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Csv,
                     csv_utf8_bom: true,
                     mask_secret_columns: true,
-                    ..Default::default()
+                    sheet_name: None,
                 },
                 |_| None,
             )
@@ -3233,7 +3185,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Parquet,
                     csv_utf8_bom: false,
                     mask_secret_columns: false,
-                    ..Default::default()
+                    sheet_name: None,
                 },
                 |_| None,
             )
@@ -3262,7 +3214,7 @@ mod value_formatting_tests {
                     format: ExportFormat::Json,
                     csv_utf8_bom: false,
                     mask_secret_columns: false,
-                    ..Default::default()
+                    sheet_name: None,
                 },
                 |_| None,
             )
@@ -3283,7 +3235,6 @@ mod value_formatting_tests {
                     csv_utf8_bom: false,
                     mask_secret_columns: true,
                     sheet_name: Some("补贴导出".into()),
-                    ..Default::default()
                 },
                 |_| None,
             )

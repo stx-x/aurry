@@ -1,99 +1,28 @@
-//! 一体化极净工作台 · 左侧可折叠表与字段树 + 满幅索引概览 + 零表极简入场画布
-//!
-//! 视觉与交互基准：Linear / Zed / TablePlus 极净单色精密主义
-//! - 零套盒、零霓虹外发光、零五色胶囊：严格发丝线与中性明度阶梯分隔空间；
-//! - 左侧 268px 可折叠目录树（⌘B）：支持完整两行表名、原地展开全量列与密级、原地重命名、单击直开数据表；
-//! - 零表欢迎画布克制安静，拖入文件或一键导入即刻进入工作态。
+#![allow(dead_code)]
 
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use aurry_proto::{FolioTableCard, SensitivityLevel, SheetColumn, TableRef, WorkbenchAction};
-use aurry_storage::cn_format::{format_cn_table_rows, matches_pinyin_text};
+use aurry_proto::{ExportFormat, FolioTableCard, FolioViewMode, WorkbenchAction};
+use aurry_storage::cn_format::{
+    cn_date_weekday_label, format_cn_rows, format_cn_table_rows, format_warm_time,
+    greeting_for_now, matches_pinyin_text,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::folio_inspector::{
-    FolioSortMode, first_matching_column_name, format_full_table_tooltip, next_sensitivity_cycle,
-};
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
-use crate::ui_kit::{mono_font_family, render_precision_search_box, tabular_nums, vec_icon};
-use crate::workspace::{AurryWorkspace, CodeChamberMode};
-
-/// 左侧表树中紧凑的等宽字段短类型标记
-fn short_col_type_tag(col: &SheetColumn) -> &'static str {
-    let u = col.data_type.to_ascii_uppercase();
-    if u.contains("INT") || u.contains("HUGE") {
-        "INT"
-    } else if u.contains("DEC") || u.contains("NUM") || u.contains("DOUBLE") || u.contains("FLOAT") {
-        "DEC"
-    } else if u.contains("TIMESTAMP") {
-        "TS"
-    } else if u.contains("DATE") || u.contains("TIME") {
-        "DATE"
-    } else if u.contains("BOOL") {
-        "BOOL"
-    } else if u.contains("JSON") || u.contains("STRUCT") || u.contains("LIST") || u.contains("MAP") {
-        "JSON"
-    } else if u.contains("BLOB") {
-        "BIN"
-    } else {
-        "TXT"
-    }
-}
+use crate::ui_kit::{render_precision_search_box, tabular_nums, vec_icon};
+use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
-    /// 通用极简无框侧栏折叠切换钮（复用于 Folio 与 Sheet 顶栏）
-    pub(crate) fn render_sidebar_toggle_btn(
-        &self,
-        id: &'static str,
-        pal: InkPalette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let open = self.folio.sidebar_open;
-        let tip = if cfg!(target_os = "macos") {
-            if open {
-                "收起数据表目录 (⌘B)"
-            } else {
-                "展开数据表目录 (⌘B)"
-            }
-        } else if open {
-            "收起数据表目录 (Ctrl+B)"
-        } else {
-            "展开数据表目录 (Ctrl+B)"
-        };
-        div()
-            .id(id)
-            .cursor_pointer()
-            .flex_shrink_0()
-            .size(px(26.0))
-            .rounded(px(6.0))
-            .bg(if open {
-                pal.surface_subtle
-            } else {
-                Hsla::transparent_black()
-            })
-            .hover(|s| s.bg(pal.surface_hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.folio.sidebar_open = !this.folio.sidebar_open;
-                cx.notify();
-            }))
-            .child(vec_icon(
-                IconName::PanelLeft,
-                13.5,
-                if open { pal.ink_primary } else { pal.ink_muted },
-            ))
-    }
-
-    /// 极净单色工作台顶栏（无彩色胶囊、无边框噪音）
+    /// 库表空间的极简中文顶栏
     pub(crate) fn render_folio_titlebar_row(
         &self,
         pal: InkPalette,
@@ -105,12 +34,12 @@ impl AurryWorkspace {
         let total_tables = self.snapshot.folio_cards.len();
 
         let telemetry_badge = if is_mem {
-            format!("{} 张表 · 内存库", total_tables)
+            format!("{} 张表 · 纯内存", total_tables)
         } else {
             let size_mb = self
                 .snapshot
                 .file_size_bytes
-                .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                .map(|b| format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)))
                 .unwrap_or_else(|| "本地库".into());
             format!("{} 张表 · {}", total_tables, size_mb)
         };
@@ -125,34 +54,37 @@ impl AurryWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .when(total_tables > 0, |el| {
-                        el.child(self.render_sidebar_toggle_btn("folio-sidebar-toggle", pal, cx))
+                        el.child(self.render_sidebar_toggle_button(pal, cx))
                     })
+                    // 数据库选择铭牌
                     .child(
                         div()
                             .id("folio-db-plaque")
                             .cursor_pointer()
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(if self.db_menu_open {
-                                pal.surface_subtle
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(if self.db_menu_open {
+                                pal.accent_border
                             } else {
-                                Hsla::transparent_black()
+                                pal.border_strong
                             })
-                            .hover(|s| s.bg(pal.surface_hover))
+                            .hover(|s| s.border_color(pal.accent_border).bg(pal.surface_hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(7.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.db_menu_open = !this.db_menu_open;
                                 cx.notify();
                             }))
                             .child(
                                 div()
-                                    .size(px(6.0))
+                                    .size(px(6.5))
                                     .rounded_full()
                                     .bg(if is_mem { pal.accent } else { pal.jade_ok }),
                             )
@@ -163,19 +95,18 @@ impl AurryWorkspace {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .text_size(ts.caption)
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink_primary)
                                     .child(db_title),
                             )
-                            .child(vec_icon(IconName::ChevronDown, 11.0, pal.ink_faint)),
+                            .child(vec_icon(IconName::ChevronDown, 11.5, pal.ink_muted)),
                     )
                     .when(total_tables > 0, |el| {
                         el.child(
                             div()
-                                .pl(px(4.0))
                                 .font_features(tabular_nums())
                                 .text_size(ts.micro)
-                                .text_color(pal.ink_faint)
+                                .text_color(pal.ink_muted)
                                 .child(telemetry_badge),
                         )
                     })
@@ -184,15 +115,17 @@ impl AurryWorkspace {
                             div()
                                 .id("folio-restore-deleted-btn")
                                 .cursor_pointer()
-                                .ml(px(4.0))
-                                .h(px(24.0))
-                                .px(px(7.5))
-                                .rounded(px(5.5))
+                                .px(px(8.5))
+                                .py(px(3.5))
+                                .rounded(px(6.5))
+                                .bg(pal.accent_soft)
+                                .border_1()
+                                .border_color(pal.accent_border)
                                 .hover(|s| s.bg(pal.surface_hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(4.5))
                                 .text_size(ts.micro)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.accent)
@@ -214,53 +147,56 @@ impl AurryWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(9.0))
+                    // 共轭纯箭头导入药丸（↓_ 与导出 ↑_ 严格镜像共轭，无文字噪音）
                     .child(
                         div()
                             .id("folio-import-files-pill")
                             .cursor_pointer()
                             .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                            .px(px(12.0))
+                            .rounded_full()
+                            .bg(pal.chip_tint())
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .hover(|s| s.bg(pal.accent_soft).border_color(pal.accent))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(ts.micro)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.ink_secondary)
-                            .tooltip(|w, cx| {
-                                Tooltip::new("导入数据（支持拖入文件或文件夹）").build(w, cx)
+                            .justify_center()
+                            .tooltip(|window, cx| {
+                                Tooltip::new("导入数据（支持拖入文件或文件夹）").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, win, cx| {
                                 this.pick_and_import_files(win, cx);
                             }))
-                            .child(vec_icon(IconName::ArrowDownToLine, 12.5, pal.ink_secondary))
-                            .child("导入"),
+                            .child(vec_icon(IconName::ArrowDownToLine, 13.0, pal.accent)),
                     )
+                    // 共轭纯箭头批量导出药丸（↑_ 与导入 ↓_ 严格对偶，点击直达全屏对偶「批量导出预演台」）
                     .when(total_tables > 0, |el| {
                         el.child(
                             div()
                                 .id("folio-export-all-pill")
                                 .cursor_pointer()
                                 .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .border_1()
+                                .bg(pal.jade_soft)
+                                .border_color(pal.jade_ok.opacity(0.55))
+                                .hover(|s| s.border_color(pal.jade_ok).opacity(0.92))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(ts.micro)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.ink_secondary)
-                                .tooltip(|w, cx| Tooltip::new("批量导出数据表").build(w, cx))
+                                .justify_center()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("批量导出工作台（支持多表筛选、预览与脱敏导出）")
+                                        .build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, win, cx| {
                                     this.open_export_staging_stage(win, cx);
                                 }))
-                                .child(vec_icon(IconName::ArrowUpFromLine, 12.5, pal.ink_secondary))
-                                .child("导出"),
+                                .child(vec_icon(IconName::ArrowUpFromLine, 13.0, pal.jade_ok)),
                         )
                     })
                     .when(total_tables > 0 && is_mem, |el| {
@@ -268,839 +204,884 @@ impl AurryWorkspace {
                             div()
                                 .id("folio-quick-save-db")
                                 .cursor_pointer()
-                                .size(px(26.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(pal.surface_hover))
+                                .h(px(26.0))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .bg(pal.surface_subtle)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .hover(|s| s.border_color(pal.accent_border).bg(pal.surface_hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(|w, cx| Tooltip::new("存盘为本地数据库文件").build(w, cx))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("存盘为本地用户库").build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, win, cx| {
                                     this.pick_and_save_memory_db(false, win, cx);
                                 }))
-                                .child(vec_icon(IconName::Save, 12.5, pal.ink_muted)),
+                                .child(vec_icon(IconName::Save, 13.0, pal.ink_primary)),
                         )
                     })
-                    .child(div().mx(px(4.0)).w(px(1.0)).h(px(14.0)).bg(pal.hairline))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(pal.border))
                     .child(self.render_top_utility_cluster(pal, ts, cx)),
             )
     }
 
-    /// 计算经过分区筛选、拼音过滤与排序后的有序数据表列表（侧栏树与概览共享同一真相源）
-    fn filtered_sorted_folio_cards(&self, cx: &Context<Self>) -> (Vec<FolioTableCard>, String) {
-        let search_kw = self
-            .folio_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let mut cards: Vec<FolioTableCard> = self
-            .snapshot
-            .folio_cards
-            .iter()
-            .filter(|c| match &self.selected_schema_filter {
-                None => true,
-                Some((cat, sc)) => &c.table_ref.catalog == cat && &c.table_ref.schema == sc,
-            })
-            .filter(|c| {
-                search_kw.is_empty()
-                    || matches_pinyin_text(&c.table_ref.name, &search_kw)
-                    || matches_pinyin_text(&c.table_ref.schema, &search_kw)
-                    || c.provenance
-                        .as_deref()
-                        .is_some_and(|n| matches_pinyin_text(n, &search_kw))
-                    || c.columns
-                        .iter()
-                        .any(|col| matches_pinyin_text(&col.name, &search_kw))
-                    || c.preview_headers
-                        .iter()
-                        .any(|h| matches_pinyin_text(h, &search_kw))
-            })
-            .cloned()
-            .collect();
-
-        if self.folio.sort_mode == FolioSortMode::Default && !self.snapshot.recent_tables.is_empty()
-        {
-            let recents = &self.snapshot.recent_tables;
-            cards.sort_by_key(|c| {
-                recents
-                    .iter()
-                    .position(|r| r == &c.table_ref)
-                    .unwrap_or(usize::MAX)
-            });
-        } else {
-            self.folio.sort_mode.sort_cards(&mut cards);
-        }
-        (cards, search_kw)
-    }
-
-    /// 左侧贴边一体化「数据表与字段树」（TablePlus / Zed 建筑平面：零外框套盒、完整换行表名、原地展开看列与密级、原地重命名）
-    pub(crate) fn render_unified_table_sidebar(
-        &self,
+    pub(crate) fn render_folio_stage(
+        &mut self,
         pal: InkPalette,
         ts: TypeScale,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let total_tables = self.snapshot.folio_cards.len();
-        let (cards, search_kw) = self.filtered_sorted_folio_cards(cx);
-        let visible_len = cards.len();
-        let focused = self.snapshot.focused_table.as_ref();
+        if total_tables == 0 {
+            return self
+                .render_empty_entry_canvas(pal, ts, window, cx)
+                .into_any_element();
+        }
+        return self
+            .render_sidebar_landing_canvas(pal, ts, cx)
+            .into_any_element();
+
+        #[allow(unreachable_code)]
+        let pond_on = self.should_render_pond();
+        let view_mode = self.snapshot.settings.folio_view_mode;
         let show_schema_tabs = self.snapshot.schemas.len() > 1
             || self
                 .snapshot
                 .schemas
                 .iter()
                 .any(|s| s.name != "main" || s.is_external);
-        let all_active = self.selected_schema_filter.is_none();
-        let cur_sort = self.folio.sort_mode;
-        let has_expanded = !self.folio.expanded_tables.is_empty();
-        let ws_entity = cx.entity();
+        let search_kw = self
+            .folio_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
 
-        div()
-            .id("unified-table-sidebar")
-            .w(px(268.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(pal.surface)
-            .border_r_1()
-            .border_color(pal.hairline)
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            // 1. 顶部精简拼音检索框（搜表名 + 分区 + 全量列名）
-            .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(10.0))
-                    .pb(px(6.0))
-                    .flex_shrink_0()
-                    .child(render_precision_search_box(
-                        "sidebar-table-search",
-                        &self.folio_search_input,
-                        pal.accent,
-                        if search_kw.is_empty() {
-                            None
-                        } else {
-                            Some(format!("{}/{}", visible_len, total_tables))
-                        },
-                        pal,
-                        ts,
-                        cx,
-                    )),
-            )
-            // 2. 分区切换细轨（仅存在多分区或外联参考库时轻现）
-            .when(show_schema_tabs, |el| {
-                el.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(6.0))
-                        .border_b_1()
-                        .border_color(pal.hairline)
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id("sb-sc-all")
-                                .cursor_pointer()
-                                .px(px(6.5))
-                                .py(px(2.5))
-                                .rounded(px(5.0))
-                                .bg(if all_active {
-                                    pal.surface_subtle
-                                } else {
-                                    Hsla::transparent_black()
-                                })
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .text_size(px(11.0))
-                                .font_weight(if all_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if all_active {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_muted
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_schema_filter = None;
-                                    cx.notify();
-                                }))
-                                .child(format!("全部 {}", total_tables)),
-                        )
-                        .children(self.snapshot.schemas.iter().enumerate().map(|(si, sc)| {
-                            let key = (sc.catalog.clone(), sc.name.clone());
-                            let active = self.selected_schema_filter.as_ref() == Some(&key);
-                            let label = format!("{} {}", sc.display_name(), sc.table_count);
-                            div()
-                                .id(("sb-sc-item", si))
-                                .cursor_pointer()
-                                .px(px(6.5))
-                                .py(px(2.5))
-                                .rounded(px(5.0))
-                                .bg(if active {
-                                    pal.surface_subtle
-                                } else {
-                                    Hsla::transparent_black()
-                                })
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .text_size(px(11.0))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_muted
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_schema_filter = Some(key.clone());
-                                    cx.notify();
-                                }))
-                                .child(label)
-                        })),
-                )
-            })
-            // 3. 极静分段标头（表数量 + 一键折叠 + 极简排序字标）
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(10.5))
-                    .text_color(pal.ink_faint)
-                    .child(
-                        div()
-                            .font_features(tabular_nums())
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("数据表 · {}", visible_len)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when(has_expanded, |d| {
-                                d.child(
-                                    div()
-                                        .id("sb-collapse-all")
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(pal.ink_primary))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.folio.expanded_tables.clear();
-                                            cx.notify();
-                                        }))
-                                        .child("收起列"),
-                                )
-                            })
-                            .when(total_tables >= 2, |d| {
-                                d.child(
-                                    div()
-                                        .id("sb-sort-cycle")
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(pal.ink_primary))
-                                        .text_color(if cur_sort != FolioSortMode::Default {
-                                            pal.accent
-                                        } else {
-                                            pal.ink_faint
-                                        })
-                                        .tooltip(|w, cx| {
-                                            Tooltip::new("切换排序：默认 → 名称 → 行数").build(w, cx)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.folio.sort_mode =
-                                                this.folio.sort_mode.cycle_next();
-                                            cx.notify();
-                                        }))
-                                        .child(cur_sort.label_cn()),
-                                )
-                            }),
-                    ),
-            )
-            // 4. 可滚动表与字段双层树（表名完整自然换行，点三角原地展开全量列）
-            .child(
-                div()
-                    .id("unified-sidebar-tree-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px(px(6.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.5))
-                    .when(cards.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .py(px(28.0))
-                                .px(px(12.0))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(ts.micro)
-                                .text_color(pal.ink_faint)
-                                .child("未找到匹配的数据表或字段"),
-                        )
-                    })
-                    .children(cards.into_iter().enumerate().map(|(idx, card)| {
-                        let is_active = focused == Some(&card.table_ref);
-                        let is_renaming =
-                            self.folio.renaming_table.as_ref() == Some(&card.table_ref);
-                        let col_match_name = first_matching_column_name(&card, &search_kw);
-                        let is_expanded = self.folio.expanded_tables.contains(&card.table_ref)
-                            || col_match_name.is_some();
-                        self.render_sidebar_table_node(
-                            idx,
-                            card,
-                            is_active,
-                            is_renaming,
-                            is_expanded,
-                            &search_kw,
-                            ws_entity.clone(),
-                            pal,
-                            ts,
-                            cx,
-                        )
-                    })),
-            )
-            // 5. 极静贴底快速导入/批量导出足栏
-            .child(
-                div()
-                    .h(px(36.0))
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .border_t_1()
-                    .border_color(pal.hairline)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("sb-footer-import")
-                            .cursor_pointer()
-                            .flex_1()
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.5))
-                            .text_size(px(11.0))
-                            .text_color(pal.ink_muted)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.pick_and_import_files(win, cx);
-                            }))
-                            .child(vec_icon(IconName::Plus, 11.5, pal.ink_muted))
-                            .child("导入表"),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(pal.hairline))
-                    .child(
-                        div()
-                            .id("sb-footer-export")
-                            .cursor_pointer()
-                            .flex_1()
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.5))
-                            .text_size(px(11.0))
-                            .text_color(pal.ink_muted)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.open_export_staging_stage(win, cx);
-                            }))
-                            .child(vec_icon(IconName::ArrowUpFromLine, 11.0, pal.ink_muted))
-                            .child("批量导出"),
-                    ),
-            )
-    }
+        let visible_cards: Arc<Vec<FolioTableCard>> = Arc::new(
+            self.snapshot
+                .folio_cards
+                .iter()
+                .filter(|c| match &self.selected_schema_filter {
+                    None => true,
+                    Some((cat, sc)) => &c.table_ref.catalog == cat && &c.table_ref.schema == sc,
+                })
+                .filter(|c| {
+                    search_kw.is_empty()
+                        || matches_pinyin_text(&c.table_ref.name, &search_kw)
+                        || matches_pinyin_text(&c.table_ref.schema, &search_kw)
+                        || c.provenance
+                            .as_deref()
+                            .is_some_and(|n| matches_pinyin_text(n, &search_kw))
+                })
+                .cloned()
+                .collect(),
+        );
 
-    /// 单个表节点（含完整换行表名、原地重命名态、悬停重命名笔图标与原地展开的字段列表）
-    #[allow(clippy::too_many_arguments)]
-    fn render_sidebar_table_node(
-        &self,
-        idx: usize,
-        card: FolioTableCard,
-        is_active: bool,
-        is_renaming: bool,
-        is_expanded: bool,
-        search_kw: &str,
-        ws_entity: Entity<Self>,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let tref = card.table_ref.clone();
-        let tref_open = tref.clone();
-        let tref_expand = tref.clone();
-        let tref_rename = tref.clone();
-        let tref_ctx = tref.clone();
-        let is_ext = tref.is_external;
-        let is_view = tref.is_view;
-        let tip = format_full_table_tooltip(&card);
-        let row_lbl = format_cn_table_rows(card.row_count, is_view);
-        let row_grp = SharedString::from(format!("sbt-{}", idx));
-        let row_grp_rn = row_grp.clone();
-        let cols_for_tree: Vec<SheetColumn> = if is_expanded {
-            if !search_kw.is_empty()
-                && !matches_pinyin_text(&card.table_ref.name, search_kw)
-                && !matches_pinyin_text(&card.table_ref.schema, search_kw)
-            {
-                card.columns
-                    .iter()
-                    .filter(|c| matches_pinyin_text(&c.name, search_kw))
-                    .cloned()
-                    .collect()
-            } else {
-                card.columns.clone()
-            }
+        let recent_cards: Vec<FolioTableCard> = if search_kw.is_empty() {
+            self.snapshot
+                .recent_tables
+                .iter()
+                .filter_map(|rt| {
+                    visible_cards
+                        .iter()
+                        .find(|c| &c.table_ref == rt)
+                        .cloned()
+                })
+                .take(6)
+                .collect()
         } else {
             Vec::new()
         };
 
+        let all_active = self.selected_schema_filter.is_none();
+        let schema_tabs: Vec<AnyElement> = if show_schema_tabs {
+            self.snapshot
+                .schemas
+                .iter()
+                .enumerate()
+                .map(|(idx, sc)| {
+                    let key = (sc.catalog.clone(), sc.name.clone());
+                    let active = self.selected_schema_filter.as_ref() == Some(&key);
+                    let is_ext = sc.is_external;
+                    let title = sc.display_name();
+                    let count = sc.table_count;
+                    div()
+                        .id(("schema-tab", idx))
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .when(active, |d| {
+                            d.bg(pal.accent_soft)
+                                .border_color(pal.accent_border)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                        })
+                        .when(!active, |d| {
+                            d.border_color(gpui_kit::transparent_black())
+                                .text_color(pal.ink_muted)
+                                .hover(|s| s.bg(pal.surface_subtle).text_color(pal.ink_primary))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(ts.caption)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_schema_filter = Some(key.clone());
+                            this.folio_list_scroll_handle
+                                .scroll_to_item(0, ScrollStrategy::Top);
+                            cx.notify();
+                        }))
+                        .when(is_ext, |d| {
+                            d.child(vec_icon(IconName::Link2, 12.0, pal.accent))
+                        })
+                        .child(
+                            div()
+                                .max_w(px(140.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .font_features(tabular_nums())
+                                .text_size(ts.micro)
+                                .text_color(if active { pal.accent } else { pal.ink_faint })
+                                .child(count.to_string()),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let section_title = match &self.selected_schema_filter {
+            None => "全部数据表".to_string(),
+            Some((_, sc)) if sc == "main" => "默认分区".to_string(),
+            Some((_, sc)) => sc.clone(),
+        };
+
+        // 响应式多列虚拟化：无论 10 张还是 1,000 张表，仅实例化视口内约 6~12 行，锁定 120 FPS 丝滑切换与滚动
+        let content_w = (f32::from(window.viewport_size().width) - 96.0).max(460.0);
+        let cols_per_row: usize = match view_mode {
+            FolioViewMode::CompactIndex => ((content_w + 10.0) / 248.0).floor().max(1.0) as usize,
+            FolioViewMode::SampleStrip => 1,
+            FolioViewMode::MatrixCard => ((content_w + 16.0) / 348.0).floor().max(1.0) as usize,
+        };
+        let row_h_px: f32 = match view_mode {
+            FolioViewMode::CompactIndex => 54.0,
+            FolioViewMode::SampleStrip => 154.0,
+            FolioViewMode::MatrixCard => 230.0,
+        };
+        let visible_len = visible_cards.len();
+        let data_rows = if visible_len == 0 {
+            0
+        } else {
+            visible_len.div_ceil(cols_per_row)
+        };
+        let trailing_spacers: usize = match view_mode {
+            FolioViewMode::CompactIndex => 3,
+            FolioViewMode::SampleStrip => 1,
+            FolioViewMode::MatrixCard => 1,
+        };
+        let total_vrows = data_rows + trailing_spacers;
+        let cards_for_vlist = visible_cards.clone();
+
         div()
-            .w_full()
+            .size_full()
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .child(if is_renaming {
+            // 留白背景：实体隔离的动态 ASCII 锦鲤池塘（独立 30 FPS 刷新，零外层重排）
+            .when(pond_on, |el| {
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
+                    pal.is_dark,
+                    0.28,
+                    cx,
+                ))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.should_render_pond() {
+                        let x = f32::from(ev.position.x);
+                        let y = (f32::from(ev.position.y) - 42.0).max(0.0);
+                        this.pond.lock().feed_at(x, y);
+                        cx.notify();
+                    }
+                }),
+            )
+            // 固定顶控轨：左侧分区过滤，右侧快搜 + 三态视图切换（始终触手可及）
+            .child(
                 div()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .child(self.render_inline_table_rename_editor("sb-rn", true, pal, ts, cx))
-                    .into_any_element()
-            } else {
-                div()
-                    .id(("sb-tbl-row", idx))
-                    .group(row_grp)
-                    .cursor_pointer()
-                    .relative()
                     .w_full()
-                    .pl(px(6.0))
-                    .pr(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(if is_active {
-                        pal.surface_subtle
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .hover(|s| s.bg(pal.surface_hover))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.open_table_from_folio(tref_open.clone(), win, cx);
-                    }))
-                    .context_menu(move |menu, win, cx| {
-                        Self::build_table_context_menu(
-                            menu,
-                            ws_entity.clone(),
-                            tref_ctx.clone(),
-                            is_ext,
-                            is_expanded,
-                            win,
-                            cx,
-                        )
-                    })
+                    .flex_shrink_0()
+                    .px(px(44.0))
+                    .pt(px(20.0))
+                    .pb(px(12.0))
                     .flex()
-                    .items_start()
-                    .gap(px(4.5))
-                    // 左侧 2px 精密焦点竖丝（Linear / Zed 风格）
-                    .when(is_active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(5.0))
-                                .bottom(px(5.0))
-                                .w(px(2.0))
-                                .rounded_full()
-                                .bg(pal.accent),
-                        )
-                    })
-                    // 字段树展开/折叠小三角（独立热区，点击不切换右侧当前表！）
+                    .flex_col()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .id(("sb-tbl-exp", idx))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .mt(px(1.5))
-                            .size(px(16.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(pal.border))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_table_columns_expanded(tref_expand.clone(), cx);
-                            }))
+                            .w_full()
+                            .pb(px(12.0))
+                            .border_b_1()
+                            .border_color(pal.hairline)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .tooltip(move |w, cx| {
-                                Tooltip::new(if is_expanded {
-                                    "收起字段列表"
-                                } else {
-                                    "展开查看该表全部字段"
-                                })
-                                .build(w, cx)
-                            })
-                            .child(vec_icon(
-                                if is_expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                11.0,
-                                pal.ink_faint,
-                            )),
+                            .justify_between()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("schema-tab-all")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .when(all_active, |d| {
+                                                d.bg(pal.accent_soft)
+                                                    .border_color(pal.accent_border)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.accent)
+                                            })
+                                            .when(!all_active, |d| {
+                                                d.border_color(gpui_kit::transparent_black())
+                                                    .text_color(pal.ink_muted)
+                                                    .hover(|s| {
+                                                        s.bg(pal.surface_subtle)
+                                                            .text_color(pal.ink_primary)
+                                                    })
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(ts.caption)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_schema_filter = None;
+                                                this.folio_list_scroll_handle
+                                                    .scroll_to_item(0, ScrollStrategy::Top);
+                                                cx.notify();
+                                            }))
+                                            .child("全部")
+                                            .child(
+                                                div()
+                                                    .font_features(tabular_nums())
+                                                    .text_size(ts.micro)
+                                                    .text_color(if all_active {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.ink_faint
+                                                    })
+                                                    .child(total_tables.to_string()),
+                                            ),
+                                    )
+                                    .children(schema_tabs),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .when(total_tables >= 4, |el| {
+                                        let match_hint = if search_kw.is_empty() {
+                                            None
+                                        } else {
+                                            Some(format!("{}/{}", visible_len, total_tables))
+                                        };
+                                        el.child(
+                                            div().w(px(238.0)).child(render_precision_search_box(
+                                                "folio-search",
+                                                &self.folio_search_input,
+                                                pal.accent,
+                                                match_hint,
+                                                pal,
+                                                ts,
+                                                cx,
+                                            )),
+                                        )
+                                    })
+                                    .child(self.render_view_mode_switcher(view_mode, pal, ts, cx)),
+                            ),
                     )
+                    // 影子草稿区待审核条（仅当 `__aurry_stage` 存在草稿表时呈现，平时零占空）
+                    .when_some(
+                        self.render_shadow_stage_review_bar("folio", pal, ts, cx),
+                        |el, bar| el.child(bar),
+                    )
+                    // 建筑感「最近打开」速览玻璃浮卡（清晰大字号表名 + 行列规模 + 预览字段，一目了然）
+                    .when(!recent_cards.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.5))
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(pal.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(ts.caption)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.ink_secondary)
+                                                .child("最近打开"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_stretch()
+                                        .gap(px(11.0))
+                                        .children(recent_cards.into_iter().take(4).enumerate().map(
+                                            |(idx, rc)| {
+                                                let tref = rc.table_ref.clone();
+                                                let schema_tag = if rc.table_ref.is_external {
+                                                    rc.table_ref.catalog.clone()
+                                                } else if rc.table_ref.schema == "main" {
+                                                    "默认分区".to_string()
+                                                } else {
+                                                    rc.table_ref.schema.clone()
+                                                };
+                                                let cols_preview: String = rc
+                                                    .preview_headers
+                                                    .iter()
+                                                    .take(3)
+                                                    .cloned()
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ");
+                                                let icon_tint = if rc.has_secret_columns {
+                                                    pal.amber_warn
+                                                } else if rc.table_ref.is_view {
+                                                    pal.pulse
+                                                } else {
+                                                    pal.accent
+                                                };
+                                                div()
+                                                    .id(("recent-card", idx))
+                                                    .cursor_pointer()
+                                                    .flex_1()
+                                                    .min_w(px(200.0))
+                                                    .max_w(px(340.0))
+                                                    .relative()
+                                                    .overflow_hidden()
+                                                    .px(px(14.0))
+                                                    .py(px(11.0))
+                                                    .rounded(px(12.0))
+                                                    .bg(pal.glass_panel)
+                                                    .border_1()
+                                                    .border_color(pal.glass_border)
+                                                    .shadow(pal.card_shadow())
+                                                    .hover(|s| {
+                                                        s.border_color(pal.accent_border)
+                                                            .bg(pal.surface_hover)
+                                                            .shadow(pal.card_hover_shadow())
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.5))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            this.open_table_from_folio(
+                                                                tref.clone(),
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    // 顶部细微光谱高光丝
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .h(px(1.5))
+                                                            .bg(icon_tint.opacity(0.45)),
+                                                    )
+                                                    // 首行：精工图标 + 醒目清晰表名 + 涉密微盾
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(8.5))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .size(px(24.0))
+                                                                            .rounded(px(6.5))
+                                                                            .bg(icon_tint
+                                                                                .opacity(0.14))
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                icon_tint
+                                                                                    .opacity(0.32),
+                                                                            )
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(vec_icon(
+                                                                                if rc.table_ref
+                                                                                    .is_view
+                                                                                {
+                                                                                    IconName::Eye
+                                                                                } else {
+                                                                                    IconName::Table2
+                                                                                },
+                                                                                13.0,
+                                                                                icon_tint,
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .text_ellipsis()
+                                                                            .text_size(ts.title_md)
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                pal.ink_primary,
+                                                                            )
+                                                                            .child(
+                                                                                rc.table_ref.name,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .when(rc.has_secret_columns, |d| {
+                                                                d.child(vec_icon(
+                                                                    IconName::Shield,
+                                                                    12.0,
+                                                                    pal.amber_warn,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    // 次行：行列规模 + 分区 + 关键字段速览
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .font_features(tabular_nums())
+                                                                    .text_size(ts.micro)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(pal.ink_secondary)
+                                                                    .child(format!(
+                                                                        "{} · {} 列",
+                                                                        format_cn_rows(
+                                                                            rc.row_count
+                                                                        ),
+                                                                        rc.column_count
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_ellipsis()
+                                                                    .text_right()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(pal.ink_faint)
+                                                                    .child(if cols_preview.is_empty()
+                                                                    {
+                                                                        schema_tag
+                                                                    } else {
+                                                                        cols_preview
+                                                                    }),
+                                                            ),
+                                                    )
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    // 主列表分栏眉
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .mt(px(2.5))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(ts.caption)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_secondary)
+                                    .child(section_title),
+                            )
+                            .child(
+                                div()
+                                    .font_features(tabular_nums())
+                                    .text_size(ts.micro)
+                                    .text_color(pal.ink_faint)
+                                    .child(if search_kw.is_empty() {
+                                        format!("{} 张", visible_len)
+                                    } else {
+                                        format!("匹配 {} / {} 张", visible_len, total_tables)
+                                    }),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(pal.hairline)),
+                    ),
+            )
+            // 虚拟化主体展厅区（120 FPS，支持百表/千表瞬切名录/样本/卡片）
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .px(px(44.0))
+                    .child(if visible_len == 0 {
+                        div()
+                            .w_full()
+                            .py(px(52.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(vec_icon(IconName::Search, 24.0, pal.ink_faint))
+                            .child(
+                                div()
+                                    .text_size(ts.body)
+                                    .text_color(pal.ink_muted)
+                                    .child("未找到符合筛选条件的数据表"),
+                            )
+                            .into_any_element()
+                    } else {
+                        uniform_list(
+                            "folio-virtual-catalog",
+                            total_vrows,
+                            cx.processor(move |this, range: Range<usize>, _win, cx| {
+                                let cards = cards_for_vlist.clone();
+                                range
+                                    .map(|row_idx| {
+                                        if row_idx >= data_rows {
+                                            return div()
+                                                .w_full()
+                                                .h(px(row_h_px))
+                                                .into_any_element();
+                                        }
+                                        let start = row_idx * cols_per_row;
+                                        match view_mode {
+                                            FolioViewMode::CompactIndex => {
+                                                let mut row_items: Vec<AnyElement> =
+                                                    Vec::with_capacity(cols_per_row);
+                                                for offset in 0..cols_per_row {
+                                                    let idx = start + offset;
+                                                    if let Some(card) = cards.get(idx) {
+                                                        row_items.push(
+                                                            this.render_table_compact_index(
+                                                                "cat",
+                                                                idx,
+                                                                card.clone(),
+                                                                pal,
+                                                                ts,
+                                                                cx,
+                                                            )
+                                                            .into_any_element(),
+                                                        );
+                                                    } else {
+                                                        row_items.push(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .into_any_element(),
+                                                        );
+                                                    }
+                                                }
+                                                div()
+                                                    .w_full()
+                                                    .h(px(row_h_px))
+                                                    .pb(px(10.0))
+                                                    .pr(px(12.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .children(row_items)
+                                                    .into_any_element()
+                                            }
+                                            FolioViewMode::SampleStrip => {
+                                                let card = cards[start].clone();
+                                                div()
+                                                    .w_full()
+                                                    .h(px(row_h_px))
+                                                    .pb(px(12.0))
+                                                    .pr(px(12.0))
+                                                    .child(this.render_table_sample_strip(
+                                                        "cat", start, card, pal, ts, cx,
+                                                    ))
+                                                    .into_any_element()
+                                            }
+                                            FolioViewMode::MatrixCard => {
+                                                let mut row_items: Vec<AnyElement> =
+                                                    Vec::with_capacity(cols_per_row);
+                                                for offset in 0..cols_per_row {
+                                                    let idx = start + offset;
+                                                    if let Some(card) = cards.get(idx) {
+                                                        row_items.push(
+                                                            this.render_table_matrix_card(
+                                                                "cat",
+                                                                idx,
+                                                                card.clone(),
+                                                                pal,
+                                                                ts,
+                                                                cx,
+                                                            )
+                                                            .into_any_element(),
+                                                        );
+                                                    } else {
+                                                        row_items.push(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .into_any_element(),
+                                                        );
+                                                    }
+                                                }
+                                                div()
+                                                    .w_full()
+                                                    .h(px(row_h_px))
+                                                    .pb(px(16.0))
+                                                    .pr(px(12.0))
+                                                    .flex()
+                                                    .items_stretch()
+                                                    .gap(px(16.0))
+                                                    .children(row_items)
+                                                    .into_any_element()
+                                            }
+                                        }
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&self.folio_list_scroll_handle)
+                        .size_full()
+                        .into_any_element()
+                    })
+                    .when(visible_len > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right(px(6.0))
+                                .bottom(px(12.0))
+                                .w(px(10.0))
+                                .child(
+                                    Scrollbar::vertical(&self.folio_list_scroll_handle)
+                                        .viewport_from_layout()
+                                        .mode(ScrollbarMode::Always)
+                                        .max_fps(120),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_view_mode_switcher(
+        &self,
+        current: FolioViewMode,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let modes = [
+            (FolioViewMode::CompactIndex, IconName::List, "名录"),
+            (FolioViewMode::SampleStrip, IconName::Rows3, "样本"),
+            (FolioViewMode::MatrixCard, IconName::LayoutGrid, "卡片"),
+        ];
+        div()
+            .p(px(2.5))
+            .rounded(px(8.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .children(modes.into_iter().enumerate().map(|(i, (mode, icon, label))| {
+                let active = current == mode;
+                div()
+                    .id(("folio-view-mode", i))
+                    .cursor_pointer()
+                    .px(px(9.5))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .when(active, |d| {
+                        d.bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent)
+                    })
+                    .when(!active, |d| {
+                        d.border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .text_color(pal.ink_muted)
+                            .hover(|s| s.bg(pal.surface_subtle).text_color(pal.ink_primary))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(ts.micro)
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        this.folio_list_scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.apply_action(
+                            WorkbenchAction::SetFolioViewMode(mode),
+                            "用户",
+                            win,
+                            cx,
+                        );
+                    }))
+                    .child(vec_icon(
+                        icon,
+                        12.0,
+                        if active { pal.accent } else { pal.ink_muted },
+                    ))
+                    .child(label)
+            }))
+    }
+
+    /// 形态一：极简高密度矩阵名录（单一表名）
+    fn render_table_compact_index(
+        &self,
+        ns: &'static str,
+        idx: usize,
+        card: FolioTableCard,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target_ref = card.table_ref.clone();
+        let ctx_ref = card.table_ref.clone();
+        let is_view = card.table_ref.is_view;
+        let is_ext = card.table_ref.is_external;
+        let view_entity = cx.entity();
+
+        let bar_color = if card.has_secret_columns {
+            pal.amber_warn
+        } else if is_view {
+            pal.pulse
+        } else {
+            pal.accent
+        };
+
+        div()
+            .id((SharedString::from(format!("tbl-idx-{}", ns)), idx))
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .h(px(44.0))
+            .rounded(px(9.5))
+            .bg(pal.glass_panel)
+            .border_1()
+            .border_color(pal.glass_border)
+            .hover(|s| {
+                s.border_color(pal.accent_border)
+                    .bg(pal.surface_hover)
+                    .shadow(pal.card_hover_shadow())
+            })
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_table_from_folio(target_ref.clone(), window, cx);
+            }))
+            .context_menu(move |menu, win, cx| {
+                Self::build_table_context_menu(
+                    menu,
+                    view_entity.clone(),
+                    ctx_ref.clone(),
+                    is_ext,
+                    win,
+                    cx,
+                )
+            })
+            .child(div().w(px(2.5)).h_full().bg(bar_color).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(11.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
                             .child(vec_icon(
                                 if is_view {
                                     IconName::Eye
                                 } else {
                                     IconName::Table2
                                 },
-                                12.0,
-                                if is_active {
-                                    pal.accent
-                                } else {
-                                    pal.ink_muted
-                                },
-                            )),
-                    )
-                    // 完整可换行表名 + 静默行列度量
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(12.5))
-                                    .line_height(relative(1.32))
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        pal.ink_primary
-                                    } else {
-                                        pal.ink_secondary
-                                    })
-                                    .child(card.table_ref.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .font_features(tabular_nums())
-                                    .text_size(px(10.0))
-                                    .text_color(pal.ink_faint)
-                                    .child(format!("{} · {}列", row_lbl, card.column_count))
-                                    .when(card.has_secret_columns, |d| {
-                                        d.child(
-                                            div()
-                                                .size(px(4.5))
-                                                .rounded_full()
-                                                .bg(pal.amber_warn),
-                                        )
-                                    }),
-                            ),
-                    )
-                    // 悬停才轻现的原地重命名笔图标
-                    .when(!is_ext, |d| {
-                        d.child(
-                            div()
-                                .id(("sb-tbl-rn-btn", idx))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .mt(px(1.0))
-                                .size(px(20.0))
-                                .rounded(px(4.5))
-                                .opacity(0.0)
-                                .group_hover(row_grp_rn, |s| s.opacity(1.0))
-                                .hover(|s| s.bg(pal.border))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_table_rename(tref_rename.clone(), win, cx);
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .tooltip(|w, cx| Tooltip::new("重命名表").build(w, cx))
-                                .child(vec_icon(IconName::FilePenLine, 11.0, pal.ink_muted)),
-                        )
-                    })
-                    .into_any_element()
-            })
-            // 原地展开的全量字段子列表（不切表即可浏览任意表字段、复制列名、切换涉密等级）
-            .when(is_expanded && !cols_for_tree.is_empty(), |node| {
-                let tref_col_base = card.table_ref.clone();
-                let search_hit_active = !search_kw.is_empty();
-                let kw_owned = search_kw.to_string();
-                node.child(
-                    div()
-                        .ml(px(15.0))
-                        .pl(px(9.0))
-                        .my(px(2.0))
-                        .border_l_1()
-                        .border_color(pal.hairline)
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .children(cols_for_tree.into_iter().enumerate().map(|(ci, col)| {
-                            let col_name_copy = col.name.clone();
-                            let col_name_sens = col.name.clone();
-                            let tbl_for_sens = tref_col_base.clone();
-                            let cur_sens = col.sensitivity;
-                            let type_tag = short_col_type_tag(&col);
-                            let full_type = col.data_type.clone();
-                            let is_hit = search_hit_active
-                                && matches_pinyin_text(&col.name, &kw_owned);
-                            let (sens_col, sens_tip) = match cur_sens {
-                                SensitivityLevel::Public => (pal.ink_faint.opacity(0.45), "公开列 · 点击切换密级"),
-                                SensitivityLevel::Sensitive => (pal.amber_warn, "敏感列 · 点击切换密级"),
-                                SensitivityLevel::Secret => (pal.cinnabar_danger, "涉密列（空气锁脱敏） · 点击切换密级"),
-                            };
-                            let uid = idx * 4096 + ci;
-                            div()
-                                .id(("sb-col-row", uid))
-                                .cursor_pointer()
-                                .h(px(24.0))
-                                .px(px(6.0))
-                                .rounded(px(4.5))
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .tooltip(move |w, cx| {
-                                    Tooltip::new(format!(
-                                        "{} ({})\n点击复制列名",
-                                        col_name_copy, full_type
-                                    ))
-                                    .build(w, cx)
-                                })
-                                .on_click(cx.listener({
-                                    let cp = col.name.clone();
-                                    move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            cp.clone(),
-                                        ));
-                                        this.show_ephemeral_toast(
-                                            format!("已复制列名「{}」", cp),
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id(("sb-col-sens", uid))
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .size(px(14.0))
-                                                .rounded(px(3.5))
-                                                .hover(|s| s.bg(pal.border))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .tooltip(move |w, cx| {
-                                                    Tooltip::new(sens_tip).build(w, cx)
-                                                })
-                                                .on_click(cx.listener(move |this, _, win, cx| {
-                                                    cx.stop_propagation();
-                                                    let next = next_sensitivity_cycle(cur_sens);
-                                                    this.apply_action(
-                                                        WorkbenchAction::SetColumnSensitivity {
-                                                            table: tbl_for_sens.clone(),
-                                                            column: col_name_sens.clone(),
-                                                            level: next,
-                                                        },
-                                                        "用户",
-                                                        win,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    div()
-                                                        .size(px(5.0))
-                                                        .rounded_full()
-                                                        .bg(sens_col),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(11.5))
-                                                .font_weight(if is_hit {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_hit {
-                                                    pal.accent
-                                                } else {
-                                                    pal.ink_secondary
-                                                })
-                                                .child(col.name),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(9.5))
-                                        .text_color(pal.ink_faint)
-                                        .child(type_tag),
-                                )
-                        })),
-                )
-            })
-    }
-
-    /// 右侧满幅瑞士极简表索引（仅在库内有表但当前尚未打开某张表时展示，零套盒、发丝线行）
-    pub(crate) fn render_folio_overview_pane(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (cards, _) = self.filtered_sorted_folio_cards(cx);
-        let total = cards.len();
-
-        div()
-            .size_full()
-            .bg(pal.canvas)
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .when_some(
-                self.render_shadow_stage_review_bar("folio", pal, ts, cx),
-                |el, bar| el.child(div().px(px(28.0)).pt(px(12.0)).child(bar)),
-            )
-            // 极静列头行
-            .child(
-                div()
-                    .w_full()
-                    .h(px(34.0))
-                    .flex_shrink_0()
-                    .px(px(28.0))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .flex()
-                    .items_center()
-                    .gap(px(16.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.ink_faint)
-                    .child(div().w(px(300.0)).flex_shrink_0().child(format!("数据表 ({})", total)))
-                    .child(div().flex_1().min_w_0().child("主要字段"))
-                    .child(div().w(px(96.0)).flex_shrink_0().text_right().child("规模")),
-            )
-            // 满幅发丝线表清单（零外框卡片）
-            .child(
-                div()
-                    .id("folio-overview-list-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .children(cards.into_iter().enumerate().map(|(i, card)| {
-                        let tref_open = card.table_ref.clone();
-                        let col_preview: String = card
-                            .columns
-                            .iter()
-                            .take(6)
-                            .map(|c| c.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let more = card.column_count.saturating_sub(6);
-                        let cols_summary = if more > 0 {
-                            format!("{} +{}", col_preview, more)
-                        } else {
-                            col_preview
-                        };
-                        let rows_lbl = format_cn_table_rows(card.row_count, card.table_ref.is_view);
-
-                        div()
-                            .id(("ov-row", i))
-                            .cursor_pointer()
-                            .w_full()
-                            .px(px(28.0))
-                            .py(px(11.0))
-                            .border_b_1()
-                            .border_color(pal.hairline)
-                            .hover(|s| s.bg(pal.surface_subtle))
-                            .on_click(cx.listener(move |this, _, win, cx| {
-                                this.open_table_from_folio(tref_open.clone(), win, cx);
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .w(px(300.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(vec_icon(
-                                        if card.table_ref.is_view {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::Table2
-                                        },
-                                        13.0,
-                                        pal.ink_muted,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(ts.body)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.ink_primary)
-                                            .child(card.table_ref.name.clone()),
-                                    ),
-                            )
+                                13.0,
+                                if is_view { pal.pulse } else { pal.ink_muted },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1108,240 +1089,653 @@ impl AurryWorkspace {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_muted)
-                                    .child(cols_summary),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_features(tabular_nums())
-                                    .text_size(ts.micro)
-                                    .text_color(pal.ink_faint)
-                                    .child(format!("{} · {}列", rows_lbl, card.column_count)),
-                            )
-                    })),
+                                    .text_size(ts.body)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.ink_primary)
+                                    .child(card.table_ref.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_features(tabular_nums())
+                            .text_size(ts.micro)
+                            .text_color(pal.ink_faint)
+                            .child(format_cn_table_rows(card.row_count, card.table_ref.is_view)),
+                    ),
             )
     }
 
-    /// 零表空工作区极简入场画布（Linear / Zed 克制美学：零光晕、零噪音背景、一眼即达）
-    pub(crate) fn render_folio_stage(
-        &mut self,
+    /// 形态二：表名 + 表头 + 3 行真实示例数据（全中文标注）
+    fn render_table_sample_strip(
+        &self,
+        ns: &'static str,
+        idx: usize,
+        card: FolioTableCard,
         pal: InkPalette,
         ts: TypeScale,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let recent_dbs: Vec<PathBuf> = self
-            .snapshot
-            .recent_user_dbs
-            .iter()
-            .map(|r| r.path.clone())
-            .filter(|p| p.exists())
-            .take(3)
-            .collect();
+        let target_ref = card.table_ref.clone();
+        let ctx_ref = card.table_ref.clone();
+        let delete_ref = card.table_ref.clone();
+        let is_view = card.table_ref.is_view;
+        let is_ext = card.table_ref.is_external;
+        let view_entity = cx.entity();
+
+        let shown_cols = card.preview_headers.len().min(6);
+        let extra_cols = card.column_count.saturating_sub(shown_cols);
+        let schema_tag = if is_ext {
+            Some(card.table_ref.catalog.clone())
+        } else if card.table_ref.schema != "main" {
+            Some(card.table_ref.schema.clone())
+        } else {
+            None
+        };
 
         div()
-            .size_full()
-            .bg(pal.canvas)
+            .id((SharedString::from(format!("tbl-strip-{}", ns)), idx))
+            .cursor_pointer()
+            .w_full()
+            .h(px(142.0))
+            .rounded(px(11.0))
+            .bg(pal.surface)
+            .shadow(pal.card_shadow())
+            .border_1()
+            .border_color(pal.border)
+            .hover(|s| {
+                s.border_color(pal.accent_border)
+                    .shadow(pal.card_hover_shadow())
+            })
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(32.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_table_from_folio(target_ref.clone(), window, cx);
+            }))
+            .context_menu(move |menu, win, cx| {
+                Self::build_table_context_menu(
+                    menu,
+                    view_entity.clone(),
+                    ctx_ref.clone(),
+                    is_ext,
+                    win,
+                    cx,
+                )
+            })
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(480.0))
+                    .w(px(228.0))
+                    .flex_shrink_0()
+                    .p(px(14.0))
+                    .bg(pal.surface_elevated)
+                    .border_r_1()
+                    .border_color(pal.border)
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(24.0))
+                    .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .gap(px(10.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .size(px(44.0))
-                                    .rounded(px(12.0))
-                                    .bg(pal.surface)
-                                    .border_1()
-                                    .border_color(pal.border)
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(vec_icon(IconName::Orbit, 20.0, pal.ink_primary)),
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.5))
+                                            .child(vec_icon(
+                                                if is_view {
+                                                    IconName::Eye
+                                                } else {
+                                                    IconName::Table2
+                                                },
+                                                14.0,
+                                                if is_view { pal.pulse } else { pal.accent },
+                                            ))
+                                            .when_some(schema_tag, |d, sc| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.5))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.surface_subtle)
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.ink_muted)
+                                                        .child(sc),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .when(card.has_secret_columns, |d| {
+                                                d.child(vec_icon(
+                                                    IconName::LockKeyhole,
+                                                    11.5,
+                                                    pal.amber_warn,
+                                                ))
+                                            })
+                                            .when(!is_ext, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id((
+                                                            SharedString::from(format!(
+                                                                "strip-del-{}",
+                                                                ns
+                                                            )),
+                                                            idx,
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .p(px(3.0))
+                                                        .rounded(px(4.5))
+                                                        .hover(|s| {
+                                                            s.bg(pal.cinnabar_soft)
+                                                                .text_color(pal.cinnabar_danger)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, win, cx| {
+                                                                cx.stop_propagation();
+                                                                this.apply_action(
+                                                                    WorkbenchAction::SoftDeleteTable {
+                                                                        table: delete_ref.clone(),
+                                                                    },
+                                                                    "用户",
+                                                                    win,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(vec_icon(
+                                                            IconName::Trash,
+                                                            11.5,
+                                                            pal.ink_faint,
+                                                        )),
+                                                )
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(22.0))
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(ts.title_md)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink_primary)
-                                    .child("导入数据，即刻开始分析"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_muted)
-                                    .child("支持拖入 Excel、WPS、CSV、Parquet、JSON、ZIP 或 DuckDB 文件"),
+                                    .child(card.table_ref.name.clone()),
                             ),
                     )
-                    // 主操作组（唯一实色主按钮 + 两个克制发丝线次按钮）
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
+                            .font_features(tabular_nums())
+                            .text_size(ts.micro)
+                            .text_color(pal.ink_muted)
+                            .child(format!(
+                                "{} · {} 列",
+                                format_cn_table_rows(card.row_count, is_view),
+                                card.column_count
+                            ))
+                            .when(extra_cols > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(pal.accent)
+                                        .child(format!("余 {} 列", extra_cols)),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .w_full()
+                            .bg(pal.surface_subtle)
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .children((0..shown_cols).map(|c_i| {
+                                let hdr = card
+                                    .preview_headers
+                                    .get(c_i)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let ty = card
+                                    .preview_types
+                                    .get(c_i)
+                                    .cloned()
+                                    .unwrap_or_else(|| "文本".into());
+                                let is_num = card.preview_numeric.get(c_i).copied().unwrap_or(false);
+                                let is_sec = card.preview_secret.get(c_i).copied().unwrap_or(false);
+
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(10.0))
+                                    .when(c_i + 1 < shown_cols, |d| {
+                                        d.border_r_1().border_color(pal.hairline)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_sec {
+                                                pal.amber_warn
+                                            } else {
+                                                pal.ink_primary
+                                            })
+                                            .child(hdr),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(9.5))
+                                            .text_color(if is_num {
+                                                pal.accent
+                                            } else {
+                                                pal.ink_faint
+                                            })
+                                            .child(ty),
+                                    )
+                            })),
+                    )
+                    .children((0..3usize).map(|r_i| {
+                        let row_opt = card.preview_rows.get(r_i);
+                        div()
+                            .h(px(28.0))
+                            .w_full()
+                            .when(r_i < 2, |d| d.border_b_1().border_color(pal.hairline))
+                            .bg(if r_i % 2 == 1 {
+                                pal.grid().zebra
+                            } else {
+                                pal.surface
+                            })
+                            .flex()
+                            .items_center()
+                            .children((0..shown_cols).map(|c_i| {
+                                let cell = row_opt
+                                    .and_then(|r| r.get(c_i))
+                                    .cloned()
+                                    .unwrap_or_else(|| "—".into());
+                                let is_num = card.preview_numeric.get(c_i).copied().unwrap_or(false);
+                                let is_sec = card.preview_secret.get(c_i).copied().unwrap_or(false);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(10.0))
+                                    .when(c_i + 1 < shown_cols, |d| {
+                                        d.border_r_1().border_color(pal.hairline)
+                                    })
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .when(is_num, |d| {
+                                        d.justify_end().font_features(tabular_nums())
+                                    })
+                                    .child(if is_sec && cell != "—" {
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(pal.amber_soft)
+                                            .text_size(ts.micro)
+                                            .text_color(pal.amber_warn)
+                                            .child(cell)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .overflow_hidden()
+                                            .text_size(ts.micro)
+                                            .text_color(if row_opt.is_some() {
+                                                pal.ink_secondary
+                                            } else {
+                                                pal.ink_faint
+                                            })
+                                            .child(cell)
+                                            .into_any_element()
+                                    })
+                            }))
+                    })),
+            )
+    }
+
+    /// 形态三：升级版建筑感矩阵卡片（全中文标注）
+    fn render_table_matrix_card(
+        &self,
+        ns: &'static str,
+        idx: usize,
+        card: FolioTableCard,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target_ref = card.table_ref.clone();
+        let delete_ref = card.table_ref.clone();
+        let ctx_ref = card.table_ref.clone();
+        let is_view = card.table_ref.is_view;
+        let is_ext = card.table_ref.is_external;
+        let view_entity = cx.entity();
+
+        let card_cols = card.preview_headers.len().min(3);
+        let total_c = (card.numeric_col_count + card.temporal_col_count + card.text_col_count).max(1);
+        let num_ratio = (card.numeric_col_count as f32) / (total_c as f32);
+        let temp_ratio = (card.temporal_col_count as f32) / (total_c as f32);
+        let text_ratio = (card.text_col_count as f32) / (total_c as f32);
+
+        let schema_note = if is_ext {
+            card.table_ref.catalog.clone()
+        } else if card.table_ref.schema == "main" {
+            String::new()
+        } else {
+            card.table_ref.schema.clone()
+        };
+
+        div()
+            .id((SharedString::from(format!("tbl-card-{}", ns)), idx))
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .h(px(214.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .shadow(pal.card_shadow())
+            .border_1()
+            .border_color(pal.border)
+            .hover(|s| {
+                s.border_color(pal.accent_border)
+                    .shadow(pal.card_hover_shadow())
+            })
+            .overflow_hidden()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_table_from_folio(target_ref.clone(), window, cx);
+            }))
+            .context_menu(move |menu, win, cx| {
+                Self::build_table_context_menu(
+                    menu,
+                    view_entity.clone(),
+                    ctx_ref.clone(),
+                    is_ext,
+                    win,
+                    cx,
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(pal.specular_top))
+            .child(
+                div()
+                    .h(px(118.0))
+                    .w_full()
+                    .bg(pal.surface_subtle)
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .w_full()
+                            .border_b_1()
+                            .border_color(pal.hairline)
+                            .flex()
+                            .items_center()
+                            .children((0..card_cols).map(|c_i| {
+                                let h = card.preview_headers[c_i].clone();
+                                let is_num = card.preview_numeric.get(c_i).copied().unwrap_or(false);
+                                let is_sec = card.preview_secret.get(c_i).copied().unwrap_or(false);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(9.0))
+                                    .when(c_i + 1 < card_cols, |d| {
+                                        d.border_r_1().border_color(pal.hairline)
+                                    })
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .when(is_num, |d| d.justify_end())
+                                    .text_size(ts.micro)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_sec {
+                                        pal.amber_warn
+                                    } else {
+                                        pal.ink_secondary
+                                    })
+                                    .child(h)
+                            })),
+                    )
+                    .children((0..3usize).map(|r_i| {
+                        let row_opt = card.preview_rows.get(r_i);
+                        div()
+                            .h(px(29.0))
+                            .w_full()
+                            .when(r_i < 2, |d| d.border_b_1().border_color(pal.hairline))
+                            .bg(if r_i % 2 == 0 {
+                                pal.surface
+                            } else {
+                                pal.surface_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .children((0..card_cols).map(|c_i| {
+                                let cell = row_opt
+                                    .and_then(|r| r.get(c_i))
+                                    .cloned()
+                                    .unwrap_or_else(|| "—".into());
+                                let is_num = card.preview_numeric.get(c_i).copied().unwrap_or(false);
+                                let is_sec = card.preview_secret.get(c_i).copied().unwrap_or(false);
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(9.0))
+                                    .when(c_i + 1 < card_cols, |d| {
+                                        d.border_r_1().border_color(pal.hairline)
+                                    })
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .when(is_num, |d| {
+                                        d.justify_end().font_features(tabular_nums())
+                                    })
+                                    .child(if is_sec && cell != "—" {
+                                        div()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(pal.amber_soft)
+                                            .text_size(ts.micro)
+                                            .text_color(pal.amber_warn)
+                                            .child(cell)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .overflow_hidden()
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_secondary)
+                                            .child(cell)
+                                            .into_any_element()
+                                    })
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.5))
+                    .flex()
+                    .when(num_ratio > 0.0, |d| {
+                        d.child(div().h_full().w(relative(num_ratio)).bg(pal.accent))
+                    })
+                    .when(temp_ratio > 0.0, |d| {
+                        d.child(div().h_full().w(relative(temp_ratio)).bg(pal.pulse))
+                    })
+                    .when(text_ratio > 0.0, |d| {
+                        d.child(div().h_full().w(relative(text_ratio)).bg(pal.ink_faint))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .id("empty-import-primary")
-                                    .cursor_pointer()
-                                    .h(px(34.0))
-                                    .px(px(16.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.accent)
-                                    .hover(|s| s.opacity(0.92))
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.5))
-                                    .text_size(ts.caption)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent_fg)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.pick_and_import_files(win, cx);
-                                    }))
-                                    .child(vec_icon(IconName::ArrowDownToLine, 13.0, pal.accent_fg))
-                                    .child("导入文件或文件夹"),
+                                    .gap(px(7.0))
+                                    .child(vec_icon(
+                                        if is_view {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::Table2
+                                        },
+                                        14.0,
+                                        if is_view { pal.pulse } else { pal.accent },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(ts.title_md)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(card.table_ref.name.clone()),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id("empty-paste-btn")
-                                    .cursor_pointer()
-                                    .h(px(34.0))
-                                    .px(px(13.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .hover(|s| s.bg(pal.surface_hover))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.5))
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.import_from_clipboard(win, cx);
-                                    }))
-                                    .child(vec_icon(IconName::Clipboard, 12.5, pal.ink_muted))
-                                    .child("剪贴板粘贴"),
-                            )
-                            .child(
-                                div()
-                                    .id("empty-demo-btn")
-                                    .cursor_pointer()
-                                    .h(px(34.0))
-                                    .px(px(13.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.5))
-                                    .text_size(ts.caption)
-                                    .text_color(pal.ink_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.apply_action(
-                                            WorkbenchAction::SeedSampleAuditWorkspace,
-                                            "用户",
-                                            win,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(vec_icon(IconName::Sparkles, 12.5, pal.ink_muted))
-                                    .child("示例数据"),
-                            ),
-                    )
-                    // 最近打开的本地数据库（若有）
-                    .when(!recent_dbs.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .pt(px(8.0))
-                                .border_t_1()
-                                .border_color(pal.hairline)
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .text_size(px(10.5))
-                                        .text_color(pal.ink_faint)
-                                        .child("最近打开的数据库"),
-                                )
-                                .children(recent_dbs.into_iter().enumerate().map(|(i, path)| {
-                                    let name = path
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("数据库")
-                                        .to_string();
-                                    let p_open = path.clone();
-                                    div()
-                                        .id(("empty-recent-db", i))
-                                        .cursor_pointer()
-                                        .h(px(32.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .hover(|s| s.bg(pal.surface_subtle))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(10.0))
-                                        .on_click(cx.listener(move |this, _, win, cx| {
-                                            this.apply_action(
-                                                WorkbenchAction::OpenUserDatabase {
-                                                    path: p_open.clone(),
-                                                    create: false,
-                                                },
-                                                "用户",
-                                                win,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(
+                                    .gap(px(5.0))
+                                    .when(card.has_secret_columns, |d| {
+                                        d.child(
                                             div()
+                                                .px(px(5.5))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .bg(pal.amber_soft)
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(7.0))
-                                                .text_size(ts.caption)
-                                                .text_color(pal.ink_primary)
+                                                .gap(px(3.0))
+                                                .text_size(px(10.0))
+                                                .text_color(pal.amber_warn)
                                                 .child(vec_icon(
-                                                    IconName::Database,
-                                                    12.5,
-                                                    pal.ink_muted,
+                                                    IconName::LockKeyhole,
+                                                    9.5,
+                                                    pal.amber_warn,
                                                 ))
-                                                .child(name),
+                                                .child("涉密"),
                                         )
-                                        .child(vec_icon(
-                                            IconName::ChevronRight,
-                                            11.5,
-                                            pal.ink_faint,
-                                        ))
-                                })),
-                        )
-                    })
+                                    })
+                                    .when(!is_ext, |d| {
+                                        d.child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!("card-del-{}", ns)),
+                                                    idx,
+                                                ))
+                                                .cursor_pointer()
+                                                .p(px(3.5))
+                                                .rounded(px(5.0))
+                                                .hover(|s| {
+                                                    s.bg(pal.cinnabar_soft)
+                                                        .text_color(pal.cinnabar_danger)
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, win, cx| {
+                                                    cx.stop_propagation();
+                                                    this.apply_action(
+                                                        WorkbenchAction::SoftDeleteTable {
+                                                            table: delete_ref.clone(),
+                                                        },
+                                                        "用户",
+                                                        win,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(vec_icon(
+                                                    IconName::Trash,
+                                                    12.0,
+                                                    pal.ink_faint,
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(pal.ink_faint)
-                            .child("纯本地 DuckDB 计算 · 空气锁保护敏感字段"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .font_features(tabular_nums())
+                            .text_size(ts.micro)
+                            .text_color(pal.ink_muted)
+                            .child(format!(
+                                "{} · {} 列",
+                                format_cn_table_rows(card.row_count, is_view),
+                                card.column_count
+                            ))
+                            .when(!schema_note.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .overflow_hidden()
+                                        .text_color(pal.ink_faint)
+                                        .child(schema_note),
+                                )
+                            }),
                     ),
             )
     }
@@ -1364,31 +1758,28 @@ impl AurryWorkspace {
         );
     }
 
-    fn build_table_context_menu(
+    pub(crate) fn build_table_context_menu(
         menu: gpui_kit::component::menu::PopupMenu,
         view_entity: Entity<Self>,
-        ctx_ref: TableRef,
+        ctx_ref: aurry_proto::TableRef,
         is_ext: bool,
-        is_expanded: bool,
         _win: &mut Window,
         _cx: &mut App,
     ) -> gpui_kit::component::menu::PopupMenu {
         let v1 = view_entity.clone();
         let r1 = ctx_ref.clone();
-        let v_exp_cols = view_entity.clone();
-        let r_exp_cols = ctx_ref.clone();
-        let v_rn = view_entity.clone();
-        let r_rn = ctx_ref.clone();
-        let v_cp = view_entity.clone();
-        let r_cp = ctx_ref.clone();
-        let v_sql = view_entity.clone();
-        let r_sql = ctx_ref.clone();
-        let v_exp = view_entity.clone();
-        let r_exp = ctx_ref.clone();
-        let v_del = view_entity;
-        let r_del = ctx_ref;
+        let v2 = view_entity.clone();
+        let r2 = ctx_ref.clone();
+        let v3 = view_entity.clone();
+        let r3 = ctx_ref.clone();
+        let v_exp_xlsx = view_entity.clone();
+        let r_exp_xlsx = ctx_ref.clone();
+        let v_exp_csv = view_entity.clone();
+        let r_exp_csv = ctx_ref.clone();
+        let v4 = view_entity.clone();
+        let r4 = ctx_ref.clone();
 
-        let mut m = menu
+        let m = menu
             .item(
                 PopupMenuItem::new("打开数据表")
                     .icon(IconName::Table2)
@@ -1400,69 +1791,47 @@ impl AurryWorkspace {
                     }),
             )
             .item(
-                PopupMenuItem::new(if is_expanded { "收起字段列表" } else { "展开字段列表" })
-                    .icon(IconName::Columns3)
-                    .on_click(move |_, _, cx| {
-                        let tbl = r_exp_cols.clone();
-                        v_exp_cols.update(cx, |this, cx| {
-                            this.toggle_table_columns_expanded(tbl, cx);
-                        });
-                    }),
-            );
-
-        if !is_ext {
-            m = m.item(
-                PopupMenuItem::new("重命名表")
-                    .icon(IconName::FilePenLine)
+                PopupMenuItem::new("打开并展开 SQL 编辑器")
+                    .icon(IconName::CodeXml)
                     .on_click(move |_, win, cx| {
-                        let tbl = r_rn.clone();
-                        v_rn.update(cx, |this, cx| {
-                            this.begin_table_rename(tbl, win, cx);
+                        let tbl = r2.clone();
+                        v2.update(cx, |this, cx| {
+                            this.sheet.sql_pane_open = true;
+                            this.open_table_from_folio(tbl, win, cx);
                         });
                     }),
-            );
-        }
-
-        m = m
+            )
             .item(
-                PopupMenuItem::new("复制完整表名")
+                PopupMenuItem::new("复制表名")
                     .icon(IconName::Copy)
                     .on_click(move |_, _, cx| {
-                        let name = r_cp.name.clone();
+                        let name = r3.name.clone();
                         cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                        v_cp.update(cx, |this, cx| {
+                        v3.update(cx, |this, cx| {
                             this.show_ephemeral_toast(format!("已复制表名「{}」", name), cx);
                         });
                     }),
             )
+            .separator()
             .item(
-                PopupMenuItem::new("用 SQL 查询此表")
-                    .icon(IconName::CodeXml)
+                PopupMenuItem::new("导出为 Excel (.xlsx)")
+                    .icon(IconName::FileSpreadsheet)
                     .on_click(move |_, win, cx| {
-                        let tbl = r_sql.clone();
-                        let sql = format!("SELECT *\nFROM {}\nLIMIT 200;", tbl.qualified_sql());
-                        v_sql.update(cx, |this, cx| {
-                            this.open_table_from_folio(tbl, win, cx);
-                            this.sheet.sql_pane_open = true;
-                            this.sheet.code_chamber_mode = CodeChamberMode::Sql;
-                            this.sheet.sql_editor.update(cx, |ed, cx| {
-                                ed.set_value(sql.clone(), win, cx);
-                                ed.focus(win, cx);
-                            });
-                            cx.notify();
+                        let sql = format!("SELECT * FROM {}", r_exp_xlsx.qualified_sql());
+                        let stem = r_exp_xlsx.name.clone();
+                        v_exp_xlsx.update(cx, |this, cx| {
+                            this.pick_and_export_query(sql, stem, ExportFormat::Xlsx, false, win, cx);
                         });
                     }),
             )
             .item(
-                PopupMenuItem::new("导出此表…")
-                    .icon(IconName::ArrowUpFromLine)
+                PopupMenuItem::new("导出为 CSV (.csv)")
+                    .icon(IconName::FileText)
                     .on_click(move |_, win, cx| {
-                        let tbl = r_exp.clone();
-                        v_exp.update(cx, |this, cx| {
-                            this.io.folio_export_selected.clear();
-                            this.io.folio_export_selected.insert(tbl.clone());
-                            this.io.export_inspected_table = Some(tbl);
-                            this.open_export_staging_stage(win, cx);
+                        let sql = format!("SELECT * FROM {}", r_exp_csv.qualified_sql());
+                        let stem = r_exp_csv.name.clone();
+                        v_exp_csv.update(cx, |this, cx| {
+                            this.pick_and_export_query(sql, stem, ExportFormat::Csv, false, win, cx);
                         });
                     }),
             );
@@ -1473,8 +1842,8 @@ impl AurryWorkspace {
                     .icon(IconName::Trash)
                     .danger()
                     .on_click(move |_, win, cx| {
-                        let tbl = r_del.clone();
-                        v_del.update(cx, |this, cx| {
+                        let tbl = r4.clone();
+                        v4.update(cx, |this, cx| {
                             this.apply_action(
                                 WorkbenchAction::SoftDeleteTable { table: tbl },
                                 "用户",
@@ -1488,4 +1857,416 @@ impl AurryWorkspace {
             m
         }
     }
+
+    /// 鲜活克制的首页入场画布：去掉 AURRY 4.0 标牌，浮现随时间流转的中文问候 + 动态 ASCII 锦鲤池塘（轻点水面可投喂）
+    fn render_empty_entry_canvas(
+        &mut self,
+        pal: InkPalette,
+        ts: TypeScale,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let recents = self.snapshot.recent_user_dbs.clone();
+        let pond_on = self.snapshot.settings.ambient_pond_enabled;
+        let greeting = greeting_for_now();
+        let date_label = cn_date_weekday_label();
+        let ret_len = px(20.0);
+
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            // 全屏活水动态 ASCII 锦鲤池塘背景（独立实体零外层重绘）
+            .when(pond_on, |el| {
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
+                    pal.is_dark,
+                    0.56,
+                    cx,
+                ))
+            })
+            // 点击空白水面泛起波纹并撒下饵料颗粒
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.snapshot.settings.ambient_pond_enabled {
+                        let x = f32::from(ev.position.x);
+                        let y = (f32::from(ev.position.y) - 42.0).max(0.0);
+                        this.pond.lock().feed_at(x, y);
+                        cx.notify();
+                    }
+                }),
+            )
+            // 四角极细建筑取景角标
+            .child(
+                div()
+                    .absolute()
+                    .top(px(26.0))
+                    .left(px(30.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(26.0))
+                    .right(px(30.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(92.0))
+                    .left(px(30.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_b_1()
+                    .border_l_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(92.0))
+                    .right(px(30.0))
+                    .w(ret_len)
+                    .h(ret_len)
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(pal.border_strong),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .pb(px(96.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(700.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(26.0))
+                            // 时段问候语（随早/午/晚动态变化，让软件鲜活有温度）
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(ts.caption)
+                                            .text_color(pal.ink_muted)
+                                            .child(date_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(36.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(greeting),
+                                    ),
+                            )
+                            // 四枚克制大气的全中文入口卡（含纯 Rust 离线表格导入）
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(self.render_entry_command_btn(
+                                        "entry-import-files",
+                                        IconName::ArrowDownToLine,
+                                        "导入表格",
+                                        "Excel / WPS .et / CSV",
+                                        true,
+                                        pal,
+                                        ts,
+                                        cx,
+                                        |this, win, cx| this.pick_and_import_files(win, cx),
+                                    ))
+                                    .child(self.render_entry_command_btn(
+                                        "entry-open-db",
+                                        IconName::FolderOpen,
+                                        "打开数据库",
+                                        "选择本地 .duckdb",
+                                        false,
+                                        pal,
+                                        ts,
+                                        cx,
+                                        |this, win, cx| this.pick_and_open_user_db(false, win, cx),
+                                    ))
+                                    .child(self.render_entry_command_btn(
+                                        "entry-new-db",
+                                        IconName::DatabasePlus,
+                                        "新建数据库",
+                                        "创建持久工作库",
+                                        false,
+                                        pal,
+                                        ts,
+                                        cx,
+                                        |this, win, cx| this.pick_and_open_user_db(true, win, cx),
+                                    ))
+                                    .child(self.render_entry_command_btn(
+                                        "entry-demo-data",
+                                        IconName::Sparkles,
+                                        "示例数据",
+                                        "3 张表 · 1.28 万行",
+                                        false,
+                                        pal,
+                                        ts,
+                                        cx,
+                                        |this, win, cx| {
+                                            this.apply_action(
+                                                WorkbenchAction::SeedSampleAuditWorkspace,
+                                                "用户",
+                                                win,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_faint)
+                                            .child("拖入 Excel / CSV / Parquet / JSON / ZIP 或 .duckdb 至此即可直接展开"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("entry-paste-table")
+                                            .cursor_pointer()
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(pal.surface_subtle)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .hover(|s| {
+                                                s.border_color(pal.accent_border)
+                                                    .text_color(pal.accent)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.5))
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_secondary)
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.import_from_clipboard(win, cx);
+                                            }))
+                                            .child(vec_icon(
+                                                IconName::ClipboardPaste,
+                                                11.0,
+                                                pal.accent,
+                                            ))
+                                            .child("粘贴剪贴板建表"),
+                                    ),
+                            )
+                            // 最近打开的用户库速达轨
+                            .when(!recents.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .pt(px(6.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(div().flex_1().h(px(1.0)).bg(pal.hairline))
+                                                .child(
+                                                    div()
+                                                        .text_size(ts.micro)
+                                                        .text_color(pal.ink_faint)
+                                                        .child("最近打开的数据库"),
+                                                )
+                                                .child(div().flex_1().h(px(1.0)).bg(pal.hairline)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .justify_center()
+                                                .gap(px(8.0))
+                                                .children(recents.into_iter().enumerate().map(
+                                                    |(i, item)| {
+                                                        let p: PathBuf = item.path.clone();
+                                                        let warm_ts =
+                                                            format_warm_time(item.last_opened_ts);
+                                                        div()
+                                                            .id(("recent-db-bookmark", i))
+                                                            .cursor_pointer()
+                                                            .px(px(12.0))
+                                                            .py(px(7.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(pal.glass_hud)
+                                                            .border_1()
+                                                            .border_color(pal.border)
+                                                            .hover(|s| {
+                                                                s.border_color(pal.accent_border)
+                                                                    .bg(pal.surface_hover)
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.apply_action(
+                                                                        WorkbenchAction::OpenUserDatabase {
+                                                                            path: p.clone(),
+                                                                            create: false,
+                                                                        },
+                                                                        "用户",
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(vec_icon(
+                                                                IconName::Database,
+                                                                12.5,
+                                                                pal.jade_ok,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(ts.caption)
+                                                                    .text_color(pal.ink_primary)
+                                                                    .child(item.name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(ts.micro)
+                                                                    .text_color(pal.ink_faint)
+                                                                    .child(warm_ts),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_entry_command_btn(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        title: &'static str,
+        subtitle: &'static str,
+        accented: bool,
+        pal: InkPalette,
+        ts: TypeScale,
+        cx: &mut Context<Self>,
+        on_tap: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex_1()
+            .px(px(16.0))
+            .py(px(14.0))
+            .rounded(px(11.0))
+            .bg(if accented {
+                pal.accent_soft
+            } else {
+                pal.glass_hud
+            })
+            .shadow(pal.card_shadow())
+            .border_1()
+            .border_color(if accented {
+                pal.accent_border
+            } else {
+                pal.border
+            })
+            .hover(|s| {
+                s.border_color(pal.accent)
+                    .shadow(pal.card_hover_shadow())
+                    .bg(if accented {
+                        pal.accent_soft
+                    } else {
+                        pal.surface_hover
+                    })
+            })
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .on_click(cx.listener(move |this, _, win, cx| on_tap(this, win, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(vec_icon(
+                        icon,
+                        16.5,
+                        if accented {
+                            pal.accent
+                        } else {
+                            pal.ink_secondary
+                        },
+                    ))
+                    .child(vec_icon(
+                        IconName::ArrowUpRight,
+                        13.0,
+                        if accented { pal.accent } else { pal.ink_faint },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(
+                        div()
+                            .text_size(ts.body)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if accented {
+                                pal.accent
+                            } else {
+                                pal.ink_primary
+                            })
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(ts.micro)
+                            .text_color(pal.ink_muted)
+                            .child(subtitle),
+                    ),
+            )
+    }
+
 }

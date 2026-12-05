@@ -378,7 +378,6 @@ impl AurryWorkspace {
                     csv_utf8_bom: true,
                     mask_secret_columns,
                     sheet_name: Some(default_stem.clone()),
-                    ..ExportOptions::default()
                 };
                 let path_clone = target_path.clone();
                 let res = cx
@@ -476,20 +475,13 @@ impl AurryWorkspace {
                     );
                 });
                 let path_clone = target_path.clone();
-                let base_opts = ExportOptions {
-                    format: ExportFormat::Xlsx,
-                    mask_secret_columns,
-                    ..Default::default()
-                };
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let empty_plans = std::collections::HashMap::new();
                         kernel.export_tables_workbook_independent(
                             &tables,
                             &path_clone,
-                            &base_opts,
-                            &empty_plans,
+                            mask_secret_columns,
                         )
                     })
                     .await;
@@ -574,20 +566,14 @@ impl AurryWorkspace {
                     );
                 });
                 let dir_clone = target_dir.clone();
-                let base_opts = ExportOptions {
-                    format,
-                    mask_secret_columns,
-                    ..Default::default()
-                };
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let empty_plans = std::collections::HashMap::new();
                         kernel.export_tables_to_directory_independent(
                             &tables,
                             &dir_clone,
-                            &base_opts,
-                            &empty_plans,
+                            format,
+                            mask_secret_columns,
                         )
                     })
                     .await;

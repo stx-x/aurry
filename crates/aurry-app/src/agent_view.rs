@@ -3,6 +3,7 @@ use std::time::Duration;
 use aurry_proto::{
     AgentChartSpec, AgentContextLensSnapshot, AirlockDiffReport, InlineTweakSpan,
     ReasoningEffort, SecurityPosture, SpatialStage, ToolRiskLevel, WorkbenchAction,
+    format_token_count_short,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -13,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::ascii_pond::render_ambient_pond_entity;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{mono_font_family, resolve_editor_font_family, tabular_nums, vec_icon};
 use crate::workspace::{AurryWorkspace, ControlSection};
@@ -252,31 +254,29 @@ impl AurryWorkspace {
             SpatialStage::Sheet => "返回数据表",
             _ => "返回工作台",
         };
+        let llm_cfg = &self.snapshot.settings.llm_config;
+        let effort = llm_cfg.reasoning_effort;
+        let effort_col = reasoning_effort_color(effort, pal);
+        let ctx_tag = format_token_count_short(llm_cfg.effective_context_window());
+        let model_badge = format!("{} · {} · {}", llm_cfg.active_display_name(), llm_cfg.model, ctx_tag);
+        let is_streaming = self.is_active_session_running();
         let bg_running = self.background_running_count();
         let bg_pending_action = self.background_pending_interaction_count();
         let right_open = self.agent.agent_right_pane_open;
         let sess_open = self.agent.agent_session_menu_open;
         let total_sessions = self.agent.agent_sessions.len() + if self.agent.agent_turns.is_empty() { 0 } else { 1 };
-        let active_has_artifacts = self
-            .agent
-            .selected_agent_turn
-            .and_then(|i| self.agent.agent_turns.get(i))
-            .or_else(|| self.agent.agent_turns.last())
-            .is_some_and(|t| {
-                !t.execution_steps.is_empty() || t.artifact.is_some() || t.chart.is_some()
-            });
         let current_session_label = self
             .agent.agent_turns
             .first()
             .map(|t| {
-                let s: String = t.prompt.chars().take(16).collect();
-                if t.prompt.chars().count() > 16 {
+                let s: String = t.prompt.chars().take(14).collect();
+                if t.prompt.chars().count() > 14 {
                     format!("{}…", s)
                 } else {
                     s
                 }
             })
-            .unwrap_or_else(|| "新对话".to_string());
+            .unwrap_or_else(|| "新星轨对话".to_string());
 
         div()
             .w_full()
@@ -288,22 +288,27 @@ impl AurryWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.5))
                     .child(
                         div()
                             .id("agent-exit-crumb")
                             .cursor_pointer()
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                            .px(px(9.5))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .hover(|s| {
+                                s.border_color(pal.accent_border).bg(pal.surface_hover)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(5.5))
                             .text_size(ts.caption)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.ink_secondary)
+                            .text_color(pal.ink_primary)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.agent.agent_session_menu_open = false;
                                 this.apply_action(
@@ -313,7 +318,7 @@ impl AurryWorkspace {
                                     cx,
                                 );
                             }))
-                            .child(vec_icon(IconName::ArrowLeft, 12.5, pal.ink_muted))
+                            .child(vec_icon(IconName::ArrowLeft, 12.5, pal.accent))
                             .child(return_label),
                     )
                     .child(
@@ -322,42 +327,51 @@ impl AurryWorkspace {
                             .text_color(pal.ink_faint)
                             .child("/"),
                     )
-                    // 极简无框会话切换器
+                    // 轻量悬浮会话线程切换胶囊（按需呼出历史星轨，零侧边栏占位）
                     .child(
                         div()
                             .id("agent-session-switcher")
                             .cursor_pointer()
                             .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
+                            .px(px(10.0))
+                            .rounded_full()
                             .bg(if sess_open {
-                                pal.surface_subtle
+                                pal.pulse_soft
                             } else {
-                                Hsla::transparent_black()
+                                pal.surface_subtle
                             })
-                            .hover(|s| s.bg(pal.surface_hover))
+                            .border_1()
+                            .border_color(if sess_open {
+                                pal.pulse_border
+                            } else {
+                                pal.border_strong
+                            })
+                            .hover(|s| s.border_color(pal.pulse_border))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            .gap(px(5.5))
-                            .text_size(ts.caption)
+                            .gap(px(6.0))
+                            .text_size(ts.micro)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
-                            .tooltip(|w, cx| Tooltip::new("切换或管理历史对话").build(w, cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("切换或管理本次工作台的多条星轨会话").build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agent.agent_session_menu_open = !this.agent.agent_session_menu_open;
                                 cx.notify();
                             }))
+                            .child(div().size(px(5.0)).rounded_full().bg(pal.pulse))
                             .child(current_session_label)
                             .when(bg_pending_action > 0, |d| {
                                 d.child(
                                     div()
-                                        .px(px(5.0))
+                                        .px(px(5.5))
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
+                                        .rounded_full()
                                         .bg(pal.amber_soft)
                                         .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.amber_warn)
                                         .child(format!("待确认 {}", bg_pending_action)),
                                 )
@@ -365,23 +379,27 @@ impl AurryWorkspace {
                             .when(bg_running > 0 && bg_pending_action == 0, |d| {
                                 d.child(
                                     div()
-                                        .px(px(5.0))
+                                        .px(px(5.5))
                                         .py(px(0.5))
-                                        .rounded(px(4.0))
-                                        .bg(pal.accent_soft)
+                                        .rounded_full()
+                                        .bg(pal.jade_soft)
                                         .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.accent)
-                                        .child(format!("运行中 {}", bg_running)),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.jade_ok)
+                                        .child(format!("后台 {}", bg_running)),
                                 )
                             })
                             .when(total_sessions > 1, |d| {
                                 d.child(
                                     div()
+                                        .px(px(5.0))
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(pal.pulse_soft)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.5))
-                                        .text_color(pal.ink_faint)
-                                        .child(format!("· {}", total_sessions)),
+                                        .text_size(px(9.5))
+                                        .text_color(pal.pulse)
+                                        .child(format!("{}", total_sessions)),
                                 )
                             })
                             .child(vec_icon(
@@ -391,49 +409,220 @@ impl AurryWorkspace {
                                     IconName::ChevronDown
                                 },
                                 11.0,
-                                pal.ink_faint,
+                                pal.ink_muted,
                             )),
                     )
-                    // 极简无框「+」新对话按钮
+                    // 极简「+」开启全新星轨线程按钮（自动归档当前对话不丢失）
                     .child(
                         div()
                             .id("agent-new-session-btn")
                             .cursor_pointer()
                             .size(px(26.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(pal.surface_hover))
+                            .rounded_full()
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .hover(|s| {
+                                s.border_color(pal.accent_border).bg(pal.accent_soft)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .tooltip(|w, cx| {
-                                Tooltip::new("新对话（当前记录自动归档保留）").build(w, cx)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("开启新对话（当前记录自动归档保留）").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_new_agent_session(cx);
                             }))
-                            .child(vec_icon(IconName::Plus, 13.0, pal.ink_secondary)),
+                            .child(vec_icon(IconName::Plus, 12.5, pal.ink_primary)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    // 按需展开的右侧产物与上下文栏开关（默认收起，保持 Claude Desktop 级居中静谧）
+                    .gap(px(8.0))
+                    // 思考深度实时切档胶囊
+                    .child(
+                        div()
+                            .id("agent-reasoning-pill")
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(if effort == ReasoningEffort::Off {
+                                pal.surface_subtle
+                            } else {
+                                effort_col.opacity(0.14)
+                            })
+                            .border_1()
+                            .border_color(if effort == ReasoningEffort::Off {
+                                pal.border_strong
+                            } else {
+                                effort_col.opacity(0.45)
+                            })
+                            .hover(|s| s.border_color(effort_col))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(ts.micro)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(effort_col)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!(
+                                    "当前思考深度：{} · 点击快捷切档（关闭 → 轻量 → 均衡 → 深度）",
+                                    effort.label_cn()
+                                ))
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let mut cfg = this.snapshot.settings.llm_config.clone();
+                                let next = cfg.reasoning_effort.cycle_next();
+                                cfg.reasoning_effort = next;
+                                this.apply_action(
+                                    WorkbenchAction::UpdateLlmConfig {
+                                        config: cfg,
+                                        api_key: None,
+                                    },
+                                    "用户",
+                                    window,
+                                    cx,
+                                );
+                                this.show_ephemeral_toast(
+                                    format!("思考深度已切换为「{}」", next.label_cn()),
+                                    cx,
+                                );
+                            }))
+                            .child(vec_icon(IconName::Sparkles, 11.5, effort_col))
+                            .child(format!("思考·{}", effort.label_cn())),
+                    )
+                    // 当前活跃模型引擎快捷徽标
+                    .child(
+                        div()
+                            .id("agent-model-pill")
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(if is_streaming {
+                                pal.pulse_border
+                            } else {
+                                pal.border_strong
+                            })
+                            .hover(|s| s.border_color(pal.accent_border))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(ts.micro)
+                            .text_color(pal.ink_secondary)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("快捷切换大模型引擎 / 探测模型清单").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent.agent_model_menu_open = !this.agent.agent_model_menu_open;
+                                this.agent.agent_session_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(5.5))
+                                    .rounded_full()
+                                    .bg(if is_streaming { pal.pulse } else { pal.jade_ok }),
+                            )
+                            .child(model_badge)
+                            .child(vec_icon(IconName::ChevronDown, 10.5, pal.ink_faint)),
+                    )
+                    // 对话正文字号即时微调胶囊（A- / 当前字号 / A+，与设置项双向持久化同步）
+                    .child({
+                        let chat_sz = self.snapshot.settings.chat_font_size;
+                        div()
+                            .h(px(26.0))
+                            .px(px(4.0))
+                            .rounded_full()
+                            .bg(pal.surface_subtle)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("agent-chat-font-dec")
+                                    .cursor_pointer()
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_muted)
+                                    .tooltip(|window, cx| Tooltip::new("减小对话与 Markdown 字号").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        let next = (this.snapshot.settings.chat_font_size - 0.5).clamp(12.0, 20.0);
+                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
+                                    }))
+                                    .child("A-"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(3.5))
+                                    .font_family(mono_font_family())
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.0))
+                                    .text_color(pal.ink_secondary)
+                                    .child(format!("{:.1}", chat_sz)),
+                            )
+                            .child(
+                                div()
+                                    .id("agent-chat-font-inc")
+                                    .cursor_pointer()
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_muted)
+                                    .tooltip(|window, cx| Tooltip::new("增大对话与 Markdown 字号").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        let next = (this.snapshot.settings.chat_font_size + 0.5).clamp(12.0, 20.0);
+                                        this.control.chat_font_slider.update(cx, |s, cx| s.set_value(next, win, cx));
+                                        this.apply_action(WorkbenchAction::SetChatFontSize(next), "用户", win, cx);
+                                    }))
+                                    .child("A+"),
+                            )
+                    })
+                    // 右侧全息视界舱开关
                     .child(
                         div()
                             .id("agent-toggle-right-pane")
                             .cursor_pointer()
                             .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
+                            .px(px(9.5))
+                            .rounded_full()
                             .bg(if right_open {
-                                pal.surface_subtle
+                                pal.accent_soft
                             } else {
-                                Hsla::transparent_black()
+                                pal.surface_subtle
                             })
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                            .border_1()
+                            .border_color(if right_open {
+                                pal.accent_border
+                            } else {
+                                pal.border_strong
+                            })
+                            .hover(|s| s.border_color(pal.accent_border))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
@@ -441,12 +630,12 @@ impl AurryWorkspace {
                             .text_size(ts.micro)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if right_open {
-                                pal.ink_primary
+                                pal.accent
                             } else {
                                 pal.ink_secondary
                             })
-                            .tooltip(|w, cx| {
-                                Tooltip::new("展开/收起右侧产物与上下文面板").build(w, cx)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("展开/收起右侧全息视界舱").build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agent.agent_right_pane_open = !this.agent.agent_right_pane_open;
@@ -454,23 +643,21 @@ impl AurryWorkspace {
                             }))
                             .child(vec_icon(
                                 IconName::PanelRight,
-                                12.5,
+                                12.0,
                                 if right_open {
                                     pal.accent
                                 } else {
                                     pal.ink_secondary
                                 },
                             ))
-                            .child("产物与上下文")
-                            .when(!right_open && active_has_artifacts, |d| {
-                                d.child(div().size(px(5.0)).rounded_full().bg(pal.accent))
-                            }),
+                            .child("视界舱"),
                     )
                     .child(self.render_top_utility_cluster(pal, ts, cx)),
             )
     }
 
-    /// Claude Desktop × Linear 极简独立对话空间（纯静画布 · 居中无框阅读流 · 右侧按需贴边产物栏）
+    /// 全屏「星轨协同 · Stellar Neural Observatory」舞台
+    /// 中央无框开放画布（左缘悬浮 DeepSeek 风格极简无框微刻点）｜右侧悬浮毛玻璃全息视界舱
     pub(crate) fn render_agent_space_stage(
         &mut self,
         pal: InkPalette,
@@ -484,6 +671,7 @@ impl AurryWorkspace {
             .filter(|&i| i < turns.len())
             .or_else(|| turns.len().checked_sub(1));
         let selected_turn = active_idx.and_then(|i| turns.get(i).cloned());
+        let pond_on = self.snapshot.settings.ambient_pond_enabled;
         let right_open = self.agent.agent_right_pane_open;
         let sess_menu_open = self.agent.agent_session_menu_open;
 
@@ -505,7 +693,7 @@ impl AurryWorkspace {
                     el.child(
                         div()
                             .absolute()
-                            .bottom(px(140.0))
+                            .bottom(px(114.0))
                             .left_0()
                             .right_0()
                             .flex()
@@ -576,9 +764,16 @@ impl AurryWorkspace {
         div()
             .size_full()
             .relative()
-            .bg(pal.canvas)
             .overflow_hidden()
             .flex()
+            .when(pond_on, |el| {
+                el.child(render_ambient_pond_entity(
+                    &self.pond_view,
+                    pal.is_dark,
+                    if turns.is_empty() { 0.42 } else { 0.16 },
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -645,7 +840,7 @@ impl AurryWorkspace {
                     .pl(px(58.0))
                     .pr(px(36.0))
                     .pt(px(28.0))
-                    .pb(px(220.0))
+                    .pb(px(196.0))
                     .flex()
                     .flex_col()
                     .gap(px(34.0))
@@ -662,7 +857,6 @@ impl AurryWorkspace {
                         let think_open = self.agent.agent_thinking_expanded.contains(&turn_id)
                             || (turn.is_streaming && turn.response.trim().is_empty());
                         let prompt_copy = turn.prompt.clone();
-                        let prompt_edit = turn.prompt.clone();
                         let prompt_rerun = turn.prompt.clone();
                         let thinking_copy = turn.thinking.clone();
                         let response_copy = turn.response.clone();
@@ -811,41 +1005,6 @@ impl AurryWorkspace {
                                                                         pal.ink_faint,
                                                                     ))
                                                                     .child("复制"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .id(("turn-edit-prompt", turn_id))
-                                                                    .cursor_pointer()
-                                                                    .px(px(5.5))
-                                                                    .py(px(1.0))
-                                                                    .rounded_full()
-                                                                    .hover(|s| {
-                                                                        s.bg(pal.glass_pill)
-                                                                            .text_color(pal.ink_primary)
-                                                                    })
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        |_, _, cx| cx.stop_propagation(),
-                                                                    )
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, win, cx| {
-                                                                            let txt = prompt_edit.clone();
-                                                                            this.omni_input.update(cx, |st, cx| {
-                                                                                st.set_value(txt, win, cx);
-                                                                                st.focus(win, cx);
-                                                                            });
-                                                                            cx.notify();
-                                                                        },
-                                                                    ))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(3.0))
-                                                                    .child(vec_icon(
-                                                                        IconName::FilePenLine,
-                                                                        9.5,
-                                                                        pal.ink_faint,
-                                                                    ))
-                                                                    .child("编辑重问"),
                                                             ),
                                                     ),
                                             ),
@@ -928,12 +1087,12 @@ impl AurryWorkspace {
                                 let summary_label = if turn.is_streaming {
                                     if has_thinking {
                                         format!(
-                                            "思考中 · {} 字{}",
+                                            "神经深度推演中 · {} 字{}",
                                             think_chars, elapsed_suffix
                                         )
                                     } else if trace_n > 0 {
                                         format!(
-                                            "执行中 · 第 {} 步{}",
+                                            "正在调度本地引擎 · 第 {} 步{}",
                                             trace_n, elapsed_suffix
                                         )
                                     } else {
@@ -946,13 +1105,13 @@ impl AurryWorkspace {
                                 } else {
                                     let mut parts = Vec::new();
                                     if has_thinking {
-                                        parts.push(format!("已思考 {} 字", think_chars));
+                                        parts.push(format!("深度思考 {} 字", think_chars));
                                     }
                                     if trace_n > 0 {
-                                        parts.push(format!("{} 步执行", trace_n));
+                                        parts.push(format!("{} 项引擎执行", trace_n));
                                     }
                                     if parts.is_empty() {
-                                        "已完成".to_string()
+                                        "推演完成".to_string()
                                     } else {
                                         parts.join(" · ")
                                     }
@@ -1443,9 +1602,9 @@ impl AurryWorkspace {
                                                         pal.accent,
                                                     ))
                                                     .child(if step_count > 1 {
-                                                        format!("结果与图表 ({} 步)", step_count)
+                                                        format!("过程与产物 ({} 步)", step_count)
                                                     } else {
-                                                        "结果与图表".to_string()
+                                                        "检视过程与产物".to_string()
                                                     }),
                                             )
                                         })
@@ -1472,7 +1631,7 @@ impl AurryWorkspace {
                                                         11.0,
                                                         pal.jade_ok,
                                                     ))
-                                                    .child("脱敏对照"),
+                                                    .child("量子脱敏对照"),
                                             )
                                         })
                                         .child(
@@ -1493,7 +1652,7 @@ impl AurryWorkspace {
                                                     10.5,
                                                     pal.ink_faint,
                                                 ))
-                                                .child("重新生成"),
+                                                .child("重新推演"),
                                         ),
                                 )
                             })
@@ -1567,14 +1726,24 @@ impl AurryWorkspace {
         div()
             .size_full()
             .relative()
-            .bg(pal.canvas)
             .overflow_y_scrollbar()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.snapshot.settings.ambient_pond_enabled {
+                        let x = f32::from(ev.position.x);
+                        let y = (f32::from(ev.position.y) - 42.0).max(0.0);
+                        this.pond.lock().feed_at(x, y);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .size_full()
                     .min_h(px(460.0))
                     .px(px(44.0))
-                    .pb(px(156.0))
+                    .pb(px(140.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1585,35 +1754,48 @@ impl AurryWorkspace {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .size(px(40.0))
-                                    .rounded(px(11.0))
-                                    .bg(pal.surface)
+                                    .size(px(58.0))
+                                    .rounded_full()
+                                    .bg(pal.pulse_soft)
                                     .border_1()
-                                    .border_color(pal.border)
+                                    .border_color(pal.pulse_border)
+                                    .shadow(pal.hud_glow_shadow(false))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(vec_icon(IconName::Sparkles, 18.0, pal.ink_primary)),
+                                    .child(
+                                        div()
+                                            .size(px(36.0))
+                                            .rounded_full()
+                                            .bg(pal.accent_soft)
+                                            .border_1()
+                                            .border_color(pal.accent_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(vec_icon(IconName::Orbit, 18.0, pal.accent)),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(22.0))
+                                    .text_size(ts.hero_xl)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink_primary)
-                                    .child("有什么可以帮你分析？"),
+                                    .child("星轨协同天文台"),
                             )
                             .child(
                                 div()
                                     .font_features(tabular_nums())
-                                    .text_size(ts.micro)
-                                    .text_color(pal.ink_faint)
+                                    .text_size(ts.caption)
+                                    .text_color(pal.ink_muted)
                                     .child(format!(
-                                        "{} · {} · 可访问 {}/{} 张表 · {}",
+                                        "{} · {} · 思考 {} ｜ 视野 {}/{} 张表 ｜ {}",
                                         llm_cfg.provider.label_cn(),
                                         llm_cfg.model,
+                                        llm_cfg.reasoning_effort.label_cn(),
                                         visible_tbl,
                                         total_tbl,
                                         self.snapshot.settings.security_posture.badge_label()
@@ -1624,13 +1806,9 @@ impl AurryWorkspace {
                         div()
                             .w_full()
                             .max_w(px(620.0))
-                            .rounded(px(10.0))
-                            .bg(pal.surface)
-                            .border_1()
-                            .border_color(pal.hairline)
-                            .overflow_hidden()
                             .flex()
                             .flex_col()
+                            .gap(px(10.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children(sample_prompts.into_iter().enumerate().map(
                                 |(i, (tag, cmd, subtitle))| {
@@ -1638,12 +1816,17 @@ impl AurryWorkspace {
                                     div()
                                         .id(("agent-starter-cmd", i))
                                         .cursor_pointer()
-                                        .px(px(14.0))
-                                        .py(px(11.0))
-                                        .when(i > 0, |d| {
-                                            d.border_t_1().border_color(pal.hairline)
+                                        .px(px(16.0))
+                                        .py(px(12.0))
+                                        .rounded(px(12.0))
+                                        .bg(pal.glass_panel)
+                                        .border_1()
+                                        .border_color(pal.glass_border)
+                                        .hover(|s| {
+                                            s.border_color(pal.accent_border)
+                                                .bg(pal.surface_hover)
+                                                .shadow(pal.card_hover_shadow())
                                         })
-                                        .hover(|s| s.bg(pal.surface_subtle))
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -1661,9 +1844,13 @@ impl AurryWorkspace {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.ink_muted)
+                                                        .px(px(7.5))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.5))
+                                                        .bg(pal.accent_soft)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.accent)
                                                         .child(tag),
                                                 )
                                                 .child(
