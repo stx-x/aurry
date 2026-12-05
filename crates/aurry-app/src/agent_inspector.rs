@@ -1184,8 +1184,9 @@ impl AurryWorkspace {
                     })
                     .children(step_chart_els)
                     .when_some(step.artifact.clone(), |el, art| {
-                        let extra_meta: Option<(Vec<String>, Vec<(String, u64)>, Vec<String>, Vec<String>)> =
-                            match &art {
+                        type WorkbenchExtraMeta =
+                            (Vec<String>, Vec<(String, u64)>, Vec<String>, Vec<String>);
+                        let extra_meta: Option<WorkbenchExtraMeta> = match &art {
                                 AgentArtifact::JsWorkbenchResult {
                                     action_summaries,
                                     created_tables,
@@ -1887,9 +1888,14 @@ impl AurryWorkspace {
                                         )),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let scope_hash = scope_tag
+                                .bytes()
+                                .fold(1469598103934665603u64, |h, b| {
+                                    h.wrapping_mul(1099511628211).wrapping_add(b as u64)
+                                }) as usize;
                             div()
-                                .id(("discard-shadow-all", scope_tag.len()))
+                                .id(("discard-shadow-all", scope_hash))
                                 .cursor_pointer()
                                 .px(px(9.0))
                                 .py(px(2.5))
@@ -1909,8 +1915,8 @@ impl AurryWorkspace {
                                     );
                                     this.show_ephemeral_toast("已清空影子草稿区（零残留）", cx);
                                 }))
-                                .child("清空草稿"),
-                        ),
+                                .child("清空草稿")
+                        }),
                 )
                 .child(
                     div()
@@ -1934,7 +1940,7 @@ impl AurryWorkspace {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .id(("shadow-preview-tbl", scope_tag.len() * 100 + i))
+                                        .id(("shadow-preview-tbl", scope_tag.bytes().fold(17usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)).wrapping_mul(100).wrapping_add(i)))
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(pal.accent))
                                         .text_size(px(11.0))
@@ -1961,7 +1967,7 @@ impl AurryWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .id(("shadow-promote-tbl", scope_tag.len() * 100 + i))
+                                        .id(("shadow-promote-tbl", scope_tag.bytes().fold(17usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)).wrapping_mul(100).wrapping_add(i)))
                                         .cursor_pointer()
                                         .px(px(7.5))
                                         .py(px(2.0))
@@ -2149,8 +2155,10 @@ impl AurryWorkspace {
         let is_js = lang == "javascript";
         let code_copy = code.clone();
         let sql_load = code.clone();
+        let sql_open_sheet = code.clone();
         let js_save = code.clone();
         let recipe_title = header_title.clone();
+        let open_target_table_hint = header_title.clone();
         let fenced_code = format!("```{}\n{}\n```", lang, code);
 
         div()
@@ -2337,13 +2345,27 @@ impl AurryWorkspace {
                     .text_size(ts.caption)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.accent_fg)
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        this.apply_action(
-                            WorkbenchAction::SwitchStage(SpatialStage::Sheet),
-                            "用户",
-                            win,
-                            cx,
-                        );
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        if is_sql && !sql_open_sheet.trim().is_empty() {
+                            this.load_sql_into_editor_and_open(sql_open_sheet.clone(), win, cx);
+                        } else if let Some(card) = this.snapshot.folio_cards.iter().find(|c| {
+                            open_target_table_hint.contains(&c.table_ref.name)
+                        }) {
+                            let target = card.table_ref.clone();
+                            this.apply_action(
+                                WorkbenchAction::FocusTable { table: target },
+                                "用户",
+                                win,
+                                cx,
+                            );
+                        } else {
+                            this.apply_action(
+                                WorkbenchAction::SwitchStage(SpatialStage::Sheet),
+                                "用户",
+                                win,
+                                cx,
+                            );
+                        }
                     }))
                     .child(vec_icon(IconName::Table2, 13.5, pal.accent_fg))
                     .child("在全屏数据表中打开"),

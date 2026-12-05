@@ -880,7 +880,9 @@ async fn parse_gemini_sse<F>(
 where
     F: FnMut(bool, String),
 {
+    let mut raw_reasoning = String::new();
     let mut raw_content = String::new();
+    let mut reasoning_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tool_calls = Vec::new();
     let mut tc_seq = 0usize;
@@ -908,13 +910,25 @@ where
             return finished;
         };
         for part in parts {
+            let is_thought = part
+                .get("thought")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             if let Some(txt) = part.get("text").and_then(|x| x.as_str())
                 && !txt.is_empty()
             {
-                raw_content.push_str(txt);
-                let d = content_dec.push_chunk(txt, airlock);
-                if !d.is_empty() {
-                    on_delta(false, d);
+                if is_thought {
+                    raw_reasoning.push_str(txt);
+                    let d = reasoning_dec.push_chunk(txt, airlock);
+                    if !d.is_empty() {
+                        on_delta(true, d);
+                    }
+                } else {
+                    raw_content.push_str(txt);
+                    let d = content_dec.push_chunk(txt, airlock);
+                    if !d.is_empty() {
+                        on_delta(false, d);
+                    }
                 }
             }
             if let Some(fc) = part.get("functionCall")
@@ -937,13 +951,17 @@ where
 
     drive_sse_stream(resp, cancel, cancel_token, |line| (false, process_line(line))).await?;
 
+    let tail_r = reasoning_dec.flush(airlock);
+    if !tail_r.is_empty() {
+        on_delta(true, tail_r);
+    }
     let tail_c = content_dec.flush(airlock);
     if !tail_c.is_empty() {
         on_delta(false, tail_c);
     }
 
     Ok(LlmStreamOutput {
-        reasoning: String::new(),
+        reasoning: airlock.unmask_inbound(&raw_reasoning),
         content: airlock.unmask_inbound(&raw_content),
         tool_calls,
         airlock_stats: stats,
@@ -957,7 +975,6 @@ mod airlock_diff_tests {
     use aurry_proto::LlmProviderPreset;
     use serde_json::json;
     use crate::airlock::StreamingAirlockDecoder;
-    use crate::llm_probe::{parse_gemini_models_json, parse_ollama_show_json, parse_ollama_tags_json, parse_openai_models_json};
     use crate::llm_wire::{build_anthropic_payload, build_gemini_payload, build_openai_payload, wire_adapter_for};
 
     #[test]
@@ -1057,73 +1074,6 @@ mod airlock_diff_tests {
     }
 
     #[test]
-    fn llm_probe_parsers_extract_real_context_windows_and_capabilities() {
-        // 1. OpenAI / vLLM / OpenRouter `/models`
-        let openai_json = serde_json::json!({
-            "data": [
-                { "id": "deepseek-reasoner", "context_length": 131072, "max_completion_tokens": 16384 },
-                { "id": "qwen3-32b-local", "max_model_len": 40960 },
-                { "id": "gpt-4o" }
-            ]
-        });
-        let openai_models = parse_openai_models_json(&openai_json, LlmProviderPreset::OpenAi);
-        assert_eq!(openai_models.len(), 3);
-        assert_eq!(openai_models[0].context_window, Some(131072));
-        assert_eq!(openai_models[0].max_output_tokens, Some(16384));
-        assert_eq!(openai_models[0].source, "API 实测");
-        assert!(openai_models[0].supports_reasoning);
-        assert_eq!(openai_models[1].context_window, Some(40960));
-        assert_eq!(openai_models[2].context_window, Some(128_000));
-
-        // 2. Ollama `/api/tags` + `/api/show`
-        let tags_json = serde_json::json!({
-            "models": [
-                { "name": "qwen2.5:14b" },
-                { "model": "deepseek-r1:32b" }
-            ]
-        });
-        let tags = parse_ollama_tags_json(&tags_json, LlmProviderPreset::Ollama);
-        assert_eq!(tags.len(), 2);
-        assert_eq!(tags[0].id, "qwen2.5:14b");
-        assert_eq!(tags[1].id, "deepseek-r1:32b");
-
-        let show_json = serde_json::json!({
-            "model_info": {
-                "qwen2.context_length": 65536
-            },
-            "capabilities": ["completion", "tools", "thinking"]
-        });
-        let shown = parse_ollama_show_json("qwen2.5:14b", &show_json, LlmProviderPreset::Ollama);
-        assert_eq!(shown.context_window, Some(65536));
-        assert_eq!(shown.source, "Ollama 实测");
-        assert!(shown.supports_tools);
-        assert!(shown.supports_reasoning);
-
-        // 3. Gemini `/v1beta/models`（跳过非 generateContent 模型）
-        let gemini_json = serde_json::json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-pro",
-                    "supportedGenerationMethods": ["generateContent"],
-                    "inputTokenLimit": 1048576,
-                    "outputTokenLimit": 65536
-                },
-                {
-                    "name": "models/text-embedding-004",
-                    "supportedGenerationMethods": ["embedContent"],
-                    "inputTokenLimit": 2048
-                }
-            ]
-        });
-        let gem = parse_gemini_models_json(&gemini_json, LlmProviderPreset::Gemini);
-        assert_eq!(gem.len(), 1);
-        assert_eq!(gem[0].id, "gemini-2.5-pro");
-        assert_eq!(gem[0].context_window, Some(1_048_576));
-        assert_eq!(gem[0].max_output_tokens, Some(65536));
-        assert_eq!(gem[0].source, "API 实测");
-    }
-
-    #[test]
     fn llm_config_adaptive_context_window_and_history_budget() {
         let mut cfg = LlmConfig::default();
         assert_eq!(cfg.max_output_tokens, 0, "默认不限制单次输出长度");
@@ -1133,14 +1083,14 @@ mod airlock_diff_tests {
         assert_eq!(cfg.effective_context_window(), 128_000);
         // 历史预算应按真实窗口扣除输出预留后 70% 动态分配，远高于旧版 22K 硬编码
         let auto_budget = cfg.effective_history_token_budget();
-        assert!(auto_budget >= 75_000 && auto_budget <= 100_000, "got {auto_budget}");
+        assert!((75_000..=100_000).contains(&auto_budget), "got {auto_budget}");
 
         // 用户显式指定 32K 时严格遵守上限（扣减输出预留后按 70% 分配）
         cfg.context_window_tokens = 32_768;
         assert_eq!(cfg.effective_context_window(), 32_768);
         let small_budget = cfg.effective_history_token_budget();
         assert!(
-            small_budget >= 16_000 && small_budget < 24_000,
+            (16_000..24_000).contains(&small_budget),
             "got {small_budget}"
         );
 

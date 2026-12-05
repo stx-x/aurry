@@ -111,6 +111,7 @@ impl AgentStepTrace {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum AgentArtifact {
     SqlResult {
@@ -311,6 +312,7 @@ impl AurryWorkspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.capture_agent_scroll_anchor();
                                 this.agent.agent_session_menu_open = false;
                                 this.apply_action(
                                     WorkbenchAction::SwitchStage(return_target.clone()),
@@ -1706,7 +1708,6 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let total_tbl = self.snapshot.folio_cards.len();
-        let visible_tbl = total_tbl;
         let llm_cfg = &self.snapshot.settings.llm_config;
 
         let sample_prompts: Vec<(&'static str, String, &'static str)> =
@@ -1763,7 +1764,7 @@ impl AurryWorkspace {
                         let x = f32::from(ev.position.x);
                         let y = (f32::from(ev.position.y) - 42.0).max(0.0);
                         this.pond.lock().feed_at(x, y);
-                        cx.notify();
+                        this.pond_view.update(cx, |_, cx| cx.notify());
                     }
                 }),
             )
@@ -1821,11 +1822,10 @@ impl AurryWorkspace {
                                     .text_size(ts.caption)
                                     .text_color(pal.ink_muted)
                                     .child(format!(
-                                        "{} · {} · 思考 {} ｜ 视野 {}/{} 张表 ｜ {}",
-                                        llm_cfg.provider.label_cn(),
+                                        "{} · {} · 思考 {} ｜ 当前库共 {} 张表 ｜ {}",
+                                        llm_cfg.active_display_name(),
                                         llm_cfg.model,
                                         llm_cfg.reasoning_effort.label_cn(),
-                                        visible_tbl,
                                         total_tbl,
                                         self.snapshot.settings.security_posture.badge_label()
                                     )),

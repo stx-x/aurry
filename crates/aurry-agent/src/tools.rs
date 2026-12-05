@@ -1367,6 +1367,14 @@ pub fn execute_tool_call_cancellable(
                         Err(e) => fail_outcome(ToolRiskLevel::L0ReadOnly, "仿真 SQL 试跑出错", e, ms),
                     };
                 }
+                return fail_outcome(
+                    ToolRiskLevel::L0ReadOnly,
+                    "零知识影子表阻断",
+                    anyhow::anyhow!(
+                        "当前处于「绝密零知识影子表」模式，未匹配到 __aurry_synth 合成仿真表（禁止直接访问真实表或系统元数据函数）。请基于已生成的仿真表编写逻辑，或调用 execute_on_real_data 申请用户批准在本地真表运行。"
+                    ),
+                    started.elapsed().as_millis() as u64,
+                );
             }
 
             // Layer 4 策略闸门：公网空气锁模式下执行 AST 布尔盲注拦截、合法代号本地反译与 k-匿名聚合地板注入
@@ -1485,7 +1493,7 @@ pub fn execute_tool_call_cancellable(
                                 snapshot_mutated: true,
                             };
                         }
-                        return ToolExecutionOutcome {
+                        ToolExecutionOutcome {
                             risk: verdict.risk,
                             ok: true,
                             label_cn: "执行 SQL".into(),
@@ -1497,9 +1505,9 @@ pub fn execute_tool_call_cancellable(
                             pending_l2_approval: None,
                             tweaks: Vec::new(),
                             snapshot_mutated: true,
-                        };
+                        }
                     }
-                    Err(e) => return fail_outcome(verdict.risk, "SQL 执行出错", e, ms),
+                    Err(e) => fail_outcome(verdict.risk, "SQL 执行出错", e, ms),
                 }
             } else if verdict.risk == ToolRiskLevel::L1Reversible {
                 let sql_owned = exec_sql.clone();

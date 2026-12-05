@@ -440,14 +440,9 @@ impl AgentSessionState {
             existing.set_posture(posture);
             existing.register_custom_terms(custom_secret_terms);
             existing.register_entities(secret_entities);
-        } else {
-            self.airlock = Some(AirlockSession::new(
-                posture,
-                secret_entities,
-                custom_secret_terms,
-            ));
         }
-        self.airlock.as_mut().unwrap()
+        self.airlock
+            .get_or_insert_with(|| AirlockSession::new(posture, secret_entities, custom_secret_terms))
     }
 
     /// 记录会话期间创建/修改的表或导出文件到工作集（冷区压缩时永不遗忘）
@@ -874,11 +869,32 @@ impl Default for AgentRuntime {
 struct AirlockSessionGuard {
     session: Arc<Mutex<AgentSessionState>>,
     airlock: Option<AirlockSession>,
+    fallback_posture: SecurityPosture,
+    fallback_terms: Vec<String>,
 }
 
 impl AirlockSessionGuard {
     fn as_mut(&mut self) -> &mut AirlockSession {
-        self.airlock.as_mut().expect("airlock present")
+        let posture = self.fallback_posture;
+        let terms = &self.fallback_terms;
+        self.airlock
+            .get_or_insert_with(|| AirlockSession::new(posture, &[], terms))
+    }
+
+    fn take_or_fresh(&mut self) -> AirlockSession {
+        self.airlock
+            .take()
+            .unwrap_or_else(|| AirlockSession::new(self.fallback_posture, &[], &self.fallback_terms))
+    }
+
+    fn restore_fallback(&mut self) {
+        if self.airlock.is_none() {
+            self.airlock = Some(AirlockSession::new(
+                self.fallback_posture,
+                &[],
+                &self.fallback_terms,
+            ));
+        }
     }
 }
 
@@ -1040,7 +1056,9 @@ async fn run_agent_loop(
     let (mut airlock_guard, mut messages) = {
         let mut sess = session.lock();
         sess.ensure_airlock(posture, &secret_entities, &snap.settings.custom_secret_terms);
-        let airlock = sess.airlock.take().expect("airlock initialized");
+        let airlock = sess.airlock.take().unwrap_or_else(|| {
+            AirlockSession::new(posture, &secret_entities, &snap.settings.custom_secret_terms)
+        });
         let static_system = build_static_system_prompt(&snap);
         let dynamic_state = build_dynamic_workspace_state(
             &snap,
@@ -1054,6 +1072,8 @@ async fn run_agent_loop(
             AirlockSessionGuard {
                 session: session.clone(),
                 airlock: Some(airlock),
+                fallback_posture: posture,
+                fallback_terms: snap.settings.custom_secret_terms.clone(),
             },
             msgs,
         )
@@ -1404,7 +1424,7 @@ async fn run_agent_loop(
                 let kernel_owned = kernel.clone();
                 let approval_mode = effective_approval_mode;
                 let cancel_for_tool = cancel.atomic_flag();
-                let mut moved_airlock = airlock_guard.airlock.take().expect("airlock present");
+                let mut moved_airlock = airlock_guard.take_or_fresh();
                 let join_res = tokio::task::spawn_blocking(move || {
                     let _write_scope = AgentWriteScope::enter(kernel_owned.clone());
                     let out = execute_tool_call_cancellable(
@@ -1426,19 +1446,22 @@ async fn run_agent_loop(
                         airlock_guard.airlock = Some(restored_airlock);
                         out
                     }
-                    Err(e) => crate::tools::ToolExecutionOutcome {
-                        risk: ToolRiskLevel::L0ReadOnly,
-                        ok: false,
-                        label_cn: friendly_tool_label(&tc.name).into(),
-                        detail_cn: format!("工具执行线程异常：{}", e),
-                        llm_result_text: format!("工具执行线程异常：{}", e),
-                        elapsed_ms: 0,
-                        snapshot_mutated: false,
-                        artifact: None,
-                        charts: Vec::new(),
-                        tweaks: Vec::new(),
-                        pending_l2_approval: None,
-                    },
+                    Err(e) => {
+                        airlock_guard.restore_fallback();
+                        crate::tools::ToolExecutionOutcome {
+                            risk: ToolRiskLevel::L0ReadOnly,
+                            ok: false,
+                            label_cn: friendly_tool_label(&tc.name).into(),
+                            detail_cn: format!("工具执行线程异常：{}", e),
+                            llm_result_text: format!("工具执行线程异常：{}", e),
+                            elapsed_ms: 0,
+                            snapshot_mutated: false,
+                            artifact: None,
+                            charts: Vec::new(),
+                            tweaks: Vec::new(),
+                            pending_l2_approval: None,
+                        }
+                    }
                 }
             };
             let _ = tx.send(AgentEvent::ToolFinished {
@@ -1833,7 +1856,7 @@ async fn await_tool_approval(
     }
 }
 
-/// 容错解析与挂起恢复逻辑结束
+// 容错解析与挂起恢复逻辑结束
 
 fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(raw_args).ok()?;
@@ -1994,7 +2017,7 @@ pub fn infer_chart_spec_from_table(
     let mut label_col: Option<usize> = None;
     let mut value_col: Option<usize> = None;
 
-    for col_i in 0..headers.len() {
+    for (col_i, header) in headers.iter().enumerate() {
         let mut numeric_hits = 0usize;
         let mut non_empty = 0usize;
         for r in rows {
@@ -2012,9 +2035,9 @@ pub fn infer_chart_spec_from_table(
             continue;
         }
         let is_num = numeric_hits * 10 >= non_empty * 8;
-        let is_id_like = headers[col_i].contains("编号")
-            || headers[col_i].contains("序号")
-            || headers[col_i].eq_ignore_ascii_case("id");
+        let is_id_like = header.contains("编号")
+            || header.contains("序号")
+            || header.eq_ignore_ascii_case("id");
         if !is_num && label_col.is_none() {
             label_col = Some(col_i);
         } else if is_num && !is_id_like && value_col.is_none() {

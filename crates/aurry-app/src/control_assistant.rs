@@ -2130,14 +2130,32 @@ impl AurryWorkspace {
                     .gap(px(7.5))
                     .children(skills.into_iter().map(|sk| {
                         let sid = sk.id;
+                        let is_js_recipe = sk.kind == aurry_proto::SkillKind::PythonRecipe;
+                        let desc_or_tpl = if is_js_recipe {
+                            if sk.description.trim().is_empty() {
+                                "本地 QuickJS 0 Token 配方".to_string()
+                            } else {
+                                sk.description
+                            }
+                        } else {
+                            sk.prompt_template
+                        };
                         div()
                             .id(("skill-pill", sid as usize))
                             .px(px(10.5))
                             .py(px(5.0))
                             .rounded_full()
-                            .bg(pal.pulse_soft)
+                            .bg(if is_js_recipe {
+                                pal.jade_soft
+                            } else {
+                                pal.pulse_soft
+                            })
                             .border_1()
-                            .border_color(pal.pulse_border)
+                            .border_color(if is_js_recipe {
+                                pal.jade_ok.opacity(0.45)
+                            } else {
+                                pal.pulse_border
+                            })
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -2146,9 +2164,26 @@ impl AurryWorkspace {
                                     .font_family(mono_font_family())
                                     .text_size(ts.micro)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.pulse)
+                                    .text_color(if is_js_recipe {
+                                        pal.jade_ok
+                                    } else {
+                                        pal.pulse
+                                    })
                                     .child(sk.trigger),
                             )
+                            .when(is_js_recipe, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(pal.surface)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.jade_ok)
+                                        .child("JS 配方"),
+                                )
+                            })
                             .child(
                                 div()
                                     .max_w(px(210.0))
@@ -2157,7 +2192,7 @@ impl AurryWorkspace {
                                     .text_ellipsis()
                                     .text_size(ts.micro)
                                     .text_color(pal.ink_secondary)
-                                    .child(sk.prompt_template),
+                                    .child(desc_or_tpl),
                             )
                             .child(
                                 div()

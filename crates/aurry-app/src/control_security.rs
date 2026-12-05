@@ -178,15 +178,15 @@ impl AurryWorkspace {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.control.security_subtab = tab;
                                         match tab {
-                                            SecuritySubTab::AssetRadar => {
-                                                if this.control.asset_radar_items.is_empty() {
-                                                    this.refresh_asset_radar(cx);
-                                                }
+                                            SecuritySubTab::AssetRadar
+                                                if this.control.asset_radar_items.is_empty() =>
+                                            {
+                                                this.refresh_asset_radar(cx);
                                             }
-                                            SecuritySubTab::Simulator => {
-                                                if this.control.airlock_sim_entities.is_empty() {
-                                                    this.refresh_simulator_entities(cx);
-                                                }
+                                            SecuritySubTab::Simulator
+                                                if this.control.airlock_sim_entities.is_empty() =>
+                                            {
+                                                this.refresh_simulator_entities(cx);
                                             }
                                             _ => {}
                                         }
@@ -751,6 +751,22 @@ impl AurryWorkspace {
                                 if raw.is_empty() {
                                     return;
                                 }
+                                let valid_cidr = if let Some((ip_s, pfx_s)) = raw.split_once('/') {
+                                    match (ip_s.parse::<std::net::IpAddr>(), pfx_s.parse::<u8>()) {
+                                        (Ok(std::net::IpAddr::V4(_)), Ok(p)) => p <= 32,
+                                        (Ok(std::net::IpAddr::V6(_)), Ok(p)) => p <= 128,
+                                        _ => false,
+                                    }
+                                } else {
+                                    raw.parse::<std::net::IpAddr>().is_ok()
+                                };
+                                if !valid_cidr {
+                                    this.show_error_toast(
+                                        format!("无效的 IP/CIDR 网段格式：「{}」（示例：10.0.0.0/8 或 192.168.1.10）", raw),
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 let mut cfg = this.snapshot.settings.llm_config.clone();
                                 if !cfg.intranet_cidr_whitelist.contains(&raw) {
                                     cfg.intranet_cidr_whitelist.push(raw);
@@ -819,7 +835,6 @@ impl AurryWorkspace {
             )
     }
 
-    /// 涉密治理 Subtab 2：库表密级雷达（统一精工搜索仪 + 透明玻璃列清单 + 原位改级）
     /// 涉密治理 Subtab 3：零消耗脱敏实测沙盘 + 全新量子空气锁并排对照
     fn render_security_simulator_subtab(
         &self,

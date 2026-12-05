@@ -1034,12 +1034,13 @@ impl LlmConfig {
                 ep.base_url.as_str()
             };
             let lower = url.to_ascii_lowercase();
+            let is_rfc1918_172 = (16..=31).any(|o| lower.contains(&format!("://172.{o}.")));
             lower.contains("127.0.0.1")
                 || lower.contains("localhost")
                 || lower.contains("::1")
                 || lower.contains("://10.")
                 || lower.contains("://192.168.")
-                || lower.contains("://172.16.")
+                || is_rfc1918_172
         } else {
             self.provider.is_local_or_intranet()
         }
@@ -1357,7 +1358,7 @@ pub struct AuditReportReceipt {
 pub enum AirlockComplianceTier {
     /// 档位 1（均衡）：单元格强置换 + 结构基因 + 基础盲注拦截
     Standard,
-    /// 档位 2（金融审计严控 · 默认）：SQL AST 盲注阻断 + k-匿名分组地板 + Python 物理盲算（绝不接触明文）
+    /// 档位 2（金融审计严控 · 默认）：SQL AST 盲注阻断 + k-匿名分组地板 + QuickJS 物理盲算（绝不接触明文）
     #[default]
     StrictAudit,
     /// 档位 3（绝密零知识）：大模型仅见结构基因与 200 行合成影子表，代码验证后一键本机真表运行
@@ -1378,7 +1379,7 @@ impl AirlockComplianceTier {
     pub fn desc_cn(self) -> &'static str {
         match self {
             Self::Standard => "单元格级可逆置换 + 结构基因；允许全局汇总，拦截明文回显",
-            Self::StrictAudit => "推荐政企：SQL 禁盲注 + k-匿名聚合地板 + Python 沙箱物理盲算，杜绝拆字侧信道",
+            Self::StrictAudit => "推荐政企：SQL 禁盲注 + k-匿名聚合地板 + QuickJS 沙箱物理盲算，杜绝拆字侧信道",
             Self::ZeroKnowledgeShadow => "最高机密：大模型仅在 200 行合成假表上写代码调试，云端 0 真值且 0 真实统计数值",
         }
     }

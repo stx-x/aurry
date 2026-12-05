@@ -1653,9 +1653,7 @@ impl AurryWorkspace {
 
         let lower = input.to_ascii_lowercase();
         let mut traces: Vec<AgentStepTrace> = Vec::new();
-        let artifact: Option<AgentArtifact> = None;
         let mut tweaks: Vec<InlineTweakSpan> = Vec::new();
-        let pending_l2: Option<(String, String, u64)> = None;
         let reply: String;
 
         // 1. 10ms 零延迟本地快路（确定性高频指令，不浪费云端往返）
@@ -1837,80 +1835,6 @@ impl AurryWorkspace {
             .focused_table
             .as_ref()
             .map(|t| t.name.clone());
-        let chart = artifact.as_ref().and_then(|a| match a {
-            AgentArtifact::SqlResult {
-                headers,
-                sample_rows,
-                ..
-            } => infer_chart_spec_from_table("查询结果可视化", headers, sample_rows),
-            AgentArtifact::JsCleanResult {
-                table_name,
-                headers,
-                sample_rows,
-                ..
-            } => infer_chart_spec_from_table(table_name, headers, sample_rows),
-            AgentArtifact::JsWorkbenchResult {
-                title,
-                headers,
-                sample_rows,
-                ..
-            } => infer_chart_spec_from_table(title, headers, sample_rows),
-        });
-        let has_art = artifact.is_some() || chart.is_some();
-        let mut execution_steps = Vec::new();
-        if artifact.is_some() || chart.is_some() {
-            let (tool_name, label, input_code, elapsed_ms) = match &artifact {
-                Some(AgentArtifact::SqlResult {
-                    sql, elapsed_ms, ..
-                }) => (
-                    "execute_sql".to_string(),
-                    "本地 SQL 极速执行".to_string(),
-                    Some(sql.clone()),
-                    Some(*elapsed_ms),
-                ),
-                Some(AgentArtifact::JsCleanResult {
-                    table_name,
-                    script,
-                    elapsed_ms,
-                    ..
-                }) => (
-                    "run_js_cleaning".to_string(),
-                    format!("QuickJS 清洗 → {}", table_name),
-                    Some(script.clone()),
-                    Some(*elapsed_ms),
-                ),
-                Some(AgentArtifact::JsWorkbenchResult {
-                    title,
-                    script,
-                    elapsed_ms,
-                    ..
-                }) => (
-                    "run_js_workbench".to_string(),
-                    format!("QuickJS 剧本 · {}", title),
-                    Some(script.clone()),
-                    Some(*elapsed_ms),
-                ),
-                None => (
-                    "local_command".to_string(),
-                    "本地分析任务".to_string(),
-                    None,
-                    None,
-                ),
-            };
-            execution_steps.push(AgentExecutionStep {
-                step_no: 1,
-                tool_name,
-                label,
-                risk: aurry_proto::ToolRiskLevel::L0ReadOnly,
-                ok: true,
-                is_running: false,
-                detail: reply.clone(),
-                elapsed_ms,
-                input_code,
-                artifact: artifact.clone(),
-                charts: chart.clone().into_iter().collect(),
-            });
-        }
         let turn = AgentTurnRecord {
             id: self.agent.agent_turns.len() + 1,
             prompt: input.to_string(),
@@ -1921,13 +1845,13 @@ impl AurryWorkspace {
             is_streaming: false,
             error: None,
             traces,
-            execution_steps,
-            artifact,
-            chart,
+            execution_steps: Vec::new(),
+            artifact: None,
+            chart: None,
             context_lens: None,
             airlock_diff: None,
             tweaks,
-            pending_l2,
+            pending_l2: None,
             pending_decision: None,
             pending_approval: None,
             airlock_badge: None,
@@ -1936,9 +1860,6 @@ impl AurryWorkspace {
         self.agent.agent_turns.push(turn);
         self.agent.selected_agent_turn = Some(self.agent.agent_turns.len() - 1);
         self.persist_active_agent_session();
-        if has_art {
-            self.agent.agent_right_tab = AgentRightTab::Artifacts;
-        }
         self.agent.agent_auto_follow = true;
         self.agent.agent_scroll_show_bottom_pill = false;
         self.agent.hud_reply_auto_follow = true;

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use aurry_proto::{
     ActiveColumnFilter, AssetClassificationItem, AttachedDatabaseInfo,     CompletionKind, ExportOptions, ExportReceipt,
-    FolioTableCard, ImportConflictPolicy, LockedImportFile, MutationCellDiff, MutationDiffRow,
+    FolioTableCard, ImportConflictPolicy, MutationCellDiff, MutationDiffRow,
     MutationPreview, SchemaCompletionItem, SchemaSection,
     SensitivityLevel, SheetColumn, SheetPage, SortState, StagedImportTable, TableRef,
     WorkspaceKind,
@@ -365,8 +365,7 @@ impl DuckStore {
         let escaped = target_path.to_string_lossy().replace('\'', "''");
         let mem_cat = quote_ident(&self.primary_catalog);
         self.conn.execute_batch(&format!(
-            "DROP TABLE IF EXISTS temp.__aurry_pinyin_order;
-             ATTACH '{}' AS __aurry_save_target;
+            "ATTACH '{}' AS __aurry_save_target;
              COPY FROM DATABASE {} TO __aurry_save_target;
              CHECKPOINT __aurry_save_target;
              DETACH __aurry_save_target;",
@@ -1253,6 +1252,7 @@ impl DuckStore {
     }
 
     /// 执行全屏数据账册查询（支持多语句脚本 + 滑动窗口分页 + 敏感度覆写）
+    #[allow(clippy::too_many_arguments)]
     pub fn query_sheet_page(
         &self,
         sql: &str,
@@ -1528,27 +1528,28 @@ impl DuckStore {
         let compiled = compile_sheet_query(&self.conn, &spec, KERNEL_PINYIN_PREFIX)?;
 
         // 无任何筛选与排序且是物理表：直接恢复物理表秒开模式
-        if compiled.predicates.is_empty() && !compiled.has_sorts() {
-            if let Some(tbl_q) = physical_table_sql {
-                let est_rows = self
-                    .conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {}", tbl_q), [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .ok()
-                    .map(|n| n.max(0) as u64);
-                return self.query_sheet_page_fast(
-                    &compiled.clean_base,
-                    None,
-                    0,
-                    limit,
-                    Vec::new(),
-                    Vec::new(),
-                    Some(tbl_q.to_string()),
-                    est_rows,
-                    sens_override,
-                );
-            }
+        if compiled.predicates.is_empty()
+            && !compiled.has_sorts()
+            && let Some(tbl_q) = physical_table_sql
+        {
+            let est_rows = self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {}", tbl_q), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+                .map(|n| n.max(0) as u64);
+            return self.query_sheet_page_fast(
+                &compiled.clean_base,
+                None,
+                0,
+                limit,
+                Vec::new(),
+                Vec::new(),
+                Some(tbl_q.to_string()),
+                est_rows,
+                sens_override,
+            );
         }
 
         if let Some(tbl_q) = physical_table_sql
@@ -1842,6 +1843,9 @@ impl DuckStore {
             target: preview.target_table.clone(),
             backup_name,
         });
+        if !self.kind.is_in_memory() {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
+        }
         Ok(())
     }
 
@@ -2196,6 +2200,7 @@ impl DuckStore {
     }
 
     /// M3：将已解析的二维表写入 `temp` 临时预演表（零正式库污染）
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_parsed_sheet(
         &self,
         sheet: &crate::io_import::ParsedRawSheet,
@@ -2232,10 +2237,7 @@ impl DuckStore {
         pending: &crate::io_import::PendingExcelFile,
         vault_passwords: &[crate::EphemeralSecret],
         explicit_password: Option<&str>,
-    ) -> Result<(
-        Vec<(StagedImportTable, crate::io_import::StreamedExcelDescriptor)>,
-        Option<LockedImportFile>,
-    )> {
+    ) -> Result<crate::io_import::StreamedExcelStageOutcome> {
         crate::io_import::stage_streamed_excel_file_into_duck(
             &self.conn,
             pending,
@@ -2451,9 +2453,9 @@ impl DuckStore {
         let mut written = 0u64;
         for r in rows {
             row_vals.clear();
-            for ci in 0..col_count {
+            for (ci, col_ty) in col_types.iter().enumerate() {
                 let cell = r.get(ci).and_then(|o| o.as_deref());
-                row_vals.push(parse_streaming_cell_value(cell, &col_types[ci]));
+                row_vals.push(parse_streaming_cell_value(cell, col_ty));
             }
             appender
                 .append_row(duckdb::appender_params_from_iter(row_vals.iter()))
@@ -2634,6 +2636,10 @@ impl DuckStore {
                     q_target, union_sql
                 ))?;
             }
+        }
+
+        if !self.kind.is_in_memory() {
+            let _ = self.conn.execute_batch("CHECKPOINT;");
         }
 
         let catalog = self.primary_catalog().to_string();

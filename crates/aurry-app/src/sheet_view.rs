@@ -35,7 +35,7 @@ pub(crate) fn adaptive_row_block_size(col_count: usize) -> usize {
 
 /// 将首屏 `SheetPage.rows` 切片写入 2D 瓦片缓存（仅预热首列组，宽表其余列组按需 24 列投影秒拉）
 pub(crate) fn seed_initial_tiles_into_cache(
-    cache: &moka::sync::Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>>,
+    cache: &crate::workspace_state::SheetTileCache,
     page: &SheetPage,
 ) {
     if page.rows.is_empty() || page.columns.is_empty() {

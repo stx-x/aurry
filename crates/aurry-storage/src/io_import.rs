@@ -780,8 +780,10 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'");
-    // 解码常见十进制字符引用 &#12345;
-    while let Some(pos) = out.find("&#") {
+    // 解码常见十进制 / 十六进制字符引用 &#12345; / &#x4E2D;（遇到无效引用跳过继续解码后续）
+    let mut cursor = 0usize;
+    while let Some(rel) = out[cursor..].find("&#") {
+        let pos = cursor + rel;
         let rest = &out[pos + 2..];
         let Some(semi) = rest.find(';') else {
             break;
@@ -796,8 +798,9 @@ fn decode_html_entities(s: &str) -> String {
             let mut replacement = String::new();
             replacement.push(ch);
             out.replace_range(pos..pos + 2 + semi + 1, &replacement);
+            cursor = pos + replacement.len();
         } else {
-            break;
+            cursor = pos + 2;
         }
     }
     out
@@ -1093,11 +1096,11 @@ fn detect_delimiter(sample: &str, format_hint: &str) -> u8 {
         return b',';
     }
 
-    let candidates = [b',', b'\t', b';', b'|'];
+    let candidates = b",\t;|";
     let mut best_delim = b',';
     let mut best_score: i64 = -1;
 
-    for &d in &candidates {
+    for &d in candidates {
         let ch = d as char;
         let counts: Vec<usize> = lines
             .iter()
@@ -1251,6 +1254,7 @@ pub fn detect_header_row(rows: &[Vec<RawCell>]) -> usize {
 }
 
 /// 将已解析的二维原表通过 DuckDB Native `Appender` 高速加载入 `temp` 临时预演表
+#[allow(clippy::too_many_arguments)]
 pub fn stage_parsed_sheet_into_duck(
     conn: &Connection,
     sheet: &ParsedRawSheet,
@@ -1261,6 +1265,9 @@ pub fn stage_parsed_sheet_into_duck(
     existing_schema: Option<&str>,
     selected: bool,
 ) -> Result<StagedImportTable> {
+    if sheet.rows.is_empty() {
+        bail!("文件「{}」内容为空，未发现可导入行", sheet.source_file_name);
+    }
     let safe_hdr_idx = header_row_idx.min(sheet.rows.len().saturating_sub(1));
     let header_row = &sheet.rows[safe_hdr_idx];
     let data_rows = if safe_hdr_idx + 1 < sheet.rows.len() {
@@ -1308,9 +1315,9 @@ pub fn stage_parsed_sheet_into_duck(
                 continue;
             }
             row_vals.clear();
-            for c_idx in 0..col_count {
+            for (c_idx, &col_ty) in col_types.iter().enumerate() {
                 let cell = raw_row.get(c_idx).unwrap_or(&RawCell::Empty);
-                row_vals.push(convert_raw_cell_to_duck_value(cell, col_types[c_idx]));
+                row_vals.push(convert_raw_cell_to_duck_value(cell, col_ty));
             }
             appender
                 .append_row(duckdb::appender_params_from_iter(row_vals.iter()))
@@ -1424,12 +1431,17 @@ pub fn stage_parsed_sheet_into_duck(
 /// - 未加密文件直接通过 `calamine::open_workbook_auto(path)` 从磁盘流式打开；
 /// - 仅采样前 600 行做表头行探测、政企防科学计数法文本锁定与涉密识别；
 /// - 其余全部数据行直接从 `calamine::Range<Data>` 单遍零中间拷贝写入 DuckDB Native `Appender`，每写完一张 Sheet 立刻释放其 `Range` 内存！
+pub type StreamedExcelStageOutcome = (
+    Vec<(StagedImportTable, StreamedExcelDescriptor)>,
+    Option<LockedImportFile>,
+);
+
 pub fn stage_streamed_excel_file_into_duck(
     conn: &Connection,
     pending: &PendingExcelFile,
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
-) -> Result<(Vec<(StagedImportTable, StreamedExcelDescriptor)>, Option<LockedImportFile>)> {
+) -> Result<StreamedExcelStageOutcome> {
     let mut encoding_note = if matches!(pending.ext.as_str(), "et" | "ett") {
         "WPS 表格 (.et) · 流式直灌".to_string()
     } else {
@@ -1482,7 +1494,7 @@ pub fn stage_streamed_excel_file_into_duck(
             if staged_pairs.is_empty() {
                 bail!("Excel 文件「{}」中未发现包含数据的工作表", pending.source_file_name);
             }
-            return Ok((staged_pairs, None));
+            Ok((staged_pairs, None))
         }
         Err(open_err) => {
             // 路径 2：区分加密工作簿与旧版金山私有二进制 .et，避免误弹密码框
@@ -1722,9 +1734,9 @@ fn stream_calamine_range_into_duck(
                 continue;
             }
             row_vals.clear();
-            for c_idx in 0..col_count {
+            for (c_idx, &col_ty) in col_types.iter().enumerate() {
                 let val = match raw_row.get(c_idx) {
-                    Some(cell) => calamine_cell_to_duck_value(cell, col_types[c_idx]),
+                    Some(cell) => calamine_cell_to_duck_value(cell, col_ty),
                     None => Value::Null,
                 };
                 row_vals.push(val);
@@ -2393,7 +2405,8 @@ fn naive_date_to_days(date: NaiveDate) -> i32 {
 
 fn try_parse_date(s: &str) -> Option<NaiveDate> {
     let normalized = s.trim();
-    if normalized.len() < 8 || normalized.len() > 14 {
+    let char_len = normalized.chars().count();
+    if !(8..=14).contains(&char_len) {
         return None;
     }
     for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"] {

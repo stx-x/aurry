@@ -265,7 +265,7 @@ impl AurryWorkspace {
                 pal.amber_warn,
             ),
         };
-        let llm_ready = settings.llm_config.provider.is_local_or_intranet()
+        let llm_ready = settings.llm_config.is_active_local_or_intranet()
             || self.snapshot.llm_api_key_masked.is_some();
 
         let (hero_title, hero_sub, active_glow) = match active_sec {
@@ -285,7 +285,7 @@ impl AurryWorkspace {
                 "智能助手",
                 format!(
                     "{} · {} · 思考{} · {}",
-                    settings.llm_config.provider.label_cn(),
+                    settings.llm_config.active_display_name(),
                     settings.llm_config.model,
                     settings.llm_config.reasoning_effort.label_cn(),
                     if llm_ready { "引擎已就绪" } else { "待配置密钥" }

@@ -1497,7 +1497,7 @@ fn draw_koi_into_grid(k: &mut Koi, grid: &mut CellGrid, pal: &PondPalette, t: f3
             } else if hinfo.flag == F_FIN {
                 tile = Some(pal.bg.mix(pal.fin, 0.55));
                 tile_alpha = dim * 0.45 * coverage;
-                if key % 2 == 0 {
+                if key.is_multiple_of(2) {
                     glyph = b'.';
                     alpha *= 0.6 * coverage;
                 }
@@ -1554,7 +1554,7 @@ fn draw_koi_into_grid(k: &mut Koi, grid: &mut CellGrid, pal: &PondPalette, t: f3
                 } else {
                     tile = Some(tcol);
                     tile_alpha = dim * coverage * 0.55;
-                    if gx.hypot(gy) > cw * 0.2 && key % 3 == 0 {
+                    if gx.hypot(gy) > cw * 0.2 && key.is_multiple_of(3) {
                         glyph = b'.';
                         rgb = tcol.shade(pal.ink);
                     }

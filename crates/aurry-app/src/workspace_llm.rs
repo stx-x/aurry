@@ -462,6 +462,9 @@ impl AurryWorkspace {
                     let next_snap = kernel.snapshot().await.ok();
                     let _ = this.update_in(cx, |this, win, cx| {
                         this.control.llm_testing = false;
+                        if let Some(snap) = next_snap {
+                            this.snapshot = snap;
+                        }
                         match result {
                             Ok(report) => {
                                 let status_line =
@@ -488,9 +491,6 @@ impl AurryWorkspace {
                             Err(err) => {
                                 this.control.llm_test_status = Some((false, err));
                             }
-                        }
-                        if let Some(snap) = next_snap {
-                            this.snapshot = snap;
                         }
                         cx.notify();
                     });

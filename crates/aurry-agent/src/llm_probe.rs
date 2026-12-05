@@ -93,15 +93,17 @@ pub async fn probe_llm_endpoint_and_models(
         .unwrap_or_else(|| infer_model_capabilities(&active_id, config.provider));
 
     // 若为 Ollama，额外调 `/api/show` 获取当前模型精确 `context_length` 与原生能力
-    if is_ollama_endpoint(config) && !active_id.is_empty() {
-        if let Some(ol_info) = probe_ollama_model_detail(&client, base, &active_id, config.provider).await {
-            active_model = ol_info.clone();
-            if let Some(slot) = available_models
-                .iter_mut()
-                .find(|m| m.id.eq_ignore_ascii_case(&active_id))
-            {
-                *slot = ol_info;
-            }
+    if is_ollama_endpoint(config)
+        && !active_id.is_empty()
+        && let Some(ol_info) =
+            probe_ollama_model_detail(&client, base, &active_id, config.provider).await
+    {
+        active_model = ol_info.clone();
+        if let Some(slot) = available_models
+            .iter_mut()
+            .find(|m| m.id.eq_ignore_ascii_case(&active_id))
+        {
+            *slot = ol_info;
         }
     }
 
@@ -288,7 +290,7 @@ pub(crate) fn parse_openai_models_json(
             .or_else(|| item.get("context_window"))
             .or_else(|| item.get("input_token_limit"))
             .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 1024 && n <= 4_000_000)
+            .filter(|n| (1024..=4_000_000).contains(n))
             .map(|n| n as u32);
         let api_out = item
             .get("max_completion_tokens")
@@ -298,7 +300,7 @@ pub(crate) fn parse_openai_models_json(
                     .and_then(|tp| tp.get("max_completion_tokens"))
             })
             .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 256 && n <= 500_000)
+            .filter(|n| (256..=500_000).contains(n))
             .map(|n| n as u32);
         if let Some(c) = api_ctx {
             info.context_window = Some(c);
@@ -398,7 +400,7 @@ pub(crate) fn parse_gemini_models_json(
         if let Some(in_lim) = item
             .get("inputTokenLimit")
             .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 1024 && n <= 8_000_000)
+            .filter(|n| (1024..=8_000_000).contains(n))
         {
             info.context_window = Some(in_lim as u32);
             info.source = "API 实测".to_string();
@@ -406,12 +408,82 @@ pub(crate) fn parse_gemini_models_json(
         if let Some(out_lim) = item
             .get("outputTokenLimit")
             .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 256 && n <= 500_000)
+            .filter(|n| (256..=500_000).contains(n))
         {
             info.max_output_tokens = Some(out_lim as u32);
         }
         out.push(info);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aurry_proto::LlmProviderPreset;
+
+    #[test]
+    fn llm_probe_parsers_extract_real_context_windows_and_capabilities() {
+        let openai_json = serde_json::json!({
+            "data": [
+                { "id": "deepseek-reasoner", "context_length": 131072, "max_completion_tokens": 16384 },
+                { "id": "qwen3-32b-local", "max_model_len": 40960 },
+                { "id": "gpt-4o" }
+            ]
+        });
+        let openai_models = parse_openai_models_json(&openai_json, LlmProviderPreset::OpenAi);
+        assert_eq!(openai_models.len(), 3);
+        assert_eq!(openai_models[0].context_window, Some(131072));
+        assert_eq!(openai_models[0].max_output_tokens, Some(16384));
+        assert_eq!(openai_models[0].source, "API 实测");
+        assert!(openai_models[0].supports_reasoning);
+        assert_eq!(openai_models[1].context_window, Some(40960));
+        assert_eq!(openai_models[2].context_window, Some(128_000));
+
+        let tags_json = serde_json::json!({
+            "models": [
+                { "name": "qwen2.5:14b" },
+                { "model": "deepseek-r1:32b" }
+            ]
+        });
+        let tags = parse_ollama_tags_json(&tags_json, LlmProviderPreset::Ollama);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].id, "qwen2.5:14b");
+        assert_eq!(tags[1].id, "deepseek-r1:32b");
+
+        let show_json = serde_json::json!({
+            "model_info": {
+                "qwen2.context_length": 65536
+            },
+            "capabilities": ["completion", "tools", "thinking"]
+        });
+        let shown = parse_ollama_show_json("qwen2.5:14b", &show_json, LlmProviderPreset::Ollama);
+        assert_eq!(shown.context_window, Some(65536));
+        assert_eq!(shown.source, "Ollama 实测");
+        assert!(shown.supports_tools);
+        assert!(shown.supports_reasoning);
+
+        let gemini_json = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent"],
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"],
+                    "inputTokenLimit": 2048
+                }
+            ]
+        });
+        let gem = parse_gemini_models_json(&gemini_json, LlmProviderPreset::Gemini);
+        assert_eq!(gem.len(), 1);
+        assert_eq!(gem[0].id, "gemini-2.5-pro");
+        assert_eq!(gem[0].context_window, Some(1_048_576));
+        assert_eq!(gem[0].max_output_tokens, Some(65536));
+        assert_eq!(gem[0].source, "API 实测");
+    }
 }
 

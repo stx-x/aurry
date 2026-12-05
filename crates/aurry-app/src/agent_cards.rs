@@ -18,6 +18,7 @@ use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
     /// 渲染单轮对话内联的「方案问询卡」与「高危/写改审批卡」（含已确认后的只读回执微标）
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_inline_interaction_cards(
         &self,
         turn_idx: usize,
@@ -510,6 +511,7 @@ impl AurryWorkspace {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_legacy_l2_card(
         &self,
         turn_id: usize,

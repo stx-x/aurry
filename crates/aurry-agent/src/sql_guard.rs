@@ -544,20 +544,20 @@ fn expr_is_k_anon_macro_agg(
             ) {
                 return true;
             }
-            if matches!(fname.as_str(), "round" | "ceil" | "floor" | "abs" | "coalesce") {
-                if let FunctionArguments::List(arg_list) = &func.args {
-                    let mut saw_macro = false;
-                    for a in &arg_list.args {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a {
-                            if expr_is_k_anon_macro_agg(e, tainted, explicit_non_secrets) {
-                                saw_macro = true;
-                            } else if expr_references_secret(e, tainted, explicit_non_secrets) {
-                                return false;
-                            }
+            if matches!(fname.as_str(), "round" | "ceil" | "floor" | "abs" | "coalesce")
+                && let FunctionArguments::List(arg_list) = &func.args
+            {
+                let mut saw_macro = false;
+                for a in &arg_list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a {
+                        if expr_is_k_anon_macro_agg(e, tainted, explicit_non_secrets) {
+                            saw_macro = true;
+                        } else if expr_references_secret(e, tainted, explicit_non_secrets) {
+                            return false;
                         }
                     }
-                    return saw_macro;
                 }
+                return saw_macro;
             }
             false
         }
@@ -814,7 +814,25 @@ pub fn harden_secret_sql_for_airlock(
 
     let dialect = DuckDbDialect {};
     let Ok(mut stmts) = Parser::parse_sql(&dialect, trimmed) else {
-        // 若 DuckDB 扩展语法未能完整解析，仍对明显的涉密列 LIKE/盲注语法做保守兜底校验
+        // 严格闭环（Fail-Closed）：若 DuckDB 扩展语法未能完成 AST 污点解析且库内存在涉密列，
+        // 一旦语句引用任意已知涉密列或通配 `*`（如 FROM-first / PIVOT），直接拒绝以杜绝盲注旁路。
+        if !tainted.is_empty() {
+            let lower_sql = trimmed.to_ascii_lowercase();
+            let hit_col = tainted
+                .iter()
+                .find(|c| !c.is_empty() && lower_sql.contains(c.as_str()));
+            if let Some(col) = hit_col {
+                bail!(
+                    "空气锁守卫拦截：当前 SQL 使用了 DuckDB 扩展语法未能通过 AST 污点解析，且引用了涉密列「{}」。为杜绝盲注旁路，请改写为标准 SELECT ... FROM ... 语句。",
+                    col
+                );
+            }
+            if lower_sql.contains('*') && !lower_sql.contains("count(*)") {
+                bail!(
+                    "空气锁守卫拦截：当前 SQL 未能通过 AST 污点解析且包含通配符 `*`，在含涉密列的空气锁环境下已拒绝执行，请改用显式列名与标准 SELECT 语句。"
+                );
+            }
+        }
         return Ok(HardenedSql {
             sql: raw_sql.to_string(),
             translated_tokens: 0,

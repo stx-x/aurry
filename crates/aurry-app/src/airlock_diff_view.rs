@@ -250,6 +250,7 @@ fn metric_chip(label: &'static str, count: usize, tint: Hsla, pal: InkPalette) -
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_diff_half_pane(
     label: &'static str,
     sublabel: &'static str,

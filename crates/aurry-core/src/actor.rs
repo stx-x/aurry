@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -120,9 +120,12 @@ type SensOverrideMap = HashMap<(String, String, String), SensitivityLevel>;
 /// 任何 `call` / `call_blocking` 的结果回执 `reply_tx.send(...)` 必须在 `write_busy = false`
 /// 且全部无锁镜像（`needs_memory_close_prompt` / `read_pool` / `sens_overrides`）刷新完成**之后**发出，
 /// 借由通道同步边保证调用方收到返回值瞬间 100% 看到最新镜像，彻底杜绝并发竞态窗口。
+type KernelExecTask =
+    Box<dyn FnOnce(&mut WorkbenchKernel, &dyn Fn(&WorkbenchKernel)) + Send + 'static>;
+
 enum KernelJob {
     Exec {
-        task: Box<dyn FnOnce(&mut WorkbenchKernel, &dyn Fn(&WorkbenchKernel)) + Send + 'static>,
+        task: KernelExecTask,
     },
     FireAndForget {
         task: Box<dyn FnOnce(&mut WorkbenchKernel) + Send + 'static>,
@@ -220,6 +223,7 @@ impl KernelHandle {
                         snap_ref.store(Arc::new(next));
                     }
                 };
+                let mut did_shutdown = false;
                 while let Some(job) = rx.blocking_recv() {
                     match job {
                         KernelJob::Exec { task } => {
@@ -238,6 +242,7 @@ impl KernelHandle {
                         }
                         KernelJob::Shutdown { ack } => {
                             let _ = kernel.shutdown();
+                            did_shutdown = true;
                             prompt_ref.store(false, Ordering::Release);
                             busy_ref.store(false, Ordering::Release);
                             pending_ref.store(0, Ordering::Release);
@@ -247,7 +252,9 @@ impl KernelHandle {
                     }
                 }
                 // 全部 Handle 释放时的安全收尾
-                let _ = kernel.shutdown();
+                if !did_shutdown {
+                    let _ = kernel.shutdown();
+                }
                 let _ = snap_ref;
             })
             .map_err(|e| anyhow!("启动单写者 KernelActor 线程失败：{}", e))?;
@@ -545,7 +552,7 @@ impl KernelHandle {
     pub fn export_query_independent(
         &self,
         sql: &str,
-        target_path: &PathBuf,
+        target_path: &Path,
         options: &ExportOptions,
         focused_table: Option<&TableRef>,
     ) -> Result<ExportReceipt> {
@@ -577,7 +584,7 @@ impl KernelHandle {
         split_column: &str,
         mode: aurry_proto::SplitExportMode,
         format: aurry_proto::ExportFormat,
-        target_path_or_dir: &PathBuf,
+        target_path_or_dir: &Path,
         mask_secret_columns: bool,
         focused_table: Option<&TableRef>,
     ) -> Result<(ExportReceipt, usize)> {
@@ -620,7 +627,7 @@ impl KernelHandle {
     pub fn export_tables_workbook_independent(
         &self,
         tables: &[TableRef],
-        target_path: &PathBuf,
+        target_path: &Path,
         mask_secret_columns: bool,
     ) -> Result<ExportReceipt> {
         let pool = self.read_pool();

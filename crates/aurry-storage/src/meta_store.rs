@@ -596,6 +596,10 @@ impl MetaStore {
             "DELETE FROM agent_telemetry_logs WHERE workspace_key = ':memory:'",
             [],
         )?;
+        self.conn.execute(
+            "DELETE FROM attached_databases WHERE workspace_key IN (':memory:', '__memory__')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -959,7 +963,7 @@ impl MetaStore {
         };
         let clean_desc = if description.trim().is_empty() {
             match kind {
-                SkillKind::PythonRecipe => "0 Token Python 自动化配方",
+                SkillKind::PythonRecipe => "0 Token 本地 JS 自动化配方",
                 SkillKind::Prompt => "个人定制工作流口令",
             }
         } else {
@@ -1010,6 +1014,7 @@ impl MetaStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_airlock_hash(
         prev_hash: &str,
         ts: i64,
@@ -1265,7 +1270,7 @@ impl MetaStore {
                     md.push_str("| # | 时间 | 态势 | 状态 | 供应商 / 模型 | FF1 | 代号 | 链式 SHA-256（前 16 位） | 脱敏出境摘要 |\n");
                     md.push_str("| ---: | --- | --- | --- | --- | ---: | ---: | --- | --- |\n");
                     for r in &records {
-                        let dt = DateTime::<Utc>::from_timestamp(r.ts, 0)
+                        let dt = DateTime::<Utc>::from_timestamp_millis(r.ts)
                             .map(|u| u.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
                             .unwrap_or_else(|| r.ts.to_string());
                         let status = if r.blocked { "已阻断" } else { "已放行(脱敏)" };
@@ -1433,6 +1438,20 @@ impl MetaStore {
         prefer_workspace_key: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PersistedAgentSessionRecord>> {
+        fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedAgentSessionRecord> {
+            Ok(PersistedAgentSessionRecord {
+                session_id: r.get(0)?,
+                workspace_key: r.get(1)?,
+                workspace_label: r.get(2)?,
+                title: r.get(3)?,
+                updated_ts: r.get(4)?,
+                updated_label: r.get(5)?,
+                turn_count: r.get::<_, i64>(6)?.max(0) as usize,
+                turns_json: r.get(7)?,
+                brain_json: r.get(8)?,
+            })
+        }
+
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200) as i64;
         if let Some(ws) = prefer_workspace_key {
@@ -1443,20 +1462,7 @@ impl MetaStore {
                  ORDER BY (workspace_key = ?1) DESC, updated_ts DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![ws, cap], |r| {
-                Ok(PersistedAgentSessionRecord {
-                    session_id: r.get(0)?,
-                    workspace_key: r.get(1)?,
-                    workspace_label: r.get(2)?,
-                    title: r.get(3)?,
-                    updated_ts: r.get(4)?,
-                    updated_label: r.get(5)?,
-                    turn_count: r.get::<_, i64>(6)?.max(0) as usize,
-                    turns_json: r.get(7)?,
-                    brain_json: r.get(8)?,
-                })
-            })?;
-            for item in rows {
+            for item in stmt.query_map(params![ws, cap], map_row)? {
                 out.push(item?);
             }
         } else {
@@ -1467,20 +1473,7 @@ impl MetaStore {
                  ORDER BY updated_ts DESC
                  LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![cap], |r| {
-                Ok(PersistedAgentSessionRecord {
-                    session_id: r.get(0)?,
-                    workspace_key: r.get(1)?,
-                    workspace_label: r.get(2)?,
-                    title: r.get(3)?,
-                    updated_ts: r.get(4)?,
-                    updated_label: r.get(5)?,
-                    turn_count: r.get::<_, i64>(6)?.max(0) as usize,
-                    turns_json: r.get(7)?,
-                    brain_json: r.get(8)?,
-                })
-            })?;
-            for item in rows {
+            for item in stmt.query_map(params![cap], map_row)? {
                 out.push(item?);
             }
         }

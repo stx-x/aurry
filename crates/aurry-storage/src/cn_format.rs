@@ -196,7 +196,7 @@ pub fn is_bank_card_luhn(s: &str) -> bool {
         sum += d;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn contains_cn_id_card(s: &str) -> bool {

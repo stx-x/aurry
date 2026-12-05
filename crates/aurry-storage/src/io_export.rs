@@ -266,12 +266,12 @@ fn write_query_to_workbook_sheet(
     let mut row_idx = 0u64;
 
     while let Some(row) = rows.next()? {
-        row_idx += 1;
-        let excel_row = row_idx as u32;
-        if excel_row >= 1_048_575 {
-            // Excel 单 Sheet 物理上限 1,048,576 行
+        if row_idx >= 1_048_575 {
+            // Excel 单 Sheet 物理上限 1,048,576 行（含表头第 0 行，最多写 1,048,575 条数据行）
             break;
         }
+        row_idx += 1;
+        let excel_row = row_idx as u32;
         for (c_idx, col) in columns.iter().enumerate() {
             let val_ref = row.get_ref(c_idx)?;
             let is_secret = mask_secret_columns && col.sensitivity == SensitivityLevel::Secret;
@@ -811,9 +811,9 @@ pub fn export_query_split_by_column(
                             v.trim().to_string(),
                             format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
                         ),
-                        Some(_) => (
+                        Some(v) => (
                             "未分类".to_string(),
-                            format!("CAST({} AS VARCHAR) = ''", q_col),
+                            format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
                         ),
                         None => ("未分类".to_string(), format!("{} IS NULL", q_col)),
                     };
@@ -857,9 +857,9 @@ pub fn export_query_split_by_column(
                             v.trim().to_string(),
                             format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
                         ),
-                        Some(_) => (
+                        Some(v) => (
                             "未分类".to_string(),
-                            format!("CAST({} AS VARCHAR) = ''", q_col),
+                            format!("CAST({} AS VARCHAR) = '{}'", q_col, v.replace('\'', "''")),
                         ),
                         None => ("未分类".to_string(), format!("{} IS NULL", q_col)),
                     };

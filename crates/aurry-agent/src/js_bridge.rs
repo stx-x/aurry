@@ -645,7 +645,7 @@ impl BridgeRuntimeState {
                             guard.dispatch(
                                 WorkbenchAction::ExecuteSheetSql {
                                     sql: q_owned,
-                                    summary_tag: Some("Python 桥接 SQL".into()),
+                                    summary_tag: Some("QuickJS 桥接 SQL".into()),
                                 },
                                 "智能助手",
                             )?;
@@ -1139,16 +1139,12 @@ impl BridgeRuntimeState {
                 let note = payload
                     .get("note")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Python Workbench 产出表");
+                    .unwrap_or("QuickJS 沙箱产出表");
                 let show = payload.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
                 let headers: Vec<String> = payload
                     .get("headers")
                     .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|x| value_to_cell_str(x))
-                            .collect()
-                    })
+                    .map(|arr| arr.iter().map(value_to_cell_str).collect())
                     .unwrap_or_default();
                 let rows: Vec<Vec<String>> = payload
                     .get("rows")
@@ -1238,7 +1234,7 @@ impl BridgeRuntimeState {
                 let note = payload
                     .get("note")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Python Workbench SQL 零拷贝物化");
+                    .unwrap_or("QuickJS SQL 零拷贝物化");
                 let show = payload.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
 
                 let verdict = classify_sql_ast(select_sql);
@@ -1290,7 +1286,7 @@ impl BridgeRuntimeState {
                 let name = payload
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("python_stream")
+                    .unwrap_or("js_stream")
                     .trim();
                 let raw_schema = payload
                     .get("schema")
@@ -1307,7 +1303,7 @@ impl BridgeRuntimeState {
                 let note = payload
                     .get("note")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Python Workbench 流式高速写表")
+                    .unwrap_or("QuickJS 流式高速写表")
                     .to_string();
                 let show = payload.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
                 let mut col_specs: Vec<(String, String)> = Vec::new();
@@ -1405,7 +1401,8 @@ impl BridgeRuntimeState {
                                                 if c.is_null() {
                                                     None
                                                 } else {
-                                                    Some(value_to_cell_str(c))
+                                                    let raw = value_to_cell_str(c);
+                                                    Some(self.detokenize_for_local_user(&raw))
                                                 }
                                             })
                                             .collect()
@@ -1415,22 +1412,25 @@ impl BridgeRuntimeState {
                             .collect()
                     })
                     .unwrap_or_default();
-                let preview_sample: Vec<Vec<String>> = {
-                    let sess = self.writers.get(wid).unwrap();
-                    let need = 12usize.saturating_sub(sess.preview_rows.len());
-                    if need > 0 {
-                        rows.iter()
-                            .take(need)
-                            .map(|r| {
-                                r.iter()
-                                    .map(|c| c.clone().unwrap_or_else(|| "—".into()))
-                                    .collect()
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
-                };
+                let preview_sample: Vec<Vec<String>> = self
+                    .writers
+                    .get(wid)
+                    .map(|sess| {
+                        let need = 12usize.saturating_sub(sess.preview_rows.len());
+                        if need > 0 {
+                            rows.iter()
+                                .take(need)
+                                .map(|r| {
+                                    r.iter()
+                                        .map(|c| c.clone().unwrap_or_else(|| "—".into()))
+                                        .collect()
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
                 let written = self.kernel.call_blocking(move |g| {
                     g.append_python_streaming_rows(&table, &col_types, &rows)
                 })??;
@@ -2624,7 +2624,7 @@ pub fn run_js_workbench_script_with_airlock(
     let effective_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
     let moved_airlock = airlock.as_deref_mut().map(|a| {
-        std::mem::replace(a, AirlockSession::new(SecurityPosture::OfflineAirgap, &[], &[]))
+        std::mem::replace(a, AirlockSession::new(posture, &[], &[]))
     });
 
     let kernel_for_interrupt = kernel.clone();

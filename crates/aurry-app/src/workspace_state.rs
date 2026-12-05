@@ -26,6 +26,9 @@ use crate::control_view::SecuritySubTab;
 use crate::latest_task::LatestTask;
 use crate::workspace::{ActiveHeavyOp, ControlSection, LiveGlobalFilterState};
 
+/// 表格 2D 瓦片缓存类型别名：Key 为 `(row_block_id, col_chunk_id)`，Value 为只读二维字符串矩阵
+pub(crate) type SheetTileCache = Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>>;
+
 /// 表格工作台领域状态：64 位双轴虚拟视口、2D 瓦片缓存、筛选/画像、Spotlight 与纯净 SQL 代码舱
 pub(crate) struct SheetDomainState {
     pub(crate) focused_sheet_column: Option<String>,
@@ -67,7 +70,7 @@ pub(crate) struct SheetDomainState {
     pub(crate) diff_scroll_handle: UniformListScrollHandle,
     pub(crate) diff_h_scroll_handle: ScrollHandle,
 
-    pub(crate) sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>>,
+    pub(crate) sheet_tile_cache: SheetTileCache,
     pub(crate) sheet_fetch_in_flight: bool,
     pub(crate) sheet_desired_tiles: Vec<(u64, usize)>,
     pub(crate) sheet_cached_col_widths: Vec<f32>,

@@ -21,7 +21,7 @@ pub(crate) fn escape_like_literal(raw: &str) -> String {
     out
 }
 
-/// DuckDB 业务分析主核（严格隔离 `:memory:` 无痕工作台与用户 `.duckdb` 文件 + 双通道只读并发池）
+// DuckDB 业务分析主核公共 SQL 格式化与辅助工具
 
 pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -163,14 +163,19 @@ pub(crate) fn parse_single_table_mutation(sql: &str) -> Option<(MutationKind, us
         idx += 1;
     }
     let rest_upper = upper[idx..].trim_start();
+    let kw_follows = |kw: &str| {
+        rest_upper
+            .strip_prefix(kw)
+            .is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace()))
+    };
     let has_alias = match kind {
-        MutationKind::Update => !rest_upper.starts_with("SET ") && !rest_upper.starts_with("SET\n") && !rest_upper.starts_with("SET\t"),
+        MutationKind::Update => !kw_follows("SET"),
         MutationKind::Delete => {
             !rest_upper.is_empty()
-                && !rest_upper.starts_with("WHERE ")
-                && !rest_upper.starts_with("WHERE\n")
-                && !rest_upper.starts_with("USING ")
-                && !rest_upper.starts_with("RETURNING ")
+                && !rest_upper.starts_with(';')
+                && !kw_follows("WHERE")
+                && !kw_follows("USING")
+                && !kw_follows("RETURNING")
         }
     };
 

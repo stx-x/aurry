@@ -455,6 +455,7 @@ impl WorkbenchKernel {
         Ok((schemas, folio_cards, completions))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_telemetry(
         &self,
         kind: AgentTelemetryKind,
@@ -595,7 +596,11 @@ impl WorkbenchKernel {
                 let new_cat = self.duck.primary_catalog().to_string();
                 let new_label = self.duck.kind().display_title();
                 let _ = self.meta.migrate_memory_marks_to_db(&new_key, &new_cat);
+                let _ = self.meta.migrate_attached_databases(":memory:", &new_key);
                 let _ = self.meta.migrate_attached_databases("__memory__", &new_key);
+                let _ = self
+                    .meta
+                    .migrate_agent_conversations(":memory:", &new_key, &new_label);
                 let _ = self
                     .meta
                     .migrate_agent_conversations("__memory__", &new_key, &new_label);
@@ -2247,7 +2252,7 @@ impl WorkbenchKernel {
                 self.log_telemetry(
                     AgentTelemetryKind::WorkspaceLifecycle,
                     actor,
-                    &format!("固化 0 Token Python 配方「{}」", trigger),
+                    &format!("固化 0 Token 本地 JS 配方「{}」", trigger),
                     None,
                     None,
                     None,
@@ -2873,7 +2878,7 @@ impl WorkbenchKernel {
         focus_after: bool,
     ) -> Result<TableRef> {
         if headers.is_empty() {
-            bail!("Python 清洗结果表头为空，未写入任何数据表");
+            bail!("QuickJS 清洗结果表头为空，未写入任何数据表");
         }
         let mut raw_grid: Vec<Vec<RawCell>> = Vec::with_capacity(rows.len() + 1);
         raw_grid.push(headers.into_iter().map(RawCell::Text).collect());
@@ -2892,10 +2897,10 @@ impl WorkbenchKernel {
         let clean_name = sanitize_table_name(target_name);
         let raw_sheet = ParsedRawSheet {
             source_path: None,
-            source_file_name: "Python 清洗沙箱".to_string(),
-            source_format: "Python".to_string(),
+            source_file_name: "QuickJS 清洗沙箱".to_string(),
+            source_format: "QuickJS".to_string(),
             sheet_name: None,
-            encoding_note: "UTF-8 · RustPython".to_string(),
+            encoding_note: "UTF-8 · QuickJS".to_string(),
             suggested_table_name: clean_name.clone(),
             rows: raw_grid,
         };
@@ -2923,7 +2928,7 @@ impl WorkbenchKernel {
         self.log_telemetry(
             AgentTelemetryKind::WorkspaceLifecycle,
             actor,
-            &format!("Python 沙箱清洗生成表「{}」", created.name),
+            &format!("QuickJS 沙箱清洗生成表「{}」", created.name),
             Some(provenance_note),
             None,
             Some(staged.row_count),
@@ -2991,7 +2996,7 @@ impl WorkbenchKernel {
         self.log_telemetry(
             AgentTelemetryKind::WorkspaceLifecycle,
             actor,
-            &format!("Python 流式写表生成「{}」({} 行)", table.name, total_rows),
+            &format!("QuickJS 流式写表生成「{}」({} 行)", table.name, total_rows),
             Some(provenance_note),
             None,
             Some(total_rows),
@@ -3209,7 +3214,7 @@ impl WorkbenchKernel {
         limit: usize,
     ) -> Result<Vec<PersistedAgentSessionRecord>> {
         let key = self.duck.db_key();
-        let prefer = if key == "__memory__" {
+        let prefer = if key == ":memory:" || key == "__memory__" {
             None
         } else {
             Some(key.as_str())
@@ -4093,9 +4098,11 @@ mod tests {
         assert_eq!(xlsx_files.len(), 1, "应成功按表独立写出 .xlsx 文件");
 
         // 3. M4 模型配置（掩码密钥隔离）、自定义涉密词、业务记忆、个人口令与 SHA-256 出境审计链
-        let mut cfg = LlmConfig::default();
-        cfg.provider = LlmProviderPreset::DeepSeek;
-        cfg.model = "deepseek-reasoner".into();
+        let cfg = LlmConfig {
+            provider: LlmProviderPreset::DeepSeek,
+            model: "deepseek-reasoner".into(),
+            ..LlmConfig::default()
+        };
         kernel.dispatch(
             WorkbenchAction::UpdateLlmConfig {
                 config: cfg,

@@ -68,16 +68,17 @@ fn expand_skeleton_runs(skeleton: &str) -> Vec<char> {
         if ch == '…' {
             break;
         }
-        if i + 2 < chars.len() && chars[i + 1] == '{' {
-            if let Some(close_rel) = chars[i + 2..].iter().position(|&c| c == '}') {
-                let num_str: String = chars[i + 2..i + 2 + close_rel].iter().collect();
-                if let Ok(cnt) = num_str.parse::<usize>() {
-                    for _ in 0..cnt.min(32) {
-                        out.push(ch);
-                    }
-                    i = i + 2 + close_rel + 1;
-                    continue;
+        if i + 2 < chars.len()
+            && chars[i + 1] == '{'
+            && let Some(close_rel) = chars[i + 2..].iter().position(|&c| c == '}')
+        {
+            let num_str: String = chars[i + 2..i + 2 + close_rel].iter().collect();
+            if let Ok(cnt) = num_str.parse::<usize>() {
+                for _ in 0..cnt.min(32) {
+                    out.push(ch);
                 }
+                i = i + 2 + close_rel + 1;
+                continue;
             }
         }
         out.push(ch);
@@ -281,12 +282,14 @@ fn synthesize_column_cell(
     Some(fallback)
 }
 
+pub type SynthesizedTableData = (Vec<(String, String)>, Vec<Vec<Option<String>>>);
+
 /// 纯粹从零真值 `TableStructuralDna` 合成一张高保真仿真假表（0 字节读取原始明文）
 pub fn synthesize_rows_from_dna(
     dna: &TableStructuralDna,
     row_count: usize,
     seed: u64,
-) -> (Vec<(String, String)>, Vec<Vec<Option<String>>>) {
+) -> SynthesizedTableData {
     let rows_n = row_count.clamp(10, 2_000);
     let col_specs: Vec<(String, String)> = dna
         .columns

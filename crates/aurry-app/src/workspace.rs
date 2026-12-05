@@ -31,11 +31,12 @@ use crate::sql_lsp::{
 use crate::table_sidebar::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TableSidebarState};
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
 use crate::workspace_state::{
-    AgentDomainState, ControlDomainState, IoTransferState, SheetDomainState, WorkspaceTasks,
+    AgentDomainState, ControlDomainState, IoTransferState, SheetDomainState, SheetTileCache,
+    WorkspaceTasks,
 };
 use crate::{
-    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, RunActiveSql,
-    ToggleAgentSpace, ToggleSidebar, ToggleSqlChamber, ToggleSqlComment,
+    CopySelectionTsv, EscapeBack, FocusOmniInput, OpenControlStage, OpenSheetSearch, QuitApp,
+    RunActiveSql, ToggleAgentSpace, ToggleSidebar, ToggleSqlChamber, ToggleSqlComment,
 };
 
 /// 旗舰设置中心三大独立模块导航
@@ -777,8 +778,7 @@ impl AurryWorkspace {
             false
         });
 
-        let sheet_tile_cache: Cache<(u64, usize), Arc<Vec<Vec<Option<String>>>>> =
-            Cache::builder().max_capacity(256).build();
+        let sheet_tile_cache: SheetTileCache = Cache::builder().max_capacity(256).build();
         if let Some(ref page) = snapshot.sheet_page {
             crate::sheet_view::seed_initial_tiles_into_cache(&sheet_tile_cache, page);
         }
@@ -2643,6 +2643,16 @@ impl Render for AurryWorkspace {
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_file_drop(paths, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.persist_active_agent_session();
+                if *this.allow_immediate_close.lock() || !this.kernel.needs_memory_close_prompt() {
+                    this.kernel.shutdown_graceful();
+                    cx.quit();
+                } else {
+                    this.close_confirm_open = true;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusOmniInput, window, cx| {
                 this.omni_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
@@ -2717,9 +2727,6 @@ impl Render for AurryWorkspace {
                     cx.notify();
                 } else if this.control.font_picker_open {
                     this.control.font_picker_open = false;
-                    cx.notify();
-                } else if this.sheet.column_spotlight_open {
-                    this.sheet.column_spotlight_open = false;
                     cx.notify();
                 } else if this.sheet.open_filter_column.is_some() {
                     this.sheet.open_filter_column = None;

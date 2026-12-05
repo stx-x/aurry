@@ -102,8 +102,10 @@ pub fn compile_column_filter_predicate(
         ));
     }
 
-    // 2. 区间语法 `a..b`
-    if let Some((lhs, rhs)) = expr.split_once("..") {
+    // 2. 区间语法 `a..b`（若以显式比较符号 `=`/`!=`/`>`/`<` 开头则交由下方比较运算符处理）
+    if !expr.starts_with(['=', '!', '<', '>'])
+        && let Some((lhs, rhs)) = expr.split_once("..")
+    {
         let a = lhs.trim();
         let b = rhs.trim();
         if !a.is_empty() && !b.is_empty() {
@@ -162,22 +164,8 @@ pub fn compile_column_filter_predicate(
                         display_chip: format!("{} {}{}", col_name, norm_op, rhs),
                     },
                 ));
-            } else if is_temp {
-                let esc = escape_sql_str(rhs);
-                let pred = if norm_op == "!=" {
-                    format!("({} IS NULL OR CAST({} AS VARCHAR) != '{}')", q_col, q_col, esc)
-                } else {
-                    format!("CAST({} AS VARCHAR) {} '{}'", q_col, norm_op, esc)
-                };
-                return Ok((
-                    pred,
-                    ActiveColumnFilter {
-                        column: col_name.to_string(),
-                        raw_expr: expr.to_string(),
-                        display_chip: format!("{} {}{}", col_name, norm_op, rhs),
-                    },
-                ));
             } else {
+                let _ = is_temp;
                 let esc = escape_sql_str(rhs);
                 let pred = if norm_op == "!=" {
                     format!("({} IS NULL OR CAST({} AS VARCHAR) != '{}')", q_col, q_col, esc)

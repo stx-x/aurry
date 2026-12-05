@@ -307,10 +307,8 @@ pub fn compute_structural_dna_from_page(
                 }
             }
 
-            if col.is_numeric || try_parse_dirty_number(trimmed).is_some() {
-                if let Some(n) = try_parse_dirty_number(trimmed) {
-                    parsed_nums.push(n);
-                }
+            if let Some(n) = try_parse_dirty_number(trimmed) {
+                parsed_nums.push(n);
             }
         }
 

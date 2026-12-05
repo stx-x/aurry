@@ -108,12 +108,20 @@ impl DuckStore {
                 });
 
                 if (max_v - min_v).abs() < 1e-12 {
+                    let raw_num = if (min_v - min_v.round()).abs() < 1e-9 {
+                        format!("{}", min_v.round() as i64)
+                    } else {
+                        format!("{:.6}", min_v)
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_string()
+                    };
                     buckets.push(DistributionBucket {
                         label: format_compact_metric(min_v),
                         detail: format!("= {}", format_compact_metric(min_v)),
                         count: non_null_count,
                         share: 1.0,
-                        filter_expr: Some(format!("={}", format_compact_metric(min_v))),
+                        filter_expr: Some(format!("={}", raw_num)),
                     });
                 } else {
                     let bin_total = 12usize;
@@ -165,7 +173,7 @@ impl DuckStore {
             ColumnProfileKind::Numeric
         } else if col.is_temporal() {
             if non_null_count > 0 {
-                let is_pure_date = col.data_type.to_ascii_uppercase() == "DATE";
+                let is_pure_date = col.data_type.eq_ignore_ascii_case("DATE");
                 let (min_val, max_val, span_secs): (String, String, f64) = self
                     .conn
                     .query_row(
