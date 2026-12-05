@@ -14,6 +14,7 @@ mod airlock_diff_view;
 mod ascii_pond;
 mod asset_radar_view;
 mod control_assistant;
+mod control_limits;
 mod control_security;
 mod control_view;
 mod ds;

@@ -218,6 +218,9 @@ impl AurryWorkspace {
                                         ControlSection::Assistant => self
                                             .render_assistant_module(pal, ts, cx)
                                             .into_any_element(),
+                                        ControlSection::Limits => self
+                                            .render_limits_module(pal, ts, cx)
+                                            .into_any_element(),
                                     }),
                             ),
                     ),
@@ -292,6 +295,33 @@ impl AurryWorkspace {
                 ),
                 pal.pulse,
             ),
+            ControlSection::Limits => (
+                "运行限额",
+                format!(
+                    "目录深度 {} · JS内存 {} · 读取超时 {} · 分组下限 {}",
+                    if settings.runtime_limits.import_max_folder_depth == 0 {
+                        "不限".to_string()
+                    } else {
+                        format!("{}层", settings.runtime_limits.import_max_folder_depth)
+                    },
+                    if settings.runtime_limits.js_memory_limit_mb == 0 {
+                        "不限".to_string()
+                    } else {
+                        format!("{}MB", settings.runtime_limits.js_memory_limit_mb)
+                    },
+                    if settings.runtime_limits.llm_read_timeout_secs == 0 {
+                        "不限".to_string()
+                    } else {
+                        format!("{}秒", settings.runtime_limits.llm_read_timeout_secs)
+                    },
+                    if settings.airlock_k_floor <= 1 {
+                        "关闭".to_string()
+                    } else {
+                        format!("k≥{}", settings.airlock_k_floor)
+                    },
+                ),
+                pal.amber_warn,
+            ),
         };
 
         let dock_items = [
@@ -323,6 +353,13 @@ impl AurryWorkspace {
                 } else {
                     pal.amber_warn
                 }),
+            ),
+            (
+                ControlSection::Limits,
+                "运行限额",
+                IconName::Cpu,
+                pal.amber_warn,
+                None,
             ),
         ];
 

@@ -226,6 +226,14 @@ impl DuckStore {
         }
     }
 
+    /// 动态应用用户配置的 DuckDB 内存与线程限额（0 = 恢复本机硬件自动调优）
+    pub fn apply_runtime_limits(&self, limits: &aurry_proto::RuntimeLimits) {
+        let auto = DuckRuntimeProfile::for_host();
+        let mem = if limits.duckdb_memory_limit_mb > 0 { limits.duckdb_memory_limit_mb } else { auto.memory_limit_mib };
+        let th = if limits.duckdb_threads > 0 { limits.duckdb_threads } else { auto.threads };
+        let _ = self.conn.execute_batch(&format!("SET memory_limit = '{mem}MiB'; SET threads = {th};"));
+    }
+
     /// 启动纯内存工作台（配备独立受控溢写沙盒目录，Drop 时物理清零）
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("初始化内存工作台失败")?;
@@ -2238,11 +2246,22 @@ impl DuckStore {
         vault_passwords: &[crate::EphemeralSecret],
         explicit_password: Option<&str>,
     ) -> Result<crate::io_import::StreamedExcelStageOutcome> {
-        crate::io_import::stage_streamed_excel_file_into_duck(
+        self.stage_streamed_excel_file_with_sample(pending, vault_passwords, explicit_password, 600)
+    }
+
+    pub fn stage_streamed_excel_file_with_sample(
+        &self,
+        pending: &crate::io_import::PendingExcelFile,
+        vault_passwords: &[crate::EphemeralSecret],
+        explicit_password: Option<&str>,
+        excel_sample_rows: usize,
+    ) -> Result<crate::io_import::StreamedExcelStageOutcome> {
+        crate::io_import::stage_streamed_excel_file_into_duck_with_sample(
             &self.conn,
             pending,
             vault_passwords,
             explicit_password,
+            excel_sample_rows,
         )
     }
 

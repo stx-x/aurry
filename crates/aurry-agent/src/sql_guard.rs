@@ -806,7 +806,8 @@ pub fn harden_secret_sql_for_airlock(
         });
     }
 
-    let k_floor = k_floor.clamp(3, 50);
+    // k_floor <= 1 表示用户显式关闭最小分组人数过滤；>= 2 时按用户设定的确切下限生效
+    let k_floor = if k_floor <= 1 { 0 } else { k_floor.min(10_000) };
     let mut tainted: HashSet<String> = known_secret_cols
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -987,8 +988,8 @@ fn harden_select(
         }
     }
 
-    // 4. 只要投影聚合了涉密列（无论是否带 GROUP BY），自动注入 HAVING COUNT(*) >= k_floor
-    if needs_k_floor {
+    // 4. 只要投影聚合了涉密列且用户启用了 k-匿名地板（k_floor >= 2），自动注入 HAVING COUNT(*) >= k_floor
+    if needs_k_floor && ctx.k_floor >= 2 {
         let has_group_by = match &sel.group_by {
             GroupByExpr::All(_) => true,
             GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
@@ -1786,6 +1787,19 @@ mod tests {
         )
         .expect("合法分组宏观聚合应放行并注入 k-匿名地板");
         assert!(ok_agg.injected_k_floor);
+
+        // 当用户显式关闭 k-匿名下限（k_floor = 0）时，不应再强行注入 HAVING COUNT(*) >= k
+        let no_k_agg = harden_secret_sql_for_airlock(
+            "SELECT 科室, SUM(工资) AS s FROM 员工表 GROUP BY 科室",
+            &secrets,
+            &HashSet::new(),
+            AirlockComplianceTier::StrictAudit,
+            0,
+            &airlock,
+        )
+        .expect("k_floor=0 应放行聚合而不注入最小人数过滤");
+        assert!(!no_k_agg.injected_k_floor);
+        assert!(!no_k_agg.sql.to_ascii_uppercase().contains("HAVING"));
         assert!(
             ok_agg.sql.to_ascii_uppercase().contains("HAVING")
                 && ok_agg.sql.contains("5"),

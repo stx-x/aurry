@@ -108,7 +108,8 @@ pub fn classify_action_event(action: &WorkbenchAction) -> KernelEvent {
         | WorkbenchAction::SetFolioViewMode(_)
         | WorkbenchAction::SetSecurityPosture(_)
         | WorkbenchAction::SetAirlockComplianceTier(_)
-        | WorkbenchAction::SetAirlockKFloor(_) => KernelEvent::SettingsChanged,
+        | WorkbenchAction::SetAirlockKFloor(_)
+        | WorkbenchAction::UpdateRuntimeLimits(_) => KernelEvent::SettingsChanged,
     }
 }
 

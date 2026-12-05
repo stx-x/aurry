@@ -318,7 +318,14 @@ impl MetaStore {
 
     pub fn patch_airlock_k_floor(&self, k: u32) -> Result<AppSettings> {
         let mut s = self.load_settings()?;
-        s.airlock_k_floor = k.clamp(3, 50);
+        s.airlock_k_floor = k.min(10_000);
+        self.save_settings(&s)?;
+        Ok(s)
+    }
+
+    pub fn patch_runtime_limits(&self, limits: aurry_proto::RuntimeLimits) -> Result<AppSettings> {
+        let mut s = self.load_settings()?;
+        s.runtime_limits = limits;
         self.save_settings(&s)?;
         Ok(s)
     }

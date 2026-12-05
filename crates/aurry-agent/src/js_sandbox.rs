@@ -11,8 +11,8 @@ use anyhow::{Result, anyhow, bail};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 
-const SANDBOX_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const SANDBOX_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_SANDBOX_MEMORY_LIMIT_MB: usize = 128;
+const DEFAULT_SANDBOX_STACK_LIMIT_MB: usize = 2;
 
 /// QuickJS 沙箱单表清洗脚本执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +53,27 @@ pub fn run_js_cleaning_script_cancellable(
     timeout_secs: u64,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<JsSandboxOutput> {
+    run_js_cleaning_script_with_limits(
+        script,
+        input_headers,
+        input_rows,
+        timeout_secs,
+        DEFAULT_SANDBOX_MEMORY_LIMIT_MB,
+        DEFAULT_SANDBOX_STACK_LIMIT_MB,
+        cancel,
+    )
+}
+
+/// 支持自定义内存上限（MiB，0 = 不限）与调用栈上限（MiB，0 = 不限）的 QuickJS 清洗沙箱执行器
+pub fn run_js_cleaning_script_with_limits(
+    script: &str,
+    input_headers: Vec<String>,
+    input_rows: Vec<Vec<String>>,
+    timeout_secs: u64,
+    memory_limit_mb: usize,
+    stack_limit_mb: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<JsSandboxOutput> {
     if script.trim().is_empty() {
         bail!("JS 清洗脚本不能为空");
     }
@@ -63,8 +84,16 @@ pub fn run_js_cleaning_script_cancellable(
     let cancelled_hit = Arc::new(AtomicBool::new(false));
 
     let rt = Runtime::new().map_err(|e| anyhow!("初始化 QuickJS 运行时失败：{}", e))?;
-    rt.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
-    rt.set_max_stack_size(SANDBOX_STACK_LIMIT_BYTES);
+    if memory_limit_mb == 0 {
+        rt.set_memory_limit(usize::MAX);
+    } else {
+        rt.set_memory_limit(memory_limit_mb.saturating_mul(1024 * 1024));
+    }
+    if stack_limit_mb == 0 {
+        rt.set_max_stack_size(0);
+    } else {
+        rt.set_max_stack_size(stack_limit_mb.saturating_mul(1024 * 1024));
+    }
 
     let cancel_cb = cancel.clone();
     let timed_out_cb = timed_out.clone();

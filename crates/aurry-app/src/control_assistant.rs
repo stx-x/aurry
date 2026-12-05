@@ -426,7 +426,7 @@ impl AurryWorkspace {
                                     .flex()
                                     .gap(px(2.0))
                                     .children(
-                                        [(8usize, "8表"), (16, "16表"), (32, "32表"), (256, "全部")]
+                                        [(0usize, "不限"), (8, "8表"), (16, "16表"), (32, "32表")]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(i, (lim, lbl))| {

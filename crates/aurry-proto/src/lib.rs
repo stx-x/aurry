@@ -1389,6 +1389,175 @@ fn default_airlock_k_floor() -> u32 {
     5
 }
 
+fn default_import_max_folder_depth() -> usize {
+    2
+}
+fn default_import_max_zip_entry_mb() -> u64 {
+    128
+}
+fn default_import_excel_sample_rows() -> usize {
+    600
+}
+fn default_import_big_csv_threshold_mb() -> u64 {
+    2
+}
+fn default_js_memory_limit_mb() -> usize {
+    128
+}
+fn default_js_stack_limit_mb() -> usize {
+    2
+}
+fn default_js_clean_timeout_secs() -> u64 {
+    60
+}
+fn default_js_max_sql_rows() -> u64 {
+    100_000
+}
+fn default_llm_connect_timeout_secs() -> u64 {
+    20
+}
+fn default_llm_read_timeout_secs() -> u64 {
+    180
+}
+fn default_llm_max_retries() -> usize {
+    3
+}
+fn default_synth_shadow_rows() -> usize {
+    200
+}
+fn default_dna_sample_rows() -> u64 {
+    2_000
+}
+
+/// 全软件可调运行限额与策略（默认稳健防卡死；大部分限额设为 `0` 即表示不限或自动自适应）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeLimits {
+    /// 拖入文件夹递归扫描最大深度（默认 2 层，0 = 不限层数递归全部子目录）
+    #[serde(default = "default_import_max_folder_depth")]
+    pub import_max_folder_depth: usize,
+    /// ZIP 压缩包内单文件最大体积 MiB（默认 128 MiB，0 = 不限大小）
+    #[serde(default = "default_import_max_zip_entry_mb")]
+    pub import_max_zip_entry_mb: u64,
+    /// Excel 流式表头探测与字段类型推断采样行数（默认 600 行，0 = 全表采样）
+    #[serde(default = "default_import_excel_sample_rows")]
+    pub import_excel_sample_rows: usize,
+    /// 大 CSV/TSV 自动切换原生流式直读门槛 MiB（默认 2 MiB，0 = 全部流式直读）
+    #[serde(default = "default_import_big_csv_threshold_mb")]
+    pub import_big_csv_threshold_mb: u64,
+
+    /// DuckDB 内存上限 MiB（默认 0 = 按本机物理内存自动调优）
+    #[serde(default)]
+    pub duckdb_memory_limit_mb: u64,
+    /// DuckDB 并行线程数（默认 0 = 按本机 CPU 核心数自动调优）
+    #[serde(default)]
+    pub duckdb_threads: usize,
+
+    /// QuickJS 沙箱内存上限 MiB（默认 128 MiB，0 = 不限内存）
+    #[serde(default = "default_js_memory_limit_mb")]
+    pub js_memory_limit_mb: usize,
+    /// QuickJS 调用栈上限 MiB（默认 2 MiB，0 = 不限栈深）
+    #[serde(default = "default_js_stack_limit_mb")]
+    pub js_stack_limit_mb: usize,
+    /// QuickJS 多步分析剧本超时秒数（默认 0 = 不限时，可随时手动制止）
+    #[serde(default)]
+    pub js_workbench_timeout_secs: u64,
+    /// QuickJS 单表清洗脚本超时秒数（默认 60 秒，0 = 不限时）
+    #[serde(default = "default_js_clean_timeout_secs")]
+    pub js_clean_timeout_secs: u64,
+    /// QuickJS 单次读表/SQL 返回最大行数（默认 100000 行，0 = 不限/最多 500 万行）
+    #[serde(default = "default_js_max_sql_rows")]
+    pub js_max_sql_rows: u64,
+    /// QuickJS 单次剧本最多调用桥接 API 次数（默认 0 = 不限）
+    #[serde(default)]
+    pub js_max_bridge_calls: usize,
+
+    /// SQL 执行结果发给大模型的预览行数（默认 0 = 按涉密/内网自动分级，>0 覆盖为指定行数）
+    #[serde(default)]
+    pub llm_sql_preview_rows: usize,
+    /// 发给大模型的单单元格最大字符数（默认 0 = 按涉密/内网自动分级，>0 覆盖）
+    #[serde(default)]
+    pub llm_cell_max_chars: usize,
+    /// QuickJS 标准输出发给大模型的最大字符数（默认 0 = 自动分级，>0 覆盖）
+    #[serde(default)]
+    pub llm_stdout_max_chars: usize,
+    /// QuickJS 标准输出发给大模型的最大行数（默认 0 = 自动分级，>0 覆盖）
+    #[serde(default)]
+    pub llm_stdout_max_lines: usize,
+    /// 大模型 HTTP 连接建立超时秒数（默认 20 秒）
+    #[serde(default = "default_llm_connect_timeout_secs")]
+    pub llm_connect_timeout_secs: u64,
+    /// 大模型流式响应读取超时秒数（默认 180 秒，0 = 不限时，适合深度思考模型）
+    #[serde(default = "default_llm_read_timeout_secs")]
+    pub llm_read_timeout_secs: u64,
+    /// 大模型临时网络抖动/限流自动重试次数（默认 3 次）
+    #[serde(default = "default_llm_max_retries")]
+    pub llm_max_retries: usize,
+
+    /// 绝密零知识影子表生成的合成样本行数（默认 200 行）
+    #[serde(default = "default_synth_shadow_rows")]
+    pub synth_shadow_rows: usize,
+    /// 结构特征（DNA）扫描抽样行数（默认 2000 行，0 = 全表/上限 20 万行）
+    #[serde(default = "default_dna_sample_rows")]
+    pub dna_sample_rows: u64,
+}
+
+impl Default for RuntimeLimits {
+    fn default() -> Self {
+        Self {
+            import_max_folder_depth: default_import_max_folder_depth(),
+            import_max_zip_entry_mb: default_import_max_zip_entry_mb(),
+            import_excel_sample_rows: default_import_excel_sample_rows(),
+            import_big_csv_threshold_mb: default_import_big_csv_threshold_mb(),
+            duckdb_memory_limit_mb: 0,
+            duckdb_threads: 0,
+            js_memory_limit_mb: default_js_memory_limit_mb(),
+            js_stack_limit_mb: default_js_stack_limit_mb(),
+            js_workbench_timeout_secs: 0,
+            js_clean_timeout_secs: default_js_clean_timeout_secs(),
+            js_max_sql_rows: default_js_max_sql_rows(),
+            js_max_bridge_calls: 0,
+            llm_sql_preview_rows: 0,
+            llm_cell_max_chars: 0,
+            llm_stdout_max_chars: 0,
+            llm_stdout_max_lines: 0,
+            llm_connect_timeout_secs: default_llm_connect_timeout_secs(),
+            llm_read_timeout_secs: default_llm_read_timeout_secs(),
+            llm_max_retries: default_llm_max_retries(),
+            synth_shadow_rows: default_synth_shadow_rows(),
+            dna_sample_rows: default_dna_sample_rows(),
+        }
+    }
+}
+
+impl RuntimeLimits {
+    /// 一键全面放开预设：解除文件夹深度、压缩包体量、QuickJS 内存/超时/行数与模型读取超时限制
+    pub fn unrestricted() -> Self {
+        Self {
+            import_max_folder_depth: 0,
+            import_max_zip_entry_mb: 0,
+            import_excel_sample_rows: 5_000,
+            import_big_csv_threshold_mb: 2,
+            duckdb_memory_limit_mb: 0,
+            duckdb_threads: 0,
+            js_memory_limit_mb: 0,
+            js_stack_limit_mb: 0,
+            js_workbench_timeout_secs: 0,
+            js_clean_timeout_secs: 0,
+            js_max_sql_rows: 0,
+            js_max_bridge_calls: 0,
+            llm_sql_preview_rows: 200,
+            llm_cell_max_chars: 500,
+            llm_stdout_max_chars: 128_000,
+            llm_stdout_max_lines: 2_000,
+            llm_connect_timeout_secs: 60,
+            llm_read_timeout_secs: 0,
+            llm_max_retries: 5,
+            synth_shadow_rows: 500,
+            dna_sample_rows: 20_000,
+        }
+    }
+}
+
 /// 应用偏好设置快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1416,7 +1585,7 @@ pub struct AppSettings {
     /// Airlock v3 双域涉密合规档位（默认金融审计严控）
     #[serde(default)]
     pub airlock_tier: AirlockComplianceTier,
-    /// Airlock v3 k-匿名聚合最小分组样本数地板（默认 5，范围 3..=50）
+    /// Airlock v3 k-匿名聚合最小分组样本数地板（默认 5；0 或 1 = 关闭分组人数下限过滤）
     #[serde(default = "default_airlock_k_floor")]
     pub airlock_k_floor: u32,
     pub last_user_db: Option<PathBuf>,
@@ -1425,6 +1594,9 @@ pub struct AppSettings {
     pub custom_secret_terms: Vec<String>,
     #[serde(default)]
     pub llm_config: LlmConfig,
+    /// 全软件可调运行限额与超时策略
+    #[serde(default)]
+    pub runtime_limits: RuntimeLimits,
 }
 
 impl Default for AppSettings {
@@ -1447,6 +1619,7 @@ impl Default for AppSettings {
             last_focused_table: None,
             custom_secret_terms: Vec::new(),
             llm_config: LlmConfig::default(),
+            runtime_limits: RuntimeLimits::default(),
         }
     }
 }
@@ -1898,4 +2071,5 @@ pub enum WorkbenchAction {
     SetSecurityPosture(SecurityPosture),
     SetAirlockComplianceTier(AirlockComplianceTier),
     SetAirlockKFloor(u32),
+    UpdateRuntimeLimits(RuntimeLimits),
 }

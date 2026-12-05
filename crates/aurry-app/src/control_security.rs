@@ -429,15 +429,15 @@ impl AurryWorkspace {
                             .child(Self::pane_header("双域涉密盲算档位（Airlock v3）", cur_tier.desc_cn(), pal.jade_ok, pal, ts))
                             .child(div().flex().items_center().gap(px(5.0))
                                 .child(div().text_size(px(10.0)).text_color(pal.ink_faint).child("k-匿名地板"))
-                                .children([3u32, 5, 10, 20].into_iter().map(|k| {
-                                    let on = cur_k == k;
+                                .children([0u32, 2, 3, 5, 10, 20].into_iter().map(|k| {
+                                    let on = (k == 0 && cur_k <= 1) || (k > 0 && cur_k == k);
                                     div().id(("k-floor", k as usize)).cursor_pointer().px(px(8.0)).py(px(3.0)).rounded_full()
                                         .bg(if on { pal.jade_soft } else { pal.glass_pill }).border_1()
                                         .border_color(if on { pal.jade_ok } else { pal.glass_border })
                                         .font_family(mono_font_family()).font_features(tabular_nums()).text_size(px(10.0))
                                         .text_color(if on { pal.jade_ok } else { pal.ink_muted })
                                         .on_click(cx.listener(move |this, _, win, cx| { this.apply_action(WorkbenchAction::SetAirlockKFloor(k), "用户", win, cx); }))
-                                        .child(format!("k≥{}", k))
+                                        .child(if k == 0 { "关闭".to_string() } else { format!("k≥{}", k) })
                                 }))))
                         .child(div().flex().gap(px(8.0)).children(AirlockComplianceTier::ALL.into_iter().enumerate().map(|(ti, t)| {
                             let on = cur_tier == t;

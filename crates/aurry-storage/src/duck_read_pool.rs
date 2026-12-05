@@ -764,7 +764,7 @@ impl DuckReadConnections {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let probe_limit = max_rows.clamp(1, 100_000);
+        let probe_limit = max_rows.clamp(1, 5_000_000);
         let paged_sql = format!(
             "SELECT * FROM ({}) AS __aurry_ag LIMIT {}",
             last_sql,

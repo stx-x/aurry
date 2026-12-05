@@ -154,6 +154,7 @@ mod guard {
         ("ascii_pond.rs", include_str!("ascii_pond.rs")),
         ("asset_radar_view.rs", include_str!("asset_radar_view.rs")),
         ("control_assistant.rs", include_str!("control_assistant.rs")),
+        ("control_limits.rs", include_str!("control_limits.rs")),
         ("control_security.rs", include_str!("control_security.rs")),
         ("control_view.rs", include_str!("control_view.rs")),
         ("export_view.rs", include_str!("export_view.rs")),

@@ -35,7 +35,10 @@ pub use js_bridge::{
     ensure_sql_respects_ai_scope, is_table_ref_excluded, run_js_workbench_script,
     run_js_workbench_script_cancellable, run_js_workbench_script_with_airlock,
 };
-pub use js_sandbox::{JsSandboxOutput, run_js_cleaning_script, run_js_cleaning_script_cancellable};
+pub use js_sandbox::{
+    JsSandboxOutput, run_js_cleaning_script, run_js_cleaning_script_cancellable,
+    run_js_cleaning_script_with_limits,
+};
 pub use llm::{
     ChatMessage, LlmStreamOutput, ToolCallItem, ToolDefinition, probe_llm_endpoint_and_models,
     test_llm_connectivity,

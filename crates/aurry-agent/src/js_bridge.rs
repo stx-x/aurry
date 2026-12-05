@@ -28,8 +28,8 @@ use crate::synthetic_shadow::{
     DEFAULT_SYNTH_ROW_COUNT, SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables,
 };
 
-const JS_WORKBENCH_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const JS_WORKBENCH_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_JS_WORKBENCH_MEMORY_MB: usize = 128;
+const DEFAULT_JS_WORKBENCH_STACK_MB: usize = 2;
 
 /// 影子草稿分区名（严格模式或主动预演时隔离写入，绝不污染用户正式分区）
 pub const SHADOW_STAGE_SCHEMA: &str = "__aurry_stage";
@@ -54,10 +54,24 @@ pub struct JsWorkbenchConfig {
     pub max_bridge_calls: usize,
     /// Airlock v3 合规档位（StrictAudit / ZeroKnowledgeShadow 下 QuickJS VM 物理零明文）
     pub airlock_tier: AirlockComplianceTier,
-    /// $k$-匿名聚合地板阈值（默认 5）
+    /// $k$-匿名聚合地板阈值（默认 5；0 或 1 = 关闭分组人数下限过滤）
     pub k_floor: usize,
     /// 未纳入 AI 可见范围的表清单（白名单/作用域诚实强制拦截）
     pub excluded_tables: Vec<String>,
+    /// QuickJS 内存上限 MiB（默认 128，0 = 不限）
+    pub memory_limit_mb: usize,
+    /// QuickJS 调用栈上限 MiB（默认 2，0 = 不限）
+    pub stack_limit_mb: usize,
+    /// QuickJS 单次读表/SQL 返回行数上限（默认 100000，0 = 不限/最多 500 万行）
+    pub max_sql_rows: u64,
+    /// QuickJS 标准输出发往大模型的字符上限（0 = 自动按涉密/内网分级）
+    pub stdout_max_chars: usize,
+    /// QuickJS 标准输出发往大模型的行数上限（0 = 自动分级）
+    pub stdout_max_lines: usize,
+    /// 绝密零知识影子表合成行数（默认 200）
+    pub synth_shadow_rows: usize,
+    /// 结构基因 DNA 抽样行数（默认 2000，0 = 全表/上限 20 万行）
+    pub dna_sample_rows: u64,
 }
 
 impl Default for JsWorkbenchConfig {
@@ -72,6 +86,13 @@ impl Default for JsWorkbenchConfig {
             airlock_tier: AirlockComplianceTier::StrictAudit,
             k_floor: 5,
             excluded_tables: Vec::new(),
+            memory_limit_mb: DEFAULT_JS_WORKBENCH_MEMORY_MB,
+            stack_limit_mb: DEFAULT_JS_WORKBENCH_STACK_MB,
+            max_sql_rows: 100_000,
+            stdout_max_chars: 0,
+            stdout_max_lines: 0,
+            synth_shadow_rows: DEFAULT_SYNTH_ROW_COUNT,
+            dna_sample_rows: 2_000,
         }
     }
 }
@@ -303,7 +324,12 @@ impl BridgeRuntimeState {
     ) -> Result<aurry_proto::SheetPage> {
         let read_pool = self.kernel.read_pool();
         let col_sens = self.kernel.column_highest_sensitivities();
-        let mut page = read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_sens)?;
+        let row_cap = if self.cfg.max_sql_rows == 0 {
+            5_000_000
+        } else {
+            self.cfg.max_sql_rows.clamp(1, 5_000_000)
+        };
+        let mut page = read_pool.query_readonly_on_agent(sql, max_rows.clamp(1, row_cap), &col_sens)?;
         let (known_secrets, explicit_non_secrets) =
             self.kernel.known_secret_and_public_override_columns();
         propagate_secret_taint_to_columns_ext(
@@ -587,11 +613,16 @@ impl BridgeRuntimeState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
+                let sql_row_cap = if self.cfg.max_sql_rows == 0 {
+                    5_000_000
+                } else {
+                    self.cfg.max_sql_rows.clamp(1, 5_000_000)
+                };
                 let limit = payload
                     .get("limit")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(10_000)
-                    .clamp(1, 100_000);
+                    .clamp(1, sql_row_cap);
                 if query.is_empty() {
                     bail!("aurry.sql(query) 不能为空");
                 }
@@ -688,7 +719,7 @@ impl BridgeRuntimeState {
                             let synth_tables = ensure_synthetic_shadow_tables(
                                 &self.kernel,
                                 self.cfg.k_floor,
-                                DEFAULT_SYNTH_ROW_COUNT,
+                                self.cfg.synth_shadow_rows.max(10),
                             )?;
                             let (synth_sql, _) = rewrite_sql_tables_to_schema(
                                 query,
@@ -770,11 +801,16 @@ impl BridgeRuntimeState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
+                let table_row_cap = if self.cfg.max_sql_rows == 0 {
+                    5_000_000
+                } else {
+                    self.cfg.max_sql_rows.clamp(1, 5_000_000)
+                };
                 let limit = payload
                     .get("limit")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(20_000)
-                    .clamp(1, 100_000) as usize;
+                    .clamp(1, table_row_cap) as usize;
                 if source.is_empty() {
                     bail!("source 不能为空");
                 }
@@ -787,7 +823,7 @@ impl BridgeRuntimeState {
                     let synth_tables = ensure_synthetic_shadow_tables(
                         &self.kernel,
                         self.cfg.k_floor,
-                        DEFAULT_SYNTH_ROW_COUNT,
+                        self.cfg.synth_shadow_rows.max(10),
                     )?;
                     let clean_name = source
                         .trim_matches('"')
@@ -944,7 +980,7 @@ impl BridgeRuntimeState {
                 let sample_rows = payload
                     .get("max_sample_rows")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(2_000);
+                    .unwrap_or(self.cfg.dna_sample_rows);
                 let dna = compute_table_structural_dna(
                     &self.kernel,
                     table,
@@ -1048,9 +1084,11 @@ impl BridgeRuntimeState {
                             // 涉密列极值绝不进入 Python 内存；桶标签经空气锁代号化并满足 k-匿名地板
                             prof.numeric = None;
                             prof.temporal = None;
-                            let k_min = self.cfg.k_floor.max(3) as u64;
+                            let k_min = self.cfg.k_floor.max(1) as u64;
                             if let Some(mut airlock) = self.airlock.take() {
-                                prof.buckets.retain(|b| b.count >= k_min);
+                                if k_min > 1 {
+                                    prof.buckets.retain(|b| b.count >= k_min);
+                                }
                                 for b in &mut prof.buckets {
                                     b.label = airlock.mask_secret_cell(&col_nm, &b.label);
                                 }
@@ -2620,6 +2658,10 @@ pub fn run_js_workbench_script_with_airlock(
     let timeout_secs = cfg.timeout_secs;
     let local_trusted = cfg.local_trusted_context;
     let posture = cfg.posture;
+    let mem_limit_mb = cfg.memory_limit_mb;
+    let stack_limit_mb = cfg.stack_limit_mb;
+    let stdout_max_chars = cfg.stdout_max_chars;
+    let stdout_max_lines = cfg.stdout_max_lines;
     let started = Instant::now();
     let effective_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
@@ -2666,6 +2708,8 @@ pub fn run_js_workbench_script_with_airlock(
                 state_worker,
                 cancel_worker,
                 deadline_instant,
+                mem_limit_mb,
+                stack_limit_mb,
             );
             let _ = tx.send(res);
         })
@@ -2716,12 +2760,14 @@ pub fn run_js_workbench_script_with_airlock(
     let mut tainted: Vec<String> = guard.tainted_secret_cols.iter().cloned().collect();
     tainted.sort();
 
-    // 双域 Egress 出口熔断：公网模式严格限制字符与涉密行数，本地/内网模式放开上限
+    // 双域 Egress 出口熔断：支持用户自定义输出配额，0 时按公网/涉密/内网自动分级
     let (stdout_log, stdout_truncated) = apply_egress_stdout_budget(
         &raw.stdout,
         posture,
         local_trusted,
         !tainted.is_empty(),
+        stdout_max_chars,
+        stdout_max_lines,
     );
 
     Ok(JsWorkbenchOutput {
@@ -2748,10 +2794,20 @@ fn execute_js_workbench_vm(
     state: Arc<Mutex<BridgeRuntimeState>>,
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
+    memory_limit_mb: usize,
+    stack_limit_mb: usize,
 ) -> Result<RawWorkbenchPayload> {
     let rt = Runtime::new().map_err(|e| anyhow!("初始化 QuickJS 运行时失败：{}", e))?;
-    rt.set_memory_limit(JS_WORKBENCH_MEMORY_LIMIT_BYTES);
-    rt.set_max_stack_size(JS_WORKBENCH_STACK_LIMIT_BYTES);
+    if memory_limit_mb == 0 {
+        rt.set_memory_limit(usize::MAX);
+    } else {
+        rt.set_memory_limit(memory_limit_mb.saturating_mul(1024 * 1024));
+    }
+    if stack_limit_mb == 0 {
+        rt.set_max_stack_size(0);
+    } else {
+        rt.set_max_stack_size(stack_limit_mb.saturating_mul(1024 * 1024));
+    }
 
     let cancel_cb = cancel.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
@@ -2822,19 +2878,23 @@ fn apply_egress_stdout_budget(
     posture: SecurityPosture,
     local_trusted: bool,
     touched_secret: bool,
+    override_chars: usize,
+    override_lines: usize,
 ) -> (String, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (String::new(), false);
     }
 
-    let (char_limit, line_limit) = if local_trusted || posture == SecurityPosture::TrustedIntranet {
+    let (auto_chars, auto_lines) = if local_trusted || posture == SecurityPosture::TrustedIntranet {
         (32_000usize, 500usize)
     } else if touched_secret {
         (4_800usize, 60usize)
     } else {
         (12_000usize, 200usize)
     };
+    let char_limit = if override_chars > 0 { override_chars } else { auto_chars };
+    let line_limit = if override_lines > 0 { override_lines } else { auto_lines };
 
     let lines: Vec<&str> = trimmed.lines().collect();
     let mut clipped = if lines.len() > line_limit {

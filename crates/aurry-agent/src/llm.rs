@@ -282,18 +282,23 @@ where
         );
     }
 
+    let runtime_limits = kernel.latest_snapshot().settings.runtime_limits.clone();
     let mut last_err: Option<anyhow::Error> = None;
-    let max_attempts = 3usize;
+    let max_attempts = runtime_limits.llm_max_retries.clamp(1, 10);
+    let connect_timeout_secs = runtime_limits.llm_connect_timeout_secs.max(3);
+    let read_timeout_secs = runtime_limits.llm_read_timeout_secs;
     for attempt in 0..max_attempts {
         if cancel.load(Ordering::Relaxed) || cancel_token.is_cancelled() {
             bail!("已按用户要求制止生成");
         }
         // 第 1 次走默认协议协商；若遇代理/网关 HTTP/2 RST_STREAM 或分块流中断，重试自动降级为 HTTP/1.1 直连并开启 TCP 保活
         let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(connect_timeout_secs))
             .tcp_keepalive(Some(Duration::from_secs(20)))
             .pool_idle_timeout(Duration::from_secs(30));
+        if read_timeout_secs > 0 {
+            builder = builder.read_timeout(Duration::from_secs(read_timeout_secs));
+        }
         if attempt >= 1 {
             builder = builder.http1_only();
         }

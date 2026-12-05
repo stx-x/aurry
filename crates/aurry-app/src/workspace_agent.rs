@@ -391,12 +391,20 @@ impl AurryWorkspace {
 
         let kernel = self.kernel.clone();
         let script_bg = script.clone();
+        let lim = &self.snapshot.settings.runtime_limits;
         let cfg = JsWorkbenchConfig {
             posture: aurry_proto::SecurityPosture::TrustedIntranet,
             approval_mode: self.snapshot.settings.llm_config.tool_approval_mode,
             local_trusted_context: true,
-            timeout_secs: 0,
-            max_bridge_calls: 0,
+            timeout_secs: lim.js_workbench_timeout_secs,
+            max_bridge_calls: lim.js_max_bridge_calls,
+            memory_limit_mb: lim.js_memory_limit_mb,
+            stack_limit_mb: lim.js_stack_limit_mb,
+            max_sql_rows: lim.js_max_sql_rows,
+            stdout_max_chars: lim.llm_stdout_max_chars,
+            stdout_max_lines: lim.llm_stdout_max_lines,
+            synth_shadow_rows: lim.synth_shadow_rows,
+            dna_sample_rows: lim.dna_sample_rows,
             ..Default::default()
         };
         let (tx, rx) = tokio::sync::oneshot::channel();

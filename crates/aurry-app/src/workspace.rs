@@ -46,6 +46,7 @@ pub(crate) enum ControlSection {
     General,
     Security,
     Assistant,
+    Limits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1442,11 +1443,14 @@ impl AurryWorkspace {
                 });
             }
             WorkbenchAction::SetAirlockKFloor(k) => {
-                let kc = (*k).clamp(3, 50);
+                let kc = (*k).min(10_000);
                 self.snapshot.settings.airlock_k_floor = kc;
-                self.kernel.patch_latest_snapshot(move |s| {
-                    s.settings.airlock_k_floor = kc;
-                });
+                self.kernel.patch_latest_snapshot(move |s| s.settings.airlock_k_floor = kc);
+            }
+            WorkbenchAction::UpdateRuntimeLimits(limits) => {
+                let l = limits.clone();
+                self.snapshot.settings.runtime_limits = l.clone();
+                self.kernel.patch_latest_snapshot(move |s| s.settings.runtime_limits = l.clone());
             }
             WorkbenchAction::UpdateLlmConfig {
                 config,

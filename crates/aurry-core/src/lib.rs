@@ -20,7 +20,7 @@ use aurry_proto::{
 use aurry_storage::{
     DiscoveredImportSource, DuckReadConnections, DuckStore, EphemeralSecret, MetaStore,
     ParsedRawSheet, RawCell, StreamedExcelDescriptor, detect_header_row,
-    discover_file_sources_with_temp_dir, expand_import_paths, is_supported_tabular_path,
+    discover_file_sources_with_limits, expand_import_paths_with_depth, is_supported_tabular_path,
     parse_clipboard_grid, quote_ident, sanitize_table_name,
 };
 
@@ -221,6 +221,9 @@ impl WorkbenchKernel {
         meta: MetaStore,
         resume_fallback_notice: Option<(PathBuf, String)>,
     ) -> Self {
+        if let Ok(settings) = meta.load_settings() {
+            duck.apply_runtime_limits(&settings.runtime_limits);
+        }
         Self {
             duck,
             meta,
@@ -536,6 +539,9 @@ impl WorkbenchKernel {
                 self.duck.graceful_shutdown();
                 let _ = self.meta.clear_memory_ephemeral_marks();
                 self.duck = DuckStore::open_in_memory()?;
+                if let Ok(s) = self.meta.load_settings() {
+                    self.duck.apply_runtime_limits(&s.runtime_limits);
+                }
                 self.invalidate_catalog_cache();
                 self.invalidate_meta_all();
                 self.focused_table = None;
@@ -562,6 +568,9 @@ impl WorkbenchKernel {
                 self.clear_import_session_state();
                 self.duck.graceful_shutdown();
                 self.duck = DuckStore::open_user_file(&path, create)?;
+                if let Ok(s) = self.meta.load_settings() {
+                    self.duck.apply_runtime_limits(&s.runtime_limits);
+                }
                 self.restore_persisted_attached_databases();
                 self.invalidate_catalog_cache();
                 self.invalidate_meta_all();
@@ -592,6 +601,9 @@ impl WorkbenchKernel {
                 self.duck.export_memory_to_file(&path)?;
                 self.duck.graceful_shutdown();
                 self.duck = DuckStore::open_user_file(&path, false)?;
+                if let Ok(s) = self.meta.load_settings() {
+                    self.duck.apply_runtime_limits(&s.runtime_limits);
+                }
                 let new_key = self.duck.db_key();
                 let new_cat = self.duck.primary_catalog().to_string();
                 let new_label = self.duck.kind().display_title();
@@ -1296,7 +1308,13 @@ impl WorkbenchKernel {
                 }
             }
             WorkbenchAction::StageImportFiles { paths } => {
-                let expanded = expand_import_paths(&paths);
+                let limits = self
+                    .meta
+                    .load_settings()
+                    .map(|s| s.runtime_limits)
+                    .unwrap_or_default();
+                let expanded =
+                    expand_import_paths_with_depth(&paths, limits.import_max_folder_depth);
                 if expanded.is_empty() {
                     bail!("未找到可导入的数据文件（支持 Excel / WPS .et / CSV / TSV / Parquet / JSON / ZIP）");
                 }
@@ -1317,11 +1335,12 @@ impl WorkbenchKernel {
 
                 let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
                 for file_path in expanded {
-                    match discover_file_sources_with_temp_dir(
+                    match discover_file_sources_with_limits(
                         &file_path,
                         &vault_secrets,
                         None,
                         spill_dir.as_deref(),
+                        &limits,
                     ) {
                         Ok(sources) => {
                             for src in sources {
@@ -1345,10 +1364,11 @@ impl WorkbenchKernel {
                                         }
                                     }
                                     DiscoveredImportSource::StreamedExcelFile(pending) => {
-                                        match self.duck.stage_streamed_excel_file(
+                                        match self.duck.stage_streamed_excel_file_with_sample(
                                             &pending,
                                             &vault_secrets,
                                             None,
+                                            limits.import_excel_sample_rows,
                                         ) {
                                             Ok((pairs, maybe_locked)) => {
                                                 for (staged, desc) in pairs {
@@ -1479,12 +1499,18 @@ impl WorkbenchKernel {
                     .meta
                     .list_vault_password_secrets()
                     .unwrap_or_default();
+                let limits = self
+                    .meta
+                    .load_settings()
+                    .map(|s| s.runtime_limits)
+                    .unwrap_or_default();
                 let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
-                let discovered = discover_file_sources_with_temp_dir(
+                let discovered = discover_file_sources_with_limits(
                     &target_locked.path,
                     &vault_secrets,
                     Some(&password),
                     spill_dir.as_deref(),
+                    &limits,
                 )?;
 
                 let mut unlocked_any = false;
@@ -1501,11 +1527,13 @@ impl WorkbenchKernel {
                             unlocked_any = true;
                         }
                         DiscoveredImportSource::StreamedExcelFile(pending) => {
-                            let (pairs, _still_locked) = self.duck.stage_streamed_excel_file(
-                                &pending,
-                                &vault_secrets,
-                                Some(&password),
-                            )?;
+                            let (pairs, _still_locked) =
+                                self.duck.stage_streamed_excel_file_with_sample(
+                                    &pending,
+                                    &vault_secrets,
+                                    Some(&password),
+                                    limits.import_excel_sample_rows,
+                                )?;
                             for (staged, desc) in pairs {
                                 self.import_streamed_excel
                                     .insert(staged.id.clone(), desc);
@@ -1590,6 +1618,11 @@ impl WorkbenchKernel {
                     }
                 }
                 let tried_count = all_secrets.len();
+                let limits = self
+                    .meta
+                    .load_settings()
+                    .map(|s| s.runtime_limits)
+                    .unwrap_or_default();
                 let spill_dir = self.duck.spill_temp_dir().map(Path::to_path_buf);
 
                 let mut unlocked_files_total = 0usize;
@@ -1606,11 +1639,12 @@ impl WorkbenchKernel {
                     let mut round_unlocked = 0usize;
 
                     for mut target_locked in pending {
-                        let discovered = match discover_file_sources_with_temp_dir(
+                        let discovered = match discover_file_sources_with_limits(
                             &target_locked.path,
                             &all_secrets,
                             None,
                             spill_dir.as_deref(),
+                            &limits,
                         ) {
                             Ok(d) => d,
                             Err(e) => {
@@ -1636,9 +1670,13 @@ impl WorkbenchKernel {
                                     }
                                 }
                                 DiscoveredImportSource::StreamedExcelFile(pending_xl) => {
-                                    if let Ok((pairs, still_locked)) = self
-                                        .duck
-                                        .stage_streamed_excel_file(&pending_xl, &all_secrets, None)
+                                    if let Ok((pairs, still_locked)) =
+                                        self.duck.stage_streamed_excel_file_with_sample(
+                                            &pending_xl,
+                                            &all_secrets,
+                                            None,
+                                            limits.import_excel_sample_rows,
+                                        )
                                     {
                                         for (staged, desc) in pairs {
                                             self.import_streamed_excel
@@ -1687,11 +1725,12 @@ impl WorkbenchKernel {
                                             continue;
                                         }
                                         let probe = [EphemeralSecret::new(cand.clone())];
-                                        if let Ok(items) = discover_file_sources_with_temp_dir(
+                                        if let Ok(items) = discover_file_sources_with_limits(
                                             &target_locked.path,
                                             &probe,
                                             None,
                                             spill_dir.as_deref(),
+                                            &limits,
                                         ) && items.iter().any(|s| {
                                             !matches!(s, DiscoveredImportSource::Locked(l) if l.path == target_locked.path)
                                         }) {
@@ -2362,6 +2401,11 @@ impl WorkbenchKernel {
             }
             WorkbenchAction::SetAirlockKFloor(k) => {
                 self.meta.patch_airlock_k_floor(k)?;
+                self.invalidate_meta_settings();
+            }
+            WorkbenchAction::UpdateRuntimeLimits(limits) => {
+                self.duck.apply_runtime_limits(&limits);
+                self.meta.patch_runtime_limits(limits)?;
                 self.invalidate_meta_settings();
             }
         }
@@ -3080,7 +3124,7 @@ impl WorkbenchKernel {
     pub fn execute_readonly_sql_for_bridge(&self, sql: &str, max_rows: u64) -> Result<SheetPage> {
         let col_highest_sens = self.all_column_highest_sensitivities();
         let pool = self.duck.read_pool().load_full();
-        pool.query_readonly_on_agent(sql, max_rows.clamp(1, 100_000), &col_highest_sens)
+        pool.query_readonly_on_agent(sql, max_rows.clamp(1, 5_000_000), &col_highest_sens)
     }
 
     /// 按表名或 `schema.table` 坐标解析当前库表引用
@@ -4367,6 +4411,30 @@ mod tests {
         assert!(!tamper_rec.chain_intact);
         let tamper_body = std::fs::read_to_string(&tamper_rec.path)?;
         assert!(tamper_body.contains("\"verdict\": \"TAMPER_DETECTED\""));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_limits_and_unbounded_k_floor_persist_across_reload() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let meta_path = tmp.path().join("meta.sqlite");
+        let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+
+        let custom = aurry_proto::RuntimeLimits::unrestricted();
+        kernel.dispatch(WorkbenchAction::UpdateRuntimeLimits(custom.clone()), "测试")?;
+        kernel.dispatch(WorkbenchAction::SetAirlockKFloor(0), "测试")?;
+        let snap1 = kernel.snapshot()?;
+        assert_eq!(snap1.settings.runtime_limits, custom);
+        assert_eq!(snap1.settings.airlock_k_floor, 0);
+        drop(kernel);
+
+        let reloaded = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+        let snap2 = reloaded.snapshot()?;
+        assert_eq!(snap2.settings.runtime_limits, custom);
+        assert_eq!(snap2.settings.airlock_k_floor, 0);
+        assert_eq!(snap2.settings.runtime_limits.import_max_folder_depth, 0);
+        assert_eq!(snap2.settings.runtime_limits.js_memory_limit_mb, 0);
+        assert_eq!(snap2.settings.runtime_limits.llm_read_timeout_secs, 0);
         Ok(())
     }
 }

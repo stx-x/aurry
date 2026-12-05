@@ -66,16 +66,14 @@ use crate::js_bridge::{
     JsWorkbenchConfig, ensure_sql_respects_ai_scope, is_table_ref_excluded,
     run_js_workbench_script_with_airlock,
 };
-use crate::js_sandbox::run_js_cleaning_script_cancellable;
+use crate::js_sandbox::run_js_cleaning_script_with_limits;
 use crate::llm::ToolDefinition;
 use crate::sql_guard::{
     classify_sql_ast, harden_secret_sql_for_airlock, propagate_secret_taint_to_columns_ext,
     rewrite_sql_tables_to_schema,
 };
 use crate::structural_dna::{compute_blinded_join_overlap, compute_table_structural_dna};
-use crate::synthetic_shadow::{
-    DEFAULT_SYNTH_ROW_COUNT, SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables,
-};
+use crate::synthetic_shadow::{SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables};
 
 /// 产出给右侧结果预览舱的结构化产物
 #[derive(Debug, Clone)]
@@ -610,13 +608,15 @@ pub fn execute_tool_call_cancellable(
                     );
                 }
             };
+            let lim_dna_rows = latest_snap.settings.runtime_limits.dna_sample_rows;
             let mut lines = Vec::new();
             let mut dna_emitted = 0usize;
             for (mut card_lines, sample_page, dna_target) in blocks {
                 lines.append(&mut card_lines);
                 if let Some(ref tbl_key) = dna_target
                     && dna_emitted < 4
-                    && let Ok(dna) = compute_table_structural_dna(kernel, tbl_key, 2_000, k_floor)
+                    && let Ok(dna) =
+                        compute_table_structural_dna(kernel, tbl_key, lim_dna_rows, k_floor)
                 {
                     lines.push(dna.to_llm_markdown());
                     dna_emitted += 1;
@@ -715,21 +715,33 @@ pub fn execute_tool_call_cancellable(
                 .or_else(|| args.get("script"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let timeout_secs = args
+            let latest_snap = kernel.latest_snapshot();
+            let lim = &latest_snap.settings.runtime_limits;
+            let arg_timeout = args
                 .get("timeout_secs")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-
-            let latest_snap = kernel.latest_snapshot();
+            let timeout_secs = if arg_timeout > 0 {
+                arg_timeout
+            } else {
+                lim.js_workbench_timeout_secs
+            };
             let wb_cfg = JsWorkbenchConfig {
                 posture,
                 approval_mode,
                 local_trusted_context,
                 timeout_secs,
-                max_bridge_calls: 0,
+                max_bridge_calls: lim.js_max_bridge_calls,
                 airlock_tier: latest_snap.settings.airlock_tier,
                 k_floor: latest_snap.settings.airlock_k_floor as usize,
                 excluded_tables: focus.excluded_tables.clone(),
+                memory_limit_mb: lim.js_memory_limit_mb,
+                stack_limit_mb: lim.js_stack_limit_mb,
+                max_sql_rows: lim.js_max_sql_rows,
+                stdout_max_chars: lim.llm_stdout_max_chars,
+                stdout_max_lines: lim.llm_stdout_max_lines,
+                synth_shadow_rows: lim.synth_shadow_rows,
+                dna_sample_rows: lim.dna_sample_rows,
             };
 
             let res = run_js_workbench_script_with_airlock(
@@ -1297,10 +1309,11 @@ pub fn execute_tool_call_cancellable(
                 && airlock_tier == aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow
                 && verdict.risk == ToolRiskLevel::L0ReadOnly
             {
+                let synth_row_count = latest_snap.settings.runtime_limits.synth_shadow_rows.max(10);
                 let synth_tables = match ensure_synthetic_shadow_tables(
                     kernel,
                     k_floor,
-                    DEFAULT_SYNTH_ROW_COUNT,
+                    synth_row_count,
                 ) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1335,8 +1348,8 @@ pub fn execute_tool_call_cancellable(
                     return match res {
                         Ok(page) => {
                             let mut lines = vec![format!(
-                                "【绝密零知识仿真沙箱 · __aurry_synth】已在 200 行零真值合成仿真表上跑通该 SQL（0 字节真实数据参与计算，耗时 {}ms，返回 {} 行）。",
-                                page.elapsed_ms, page.total_rows
+                                "【绝密零知识仿真沙箱 · __aurry_synth】已在 {} 行零真值合成仿真表上跑通该 SQL（0 字节真实数据参与计算，耗时 {}ms，返回 {} 行）。",
+                                synth_row_count, page.elapsed_ms, page.total_rows
                             )];
                             let headers: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
                             lines.push(format!("列定义：{}", headers.join(", ")));
@@ -1439,10 +1452,12 @@ pub fn execute_tool_call_cancellable(
                                 hardened.injected_k_floor,
                                 &mut page.columns,
                             );
+                            let lim = &latest_snap.settings.runtime_limits;
                             let mut llm_summary = format_page_for_llm(
                                 &page,
                                 posture,
                                 local_trusted_context,
+                                lim,
                                 &known_secrets,
                                 &explicit_non_secrets,
                                 airlock,
@@ -1536,9 +1551,11 @@ pub fn execute_tool_call_cancellable(
                 }
             } else {
                 // 统一并发宪章：完全无锁取得只读连接池与敏感度映射，直接走独立 agent_conn（0 阻塞 Actor / UI）
+                let lim = &latest_snap.settings.runtime_limits;
+                let probe_rows = (lim.llm_sql_preview_rows as u64).max(60);
                 let read_pool = kernel.read_pool();
                 let col_sens = kernel.column_highest_sensitivities();
-                let res = read_pool.query_readonly_on_agent(&exec_sql, 60, &col_sens);
+                let res = read_pool.query_readonly_on_agent(&exec_sql, probe_rows, &col_sens);
                 let ms = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(mut page) => {
@@ -1553,6 +1570,7 @@ pub fn execute_tool_call_cancellable(
                             &page,
                             posture,
                             local_trusted_context,
+                            lim,
                             &known_secrets,
                             &explicit_non_secrets,
                             airlock,
@@ -2285,13 +2303,18 @@ pub fn execute_tool_call_cancellable(
                 .or_else(|| args.get("python_script"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let latest_snap_scope = kernel.latest_snapshot();
+            let lim_js_rows = latest_snap_scope.settings.runtime_limits.js_max_sql_rows;
+            let row_upper = if lim_js_rows == 0 {
+                5_000_000u64
+            } else {
+                lim_js_rows.max(10)
+            };
             let max_rows = args
                 .get("max_input_rows")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5_000)
-                .clamp(10, 50_000) as usize;
-
-            let latest_snap_scope = kernel.latest_snapshot();
+                .clamp(10, row_upper) as usize;
             if let Err(e) = ensure_sql_respects_ai_scope(
                 source,
                 &latest_snap_scope.folio_cards,
@@ -2385,7 +2408,16 @@ pub fn execute_tool_call_cancellable(
                 }
             }
 
-            let js_res = run_js_cleaning_script_cancellable(script, in_headers, vm_rows, 12, cancel);
+            let lim = &latest_snap.settings.runtime_limits;
+            let js_res = run_js_cleaning_script_with_limits(
+                script,
+                in_headers,
+                vm_rows,
+                lim.js_clean_timeout_secs,
+                lim.js_memory_limit_mb,
+                lim.js_stack_limit_mb,
+                cancel,
+            );
             let mut js_out = match js_res {
                 Ok(o) => o,
                 Err(e) => {
@@ -2700,15 +2732,24 @@ pub fn execute_tool_call_cancellable(
                 );
             }
             if mode == "js" || mode == "javascript" || mode == "python" {
+                let latest_snap = kernel.latest_snapshot();
+                let lim = &latest_snap.settings.runtime_limits;
                 let wb_cfg = JsWorkbenchConfig {
                     posture: SecurityPosture::TrustedIntranet,
                     approval_mode,
                     local_trusted_context: true,
-                    timeout_secs: 0,
-                    max_bridge_calls: 0,
+                    timeout_secs: lim.js_workbench_timeout_secs,
+                    max_bridge_calls: lim.js_max_bridge_calls,
                     airlock_tier: aurry_proto::AirlockComplianceTier::Standard,
-                    k_floor: 5,
+                    k_floor: latest_snap.settings.airlock_k_floor as usize,
                     excluded_tables: focus.excluded_tables.clone(),
+                    memory_limit_mb: lim.js_memory_limit_mb,
+                    stack_limit_mb: lim.js_stack_limit_mb,
+                    max_sql_rows: lim.js_max_sql_rows,
+                    stdout_max_chars: lim.llm_stdout_max_chars,
+                    stdout_max_lines: lim.llm_stdout_max_lines,
+                    synth_shadow_rows: lim.synth_shadow_rows,
+                    dna_sample_rows: lim.dna_sample_rows,
                 };
                 let res = run_js_workbench_script_with_airlock(
                     &code,
@@ -2987,6 +3028,7 @@ fn format_page_for_llm(
     page: &aurry_proto::SheetPage,
     posture: SecurityPosture,
     local_trusted_context: bool,
+    limits: &aurry_proto::RuntimeLimits,
     known_secret_cols: &std::collections::HashSet<String>,
     explicit_non_secret_cols: &std::collections::HashSet<String>,
     airlock: &mut AirlockSession,
@@ -3017,19 +3059,29 @@ fn format_page_for_llm(
         .columns
         .iter()
         .any(|c| c.sensitivity == SensitivityLevel::Secret);
-    let max_sample_rows = if trusted_wide {
+    let auto_sample_rows = if trusted_wide {
         60
     } else if has_secret_col {
         12
     } else {
         20
     };
-    let max_cell_chars = if trusted_wide {
+    let max_sample_rows = if limits.llm_sql_preview_rows > 0 {
+        limits.llm_sql_preview_rows
+    } else {
+        auto_sample_rows
+    };
+    let auto_cell_chars = if trusted_wide {
         160
     } else if has_secret_col {
         64
     } else {
         80
+    };
+    let max_cell_chars = if limits.llm_cell_max_chars > 0 {
+        limits.llm_cell_max_chars
+    } else {
+        auto_cell_chars
     };
     let is_summarize_table = airlock_strict
         && page

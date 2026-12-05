@@ -278,6 +278,10 @@ jobs:
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "${hash}  ${zipName}" | Set-Content -Encoding ascii -NoNewline "release-assets\${zipName}.sha256"
           "`n" | Add-Content -Encoding ascii -NoNewline "release-assets\${zipName}.sha256"
+          $exeItem = Get-Item "${stageRoot}\aurry.exe"
+          $zipItem = Get-Item $zipPath
+          Write-Host ("MEASURED_WINDOWS_EXE_BYTES={0} ({1:N2} MB)" -f $exeItem.Length, ($exeItem.Length / 1MB))
+          Write-Host ("MEASURED_WINDOWS_ZIP_BYTES={0} ({1:N2} MB)" -f $zipItem.Length, ($zipItem.Length / 1MB))
           Get-ChildItem release-assets
 
       - name: Upload platform release assets

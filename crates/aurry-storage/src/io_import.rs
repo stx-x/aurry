@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aurry_proto::{
-    ImportStorageMode, LockedImportFile, SensitivityLevel, SheetColumn, StagedImportTable,
+    ImportStorageMode, LockedImportFile, RuntimeLimits, SensitivityLevel, SheetColumn,
+    StagedImportTable,
 };
 use calamine::{Data, Range, Reader, open_workbook_auto, open_workbook_auto_from_rs};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -19,7 +20,6 @@ use crate::EphemeralSecret;
 use crate::cn_format::{classify_column_sensitivity, soften_secret_preview};
 use crate::duck_store::quote_ident;
 
-const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FOLDER_DEPTH: usize = 2;
 /// 超过该体积的本地 CSV/TSV 文件自动切换为 DuckDB 原生 C++ 流式 `read_csv`（零全文件堆加载，杜绝 8GB 机器 OOM）
 pub const BIG_CSV_NATIVE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
@@ -187,17 +187,28 @@ pub fn is_supported_tabular_path(path: &Path) -> bool {
     )
 }
 
-/// 展开用户拖入或选择的路径集合（支持文件与目录递归扫描）
+/// 展开用户拖入或选择的路径集合（支持文件与目录递归扫描，默认深度 2 层）
 pub fn expand_import_paths(inputs: &[PathBuf]) -> Vec<PathBuf> {
+    expand_import_paths_with_depth(inputs, MAX_FOLDER_DEPTH)
+}
+
+/// 按可配置递归深度展开路径集合（`max_depth == 0` 表示不限层数递归全部子目录，安全防护上限 64 层防符号链接死循环）
+pub fn expand_import_paths_with_depth(inputs: &[PathBuf], max_depth: usize) -> Vec<PathBuf> {
+    let effective_depth = if max_depth == 0 { 64 } else { max_depth };
     let mut out = Vec::new();
     for p in inputs {
-        collect_paths_recursive(p, 0, &mut out);
+        collect_paths_recursive(p, 0, effective_depth, &mut out);
     }
     out
 }
 
-fn collect_paths_recursive(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > MAX_FOLDER_DEPTH {
+fn collect_paths_recursive(
+    path: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth {
         return;
     }
     if path.is_dir() {
@@ -212,7 +223,7 @@ fn collect_paths_recursive(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
                 if name.starts_with('.') || name.starts_with("~$") || name == "__MACOSX" {
                     continue;
                 }
-                collect_paths_recursive(&child, depth + 1, out);
+                collect_paths_recursive(&child, depth + 1, max_depth, out);
             }
         }
     } else if path.is_file() && is_supported_tabular_path(path) {
@@ -226,7 +237,13 @@ pub fn discover_file_sources(
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
 ) -> Result<Vec<DiscoveredImportSource>> {
-    discover_file_sources_with_temp_dir(path, vault_passwords, explicit_password, None)
+    discover_file_sources_with_limits(
+        path,
+        vault_passwords,
+        explicit_password,
+        None,
+        &RuntimeLimits::default(),
+    )
 }
 
 /// 扫描并解析单个本地文件（可指定大 GBK CSV 流式转码缓存目录）
@@ -235,6 +252,23 @@ pub fn discover_file_sources_with_temp_dir(
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
     temp_dir: Option<&Path>,
+) -> Result<Vec<DiscoveredImportSource>> {
+    discover_file_sources_with_limits(
+        path,
+        vault_passwords,
+        explicit_password,
+        temp_dir,
+        &RuntimeLimits::default(),
+    )
+}
+
+/// 按用户配置的运行限额扫描并解析单个本地文件（支持自定义大 CSV 流式门槛与 ZIP 单文件体积上限）
+pub fn discover_file_sources_with_limits(
+    path: &Path,
+    vault_passwords: &[EphemeralSecret],
+    explicit_password: Option<&str>,
+    temp_dir: Option<&Path>,
+    limits: &RuntimeLimits,
 ) -> Result<Vec<DiscoveredImportSource>> {
     let file_name = path
         .file_name()
@@ -296,7 +330,8 @@ pub fn discover_file_sources_with_temp_dir(
         }
         "csv" | "tsv" | "txt" => {
             let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            if file_len >= BIG_CSV_NATIVE_THRESHOLD_BYTES {
+            let big_csv_threshold = limits.import_big_csv_threshold_mb.saturating_mul(1024 * 1024);
+            if big_csv_threshold == 0 || file_len >= big_csv_threshold {
                 let direct = probe_native_csv_source(path, temp_dir)?;
                 return Ok(vec![DiscoveredImportSource::DirectFile(direct)]);
             }
@@ -332,7 +367,13 @@ pub fn discover_file_sources_with_temp_dir(
                 temp_transcoded_file: None,
             })])
         }
-        "zip" => discover_zip_sources(path, &file_name, vault_passwords, explicit_password),
+        "zip" => discover_zip_sources(
+            path,
+            &file_name,
+            vault_passwords,
+            explicit_password,
+            limits.import_max_zip_entry_mb,
+        ),
         _ => bail!("暂不支持的文件格式：.{}", ext),
     }
 }
@@ -615,7 +656,13 @@ fn discover_zip_sources(
     zip_name: &str,
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
+    max_entry_mb: u64,
 ) -> Result<Vec<DiscoveredImportSource>> {
+    let max_entry_bytes = if max_entry_mb == 0 {
+        u64::MAX
+    } else {
+        max_entry_mb.saturating_mul(1024 * 1024)
+    };
     let file = fs::File::open(zip_path)
         .with_context(|| format!("打开压缩包失败：{}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -627,7 +674,7 @@ fn discover_zip_sources(
             Ok(e) => e,
             Err(_) => continue,
         };
-        if entry.is_dir() || entry.size() == 0 || entry.size() > MAX_ZIP_ENTRY_BYTES {
+        if entry.is_dir() || entry.size() == 0 || entry.size() > max_entry_bytes {
             continue;
         }
         // Windows 中文 ZIP 文件名防乱码解码（非 UTF-8 自动走 GB18030）
@@ -1442,6 +1489,22 @@ pub fn stage_streamed_excel_file_into_duck(
     vault_passwords: &[EphemeralSecret],
     explicit_password: Option<&str>,
 ) -> Result<StreamedExcelStageOutcome> {
+    stage_streamed_excel_file_into_duck_with_sample(
+        conn,
+        pending,
+        vault_passwords,
+        explicit_password,
+        EXCEL_SAMPLE_ROW_LIMIT,
+    )
+}
+
+pub fn stage_streamed_excel_file_into_duck_with_sample(
+    conn: &Connection,
+    pending: &PendingExcelFile,
+    vault_passwords: &[EphemeralSecret],
+    explicit_password: Option<&str>,
+    excel_sample_rows: usize,
+) -> Result<StreamedExcelStageOutcome> {
     let mut encoding_note = if matches!(pending.ext.as_str(), "et" | "ett") {
         "WPS 表格 (.et) · 流式直灌".to_string()
     } else {
@@ -1486,6 +1549,7 @@ pub fn stage_streamed_excel_file_into_duck(
                     None,
                     None,
                     true,
+                    excel_sample_rows,
                 )? {
                     staged_pairs.push((staged, desc));
                 }
@@ -1586,6 +1650,7 @@ pub fn stage_streamed_excel_file_into_duck(
                     None,
                     None,
                     true,
+                    excel_sample_rows,
                 )? {
                     staged_pairs.push((staged, desc));
                 }
@@ -1628,6 +1693,7 @@ pub fn restage_streamed_excel_sheet_into_duck(
             existing_target_name,
             existing_schema,
             selected,
+            EXCEL_SAMPLE_ROW_LIMIT,
         )?
         .ok_or_else(|| anyhow!("工作表「{}」在指定表头行后无有效数据", desc.sheet_name))
     } else {
@@ -1645,6 +1711,7 @@ pub fn restage_streamed_excel_sheet_into_duck(
             existing_target_name,
             existing_schema,
             selected,
+            EXCEL_SAMPLE_ROW_LIMIT,
         )?
         .ok_or_else(|| anyhow!("工作表「{}」在指定表头行后无有效数据", desc.sheet_name))
     }
@@ -1661,14 +1728,19 @@ fn stream_calamine_range_into_duck(
     existing_target_name: Option<&str>,
     existing_schema: Option<&str>,
     selected: bool,
+    excel_sample_rows: usize,
 ) -> Result<Option<StagedImportTable>> {
     let total_height = range.height();
     if total_height == 0 {
         return Ok(None);
     }
 
-    // 仅采样前 EXCEL_SAMPLE_ROW_LIMIT 行做表头探测、类型推断与涉密分析（~100KB，绝不拷贝整表！）
-    let sample_cap = total_height.min(EXCEL_SAMPLE_ROW_LIMIT);
+    // 按用户配置的采样行数做表头探测、类型推断与涉密分析（0 = 全表采样）
+    let sample_cap = if excel_sample_rows == 0 {
+        total_height
+    } else {
+        total_height.min(excel_sample_rows.max(10))
+    };
     let mut sample_rows: Vec<Vec<RawCell>> = Vec::with_capacity(sample_cap);
     for row in range.rows().take(sample_cap) {
         sample_rows.push(row.iter().map(calamine_cell_to_raw).collect());
@@ -2555,5 +2627,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn configurable_folder_depth_supports_deep_and_unlimited_recursion() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("aurry-depth-test-{}", Uuid::new_v4().simple()));
+        let deep_dir = tmp_root.join("L1").join("L2").join("L3").join("L4");
+        fs::create_dir_all(&deep_dir).unwrap();
+        let shallow_csv = tmp_root.join("L1").join("a.csv");
+        let deep_csv = deep_dir.join("deep.csv");
+        fs::write(&shallow_csv, "a,b\n1,2\n").unwrap();
+        fs::write(&deep_csv, "a,b\n3,4\n").unwrap();
+
+        let d2 = expand_import_paths_with_depth(std::slice::from_ref(&tmp_root), 2);
+        assert_eq!(d2.len(), 1, "默认深度 2 仅应扫描到 L1/a.csv");
+        assert!(d2.contains(&shallow_csv));
+
+        let unlimited = expand_import_paths_with_depth(std::slice::from_ref(&tmp_root), 0);
+        assert_eq!(unlimited.len(), 2, "深度设为 0（不限）应递归扫出深层 L4/deep.csv");
+        assert!(unlimited.contains(&deep_csv));
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

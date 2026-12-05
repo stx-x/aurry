@@ -225,7 +225,7 @@ pub fn compute_structural_dna_from_page(
     explicit_cols: Option<&[SheetColumn]>,
     k_floor: usize,
 ) -> TableStructuralDna {
-    let k_floor = k_floor.clamp(3, 50);
+    let k_floor = if k_floor <= 1 { 1 } else { k_floor.min(10_000) };
     let sampled_rows = page.rows.len() as u64;
     let mut columns_dna = Vec::with_capacity(page.columns.len());
 
@@ -493,7 +493,11 @@ pub fn compute_table_structural_dna(
         Ok::<_, anyhow::Error>((tref, cols, rows))
     })??;
 
-    let sample_limit = max_sample_rows.clamp(100, 10_000);
+    let sample_limit = if max_sample_rows == 0 {
+        200_000
+    } else {
+        max_sample_rows.clamp(50, 200_000)
+    };
     let qual = tbl_ref.qualified_sql();
     let read_pool = kernel.read_pool();
     let col_sens = kernel.column_highest_sensitivities();
@@ -541,7 +545,11 @@ pub fn compute_blinded_join_overlap(
         Ok::<_, anyhow::Error>((l, r))
     })??;
 
-    let limit = max_rows.clamp(200, 50_000);
+    let limit = if max_rows == 0 {
+        200_000
+    } else {
+        max_rows.clamp(50, 500_000)
+    };
     let read_pool = kernel.read_pool();
     let col_sens = kernel.column_highest_sensitivities();
 

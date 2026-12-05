@@ -1941,7 +1941,11 @@ pub fn build_context_lens_snapshot(
     snap: &WorkbenchSnapshot,
     focus: &FocusContext,
 ) -> AgentContextLensSnapshot {
-    let limit = snap.settings.llm_config.context_table_limit.clamp(4, 200);
+    let limit = if snap.settings.llm_config.context_table_limit == 0 {
+        usize::MAX
+    } else {
+        snap.settings.llm_config.context_table_limit.max(1)
+    };
     let mut visible_tables = Vec::new();
     let mut excluded_count = 0usize;
     let mut armed_secret_columns = 0usize;
@@ -2119,18 +2123,32 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
                     "8. 【公网空气锁 · 标准均衡档】涉密列所有单元格真值均已被替换为可逆会话代号（⟨人名_01⟩ / ⟨密数_01⟩ / FF1 密文），并拦截 `LIKE`/切片盲注；如需看脏格式与关联重合度请调用 `inspect_tables`（自动附零真值结构基因 DNA 与 `join_check`）。".to_string()
                 }
                 aurry_proto::AirlockComplianceTier::StrictAudit => {
+                    let k = snap.settings.airlock_k_floor;
+                    let k_clause = if k >= 2 {
+                        format!(
+                            "对涉密列按公开维度分组做 `SUM`/`AVG`/`MEDIAN` 会自动注入 `HAVING COUNT(*) >= {}`（小样本分组自动隐藏）",
+                            k
+                        )
+                    } else {
+                        "当前用户已关闭 k-匿名最小分组人数过滤，允许任意样本量分组聚合".to_string()
+                    };
                     format!(
-                        "8. 【公网空气锁 · 严格防推断档（k≥{}）】\n\
+                        "8. 【公网空气锁 · 严格防推断档（{}）】\n\
                            - 零真值结构基因：`inspect_tables` / `aurry.dna(table)` 会返回 0 明文的模式骨架（如 `_DDD-DDDD-DDDD_`、`¥DD,DDD.DD`）、脏数据雷达与粗化分位，`join_check` / `aurry.joinOverlap(...)` 可用盲化哈希精准诊断跨表关联重合度；\n\
-                           - SQL 策略闸门：严禁对涉密列使用 `LIKE` / `SUBSTR` / `= '明文'` / `> 阈值` 等盲注试探，严禁 `MAX`/`MIN`/`STRING_AGG`；对涉密列按公开维度分组做 `SUM`/`AVG`/`MEDIAN` 会自动注入 `HAVING COUNT(*) >= {}`（小样本分组自动隐藏）；如需按前序已返回的代号查询请原样保留 `⟨人名_01⟩` 等代号，内核会自动本地反译；\n\
+                           - SQL 策略闸门：严禁对涉密列使用 `LIKE` / `SUBSTR` / `= '明文'` / `> 阈值` 等盲注试探，严禁 `MAX`/`MIN`/`STRING_AGG`；{}；如需按前序已返回的代号查询请原样保留 `⟨人名_01⟩` 等代号，内核会自动本地反译；\n\
                            - QuickJS 物理零明文：沙箱内涉密文本/证件均为确定性代号、涉密数值为保序同比例盲化值（占比/排名/增长率/Z-score 100% 精准）；调用 `aurry.saveSqlTable` / `saveTable` / `chart` 时内核会自动在本地还原真值呈现给用户。",
-                        snap.settings.airlock_k_floor, snap.settings.airlock_k_floor
+                        if k >= 2 { format!("k≥{}", k) } else { "分组人数不限".to_string() },
+                        k_clause
                     )
                 }
                 aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow => {
-                    "8. 【公网空气锁 · 绝密零知识仿真沙箱档】\n\
-                       - 信息论零泄露：你只能看到真实表的结构定义与零真值结构基因 DNA；所有 `execute_sql` 与 `aurry.sql/readTable` 查询均会被内核透明路由至基于结构基因合成的 200 行仿真假表（`__aurry_synth`），0 字节真实数据或真实统计值会发往云端；\n\
-                       - 两阶段交付：请先在仿真表上把 SQL 或 JS 剧本完整跑通并核验语法与清洗逻辑，确认无误后调用 `execute_on_real_data(title, mode='sql'|'js', code=...)` 弹出人工审批卡片；用户点击批准后，本机内核会直接在真实全量表上全速运行并将真实结果仅呈现给用户本人。".to_string()
+                    let synth_n = snap.settings.runtime_limits.synth_shadow_rows.max(10);
+                    format!(
+                        "8. 【公网空气锁 · 绝密零知识仿真沙箱档】\n\
+                           - 信息论零泄露：你只能看到真实表的结构定义与零真值结构基因 DNA；所有 `execute_sql` 与 `aurry.sql/readTable` 查询均会被内核透明路由至基于结构基因合成的 {} 行仿真假表（`__aurry_synth`），0 字节真实数据或真实统计值会发往云端；\n\
+                           - 两阶段交付：请先在仿真表上把 SQL 或 JS 剧本完整跑通并核验语法与清洗逻辑，确认无误后调用 `execute_on_real_data(title, mode='sql'|'js', code=...)` 弹出人工审批卡片；用户点击批准后，本机内核会直接在真实全量表上全速运行并将真实结果仅呈现给用户本人。",
+                        synth_n
+                    )
                 }
             }
         },
@@ -2273,11 +2291,12 @@ pub fn build_dynamic_workspace_state(
         ));
     }
 
-    let base_limit = cfg.context_table_limit.clamp(4, 200);
-    let detail_limit = if local_trusted {
-        (base_limit * 2).min(64)
+    let detail_limit = if cfg.context_table_limit == 0 {
+        usize::MAX
+    } else if local_trusted {
+        cfg.context_table_limit.saturating_mul(2).max(16)
     } else {
-        base_limit.min(24)
+        cfg.context_table_limit.max(1)
     };
     let active_key = focus
         .active_table
