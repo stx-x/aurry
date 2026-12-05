@@ -1,9 +1,13 @@
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use aurry_proto::{CompletionKind, SchemaCompletionItem};
 use aurry_storage::cn_format::matches_pinyin_query;
+use gpui_kit::base::input::{
+    FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, InputHighlighterFactory,
+};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     CompletionProvider, EditorState, Position, Rope, RopeExt as _, highlight_characters,
@@ -47,10 +51,15 @@ impl SqlLspCompletionProvider {
         Self { schema_items }
     }
 
-    pub fn attach(editor: &mut EditorState, schema_items: Arc<Mutex<Vec<SchemaCompletionItem>>>) {
+    pub fn attach(
+        editor: &mut EditorState,
+        schema_items: Arc<Mutex<Vec<SchemaCompletionItem>>>,
+        cx: &mut Context<EditorState>,
+    ) {
         let lsp = editor.lsp_mut();
         lsp.completion_provider = Some(Rc::new(Self::new(schema_items)));
         lsp.set_completion_highlighter(Rc::new(highlight_characters));
+        editor.set_highlighter_factory(sql_highlighter_factory(), cx);
     }
 }
 
@@ -212,4 +221,190 @@ pub fn clear_duckdb_diagnostics(ed: &mut EditorState, cx: &mut Context<EditorSta
         diags.clear();
         cx.notify();
     }
+}
+
+/// 零依赖纯 Rust DuckDB SQL 词法高亮器（替代 12.5 MB `tree-sitter-sequel` 静态解析表，体积 < 4 KB）
+struct SqlLexHighlighter {
+    tokens: Vec<(Range<usize>, &'static str)>,
+}
+
+const SQL_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "HAVING", "JOIN", "LEFT", "RIGHT",
+    "INNER", "OUTER", "FULL", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "NULL",
+    "LIKE", "ILIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "RECURSIVE",
+    "UNION", "ALL", "DISTINCT", "LIMIT", "OFFSET", "ASC", "DESC", "NULLS", "FIRST", "LAST",
+    "CREATE", "REPLACE", "TABLE", "VIEW", "SCHEMA", "TEMP", "TEMPORARY", "IF", "EXISTS",
+    "UPDATE", "SET", "DELETE", "INSERT", "INTO", "VALUES", "DROP", "ALTER", "RENAME", "TO",
+    "SUMMARIZE", "DESCRIBE", "SHOW", "PRAGMA", "EXPLAIN", "PIVOT", "UNPIVOT", "OVER",
+    "PARTITION", "QUALIFY", "CAST", "TRY_CAST", "TRUE", "FALSE", "USING", "RETURNING",
+    "COPY", "ATTACH", "DETACH", "CHECKPOINT", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION",
+    "EXCEPT", "INTERSECT", "WINDOW", "FILTER", "EXCLUDE",
+];
+
+fn tokenize_sql_spans(src: &str) -> Vec<(Range<usize>, &'static str)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        // 行注释 -- ...
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push((start..i, "comment"));
+            continue;
+        }
+        // 块注释 /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push((start..i, "comment"));
+            continue;
+        }
+        // 单引号字符串 '...'
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < n && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push((start..i, "string"));
+            continue;
+        }
+        // 双引号标识符 "..."（含中文列名/表名）
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < n && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push((start..i, "variable"));
+            continue;
+        }
+        // 数值字面量
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            out.push((start..i, "number"));
+            continue;
+        }
+        // 关键字 / 函数名
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            let mut look = i;
+            while look < n && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if SQL_KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word)) {
+                out.push((start..i, "keyword"));
+            } else if look < n && bytes[look] == b'(' {
+                out.push((start..i, "function"));
+            }
+            continue;
+        }
+        // 按 UTF-8 字符步进，避免切裂中文多字节字符
+        if let Some(ch) = src[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+impl InputHighlighter for SqlLexHighlighter {
+    fn language(&self) -> SharedString {
+        "sql".into()
+    }
+
+    fn update(
+        &mut self,
+        _edit: Option<InputEdit>,
+        text: &Rope,
+        _folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        self.tokens = tokenize_sql_spans(&text.to_string());
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut runs = Vec::new();
+        let mut cursor = range.start;
+        for (tok_range, kind) in &self.tokens {
+            if tok_range.end <= range.start {
+                continue;
+            }
+            if tok_range.start >= range.end {
+                break;
+            }
+            let s = tok_range.start.max(range.start);
+            let e = tok_range.end.min(range.end);
+            if s > cursor {
+                runs.push((cursor..s, HighlightStyle::default()));
+            }
+            if e > s {
+                runs.push((s..e, resolver.style(kind).unwrap_or_default()));
+                cursor = e;
+            }
+        }
+        if cursor < range.end {
+            runs.push((cursor..range.end, HighlightStyle::default()));
+        }
+        if runs.is_empty() {
+            runs.push((range.clone(), HighlightStyle::default()));
+        }
+        runs
+    }
+
+    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+pub fn sql_highlighter_factory() -> InputHighlighterFactory {
+    Rc::new(|lang: &str| {
+        if lang.eq_ignore_ascii_case("sql") {
+            Some(Box::new(SqlLexHighlighter { tokens: Vec::new() }))
+        } else {
+            None
+        }
+    })
 }

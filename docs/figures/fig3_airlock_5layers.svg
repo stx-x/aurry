@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440">
+  <defs>
+    <style>
+      text { font-family: 'PingFang SC', 'Heiti SC', 'Microsoft YaHei', sans-serif; }
+      .title { font-size: 16px; font-weight: 700; fill: #0F2942; }
+      .gt { font-size: 12.5px; font-weight: 700; fill: #FFFFFF; }
+      .bt { font-size: 12px; font-weight: 700; fill: #0F2942; }
+      .bs { font-size: 10.6px; fill: #334155; }
+      .side-t { font-size: 12px; font-weight: 700; fill: #1E4E79; }
+      .side-b { font-size: 10.5px; fill: #475569; }
+      .arr { stroke: #0F766E; stroke-width: 1.6; fill: none; marker-end: url(#ahg); }
+    </style>
+    <marker id="ahg" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#0F766E"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="440" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="480" y="30" text-anchor="middle" class="title">Aurry 五层本地脱敏与数据安全防护机制</text>
+
+  <!-- Left: 5 Layers -->
+  <rect x="24" y="48" width="600" height="64" rx="7" fill="#FFFFFF" stroke="#1E4E79" stroke-width="1.3"/>
+  <rect x="24" y="48" width="134" height="64" rx="7" fill="#1E4E79"/>
+  <text x="91" y="76" text-anchor="middle" class="gt">第一层 · 网络管控</text>
+  <text x="91" y="95" text-anchor="middle" style="font-size:10px;fill:#DBEAFE;">边界隔离</text>
+  <text x="172" y="72" class="bt">离线模式零外连 / 内网直连 IP 白名单与域名核验</text>
+  <text x="172" y="94" class="bs">离线模式下禁止任何网络请求；内网模式核验域名解析出的全部 IP，防止误连公网。</text>
+
+  <line x1="324" y1="112" x2="324" y2="124" class="arr"/>
+
+  <rect x="24" y="124" width="600" height="64" rx="7" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.3"/>
+  <rect x="24" y="124" width="134" height="64" rx="7" fill="#1D4ED8"/>
+  <text x="91" y="152" text-anchor="middle" class="gt">第二层 · 特征脱敏</text>
+  <text x="91" y="171" text-anchor="middle" style="font-size:10px;fill:#DBEAFE;">不传明细</text>
+  <text x="172" y="148" class="bt">仅传递字段格式特征与聚合区间，高密档使用模拟样表</text>
+  <text x="172" y="170" class="bs">只传递字段长度、字符类型和大致区间；高密档自动生成 200 行假数据供调试，原表不出本地。</text>
+
+  <line x1="324" y1="188" x2="324" y2="200" class="arr"/>
+
+  <rect x="24" y="200" width="600" height="64" rx="7" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.3"/>
+  <rect x="24" y="200" width="134" height="64" rx="7" fill="#0F766E"/>
+  <text x="91" y="228" text-anchor="middle" class="gt">第三层 · 加密替换</text>
+  <text x="91" y="247" text-anchor="middle" style="font-size:10px;fill:#CCFBF1;">发前替换 / 收后还原</text>
+  <text x="172" y="224" class="bt">NIST FF1 保格式替换 + 人名单位代号化 + 本地自动还原</text>
+  <text x="172" y="246" class="bs">外发前将身份证、手机、银行卡、姓名自动替换，返回时本地无感还原；临时密钥退出即清零。</text>
+
+  <line x1="324" y1="264" x2="324" y2="276" class="arr"/>
+
+  <rect x="24" y="276" width="600" height="64" rx="7" fill="#FFFFFF" stroke="#B45309" stroke-width="1.3"/>
+  <rect x="24" y="276" width="134" height="64" rx="7" fill="#B45309"/>
+  <text x="91" y="304" text-anchor="middle" class="gt">第四层 · 查询审查</text>
+  <text x="91" y="323" text-anchor="middle" style="font-size:10px;fill:#FEF3C7;">防变相套取</text>
+  <text x="172" y="300" class="bt">SQL 语法树审查，拦截拆字试探与小分组反推</text>
+  <text x="172" y="322" class="bs">拦截对敏感列用 LIKE/SUBSTR 逐字套取的行为，强制分组记录数不低于 k，未知语法默认拦截。</text>
+
+  <line x1="324" y1="340" x2="324" y2="352" class="arr"/>
+
+  <rect x="24" y="352" width="600" height="64" rx="7" fill="#FFFFFF" stroke="#334155" stroke-width="1.3"/>
+  <rect x="24" y="352" width="134" height="64" rx="7" fill="#334155"/>
+  <text x="91" y="380" text-anchor="middle" class="gt">第五层 · 审计留痕</text>
+  <text x="91" y="399" text-anchor="middle" style="font-size:10px;fill:#E2E8F0;">防篡改备查</text>
+  <text x="172" y="376" class="bt">SHA-256 链式记录 + 前后对照查看 + 报告导出</text>
+  <text x="172" y="398" class="bs">每条外发和拦截记录均生成链式校验码存入本地库，支持随时核验是否被篡改并导出记录。</text>
+
+  <!-- Right Panel: Three Tiers + Auto Detection -->
+  <rect x="644" y="48" width="292" height="176" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+  <text x="790" y="72" text-anchor="middle" class="side-t">三档保护等级（按业务密级选用）</text>
+  <rect x="658" y="84" width="264" height="38" rx="5" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="668" y="100" class="bt" style="font-size:11px;">① 标准脱敏</text>
+  <text x="668" y="115" class="side-b">证件、手机、姓名自动替换，禁止明文外发</text>
+  <rect x="658" y="128" width="264" height="40" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+  <text x="668" y="144" class="bt" style="font-size:11px;fill:#0F766E;">② 严格审计（默认）</text>
+  <text x="668" y="160" class="side-b">增设 SQL 防套取、分组人数下限与脱敏脚本计算</text>
+  <rect x="658" y="174" width="264" height="40" rx="5" fill="#FFFFFF" stroke="#B45309"/>
+  <text x="668" y="190" class="bt" style="font-size:11px;fill:#B45309;">③ 模拟样表模式（高密适用）</text>
+  <text x="668" y="206" class="side-b">仅用假表调试逻辑，人工确认后再在本地真表运行</text>
+
+  <rect x="644" y="240" width="292" height="176" rx="8" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.2"/>
+  <text x="790" y="264" text-anchor="middle" class="side-t">自动识别敏感列与日常管理</text>
+  <text x="658" y="288" class="side-b">• 8 类敏感列名规则 + 10 种内容校验自动识别：</text>
+  <text x="668" y="306" class="side-b">18/15位身份证(国标校验)、统一社会信用代码、</text>
+  <text x="668" y="324" class="side-b">银行卡号(Luhn校验)、手机/座机/邮箱/车牌等</text>
+  <text x="658" y="346" class="side-b">• 敏感列管理：全库扫描、拼音查找、随时调整密级</text>
+  <text x="658" y="366" class="side-b">• 脱敏测试：本地直接试算对比替换与还原效果</text>
+  <text x="658" y="386" class="side-b">• 导出联动：敏感列支持一键打码导出（如王··）</text>
+  <text x="658" y="405" class="side-b" style="fill:#0F766E;font-weight:600;">• 满足审计现场「敏感数据不外泄、过程可追溯」</text>
+</svg>

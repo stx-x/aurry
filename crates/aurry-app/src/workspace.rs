@@ -290,7 +290,7 @@ impl AurryWorkspace {
                 .auto_close(true)
                 .smart_indent(true)
                 .searchable(true);
-            SqlLspCompletionProvider::attach(&mut st, comp_for_editor);
+            SqlLspCompletionProvider::attach(&mut st, comp_for_editor, cx);
             if !initial_sql.is_empty() {
                 st.set_value(initial_sql, window, cx);
             }

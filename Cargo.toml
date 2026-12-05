@@ -19,7 +19,7 @@ aurry-storage = { path = "crates/aurry-storage" }
 aurry-core = { path = "crates/aurry-core" }
 aurry-agent = { path = "crates/aurry-agent" }
 
-gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql"] }
+gpui-kit = "0.12.0"
 lsp-types = "0.97"
 sqlformat = "0.3"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"] }
@@ -43,8 +43,8 @@ chardetng = "0.1"
 encoding_rs = "0.8"
 csv = "1.4"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
-# M4：AI-Native Agent Harness + 四道涉密铁闸 + AI 专用 QuickJS (ES2023) 内存计算沙箱
-reqwest = { version = "0.13", features = ["json", "stream"] }
+# M4：AI-Native Agent Harness + 五道涉密铁闸 + AI 专用 QuickJS (ES2023) 内存计算沙箱
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "stream"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures-util = "0.3"
 sqlparser = "0.64"
@@ -71,6 +71,18 @@ opt-level = 2
 debug = false
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"
+
+# 保持 DuckDB / SQLite / QuickJS 核心计算引擎满速 -O3，仅压缩 UI 与胶水代码体积（千万行查询性能零折损）
+[profile.release.package.duckdb]
+opt-level = 3
+[profile.release.package.libduckdb-sys]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.rquickjs]
+opt-level = 3

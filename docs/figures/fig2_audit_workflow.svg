@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440">
+  <defs>
+    <style>
+      text { font-family: 'PingFang SC', 'Heiti SC', 'Microsoft YaHei', sans-serif; }
+      .title { font-size: 16px; font-weight: 700; fill: #0F2942; }
+      .step-num { font-size: 11px; font-weight: 700; fill: #FFFFFF; }
+      .card-t { font-size: 12.8px; font-weight: 700; fill: #0F2942; }
+      .card-b { font-size: 10.6px; fill: #334155; }
+      .sub-t { font-size: 12px; font-weight: 700; fill: #0F766E; }
+      .sub-b { font-size: 10.4px; fill: #475569; }
+      .arr { stroke: #2563EB; stroke-width: 1.8; fill: none; marker-end: url(#ahb); }
+      .arr2 { stroke: #0D9488; stroke-width: 1.5; fill: none; stroke-dasharray: 4 3; marker-end: url(#aht); }
+    </style>
+    <marker id="ahb" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563EB"/>
+    </marker>
+    <marker id="aht" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#0D9488"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="440" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="480" y="32" text-anchor="middle" class="title">基层审计数据分析典型作业流程</text>
+
+  <!-- Step 1 -->
+  <rect x="26" y="56" width="166" height="178" rx="8" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.4"/>
+  <rect x="26" y="56" width="166" height="28" rx="8" fill="#1E4E79"/>
+  <text x="109" y="74" text-anchor="middle" class="step-num">步骤 1 · 批量采集</text>
+  <text x="109" y="104" text-anchor="middle" class="card-t">整文件夹与多格式拖入</text>
+  <text x="38" y="126" class="card-b">• 支持 Excel / WPS .et</text>
+  <text x="38" y="144" class="card-b">  CSV / Parquet / ZIP</text>
+  <text x="38" y="162" class="card-b">• 文件夹自动扫两层目录</text>
+  <text x="38" y="180" class="card-b">• 加密表格自动试密码</text>
+  <text x="38" y="198" class="card-b">• 异常文件跳过不中断</text>
+  <text x="38" y="218" class="card-b" style="fill:#1E4E79;font-weight:600;">→ 告别逐一手动导表</text>
+
+  <line x1="192" y1="145" x2="212" y2="145" class="arr"/>
+
+  <!-- Step 2 -->
+  <rect x="214" y="56" width="166" height="178" rx="8" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.4"/>
+  <rect x="214" y="56" width="166" height="28" rx="8" fill="#1E4E79"/>
+  <text x="297" y="74" text-anchor="middle" class="step-num">步骤 2 · 规范入库</text>
+  <text x="297" y="104" text-anchor="middle" class="card-t">自动识别与防损转换</text>
+  <text x="226" y="126" class="card-b">• 中文编码自动识别转码</text>
+  <text x="226" y="144" class="card-b">• 跳过标题行定位表头</text>
+  <text x="226" y="162" class="card-b">• 身份证/卡号锁定文本</text>
+  <text x="226" y="180" class="card-b">• 同类多表按列名合并</text>
+  <text x="226" y="198" class="card-b">• 大文件支持外挂直查</text>
+  <text x="226" y="218" class="card-b" style="fill:#1E4E79;font-weight:600;">→ 避免科学计数法失真</text>
+
+  <line x1="380" y1="145" x2="400" y2="145" class="arr"/>
+
+  <!-- Step 3 -->
+  <rect x="402" y="56" width="166" height="178" rx="8" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.4"/>
+  <rect x="402" y="56" width="166" height="28" rx="8" fill="#1E4E79"/>
+  <text x="485" y="74" text-anchor="middle" class="step-num">步骤 3 · 交互查疑</text>
+  <text x="485" y="104" text-anchor="middle" class="card-t">大表浏览与快速筛查</text>
+  <text x="414" y="126" class="card-b">• 固定关键列横向对照</text>
+  <text x="414" y="144" class="card-b">• 条件筛选 + 中文拼音序</text>
+  <text x="414" y="162" class="card-b">• 全表搜索随查随显</text>
+  <text x="414" y="180" class="card-b">• 双击表头看分布统计</text>
+  <text x="414" y="198" class="card-b">• 宽表按拼音快速跳列</text>
+  <text x="414" y="218" class="card-b" style="fill:#1E4E79;font-weight:600;">→ 千万行数据流畅核查</text>
+
+  <line x1="568" y1="145" x2="588" y2="145" class="arr"/>
+
+  <!-- Step 4 -->
+  <rect x="590" y="56" width="166" height="178" rx="8" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+  <rect x="590" y="56" width="166" height="28" rx="8" fill="#0F766E"/>
+  <text x="673" y="74" text-anchor="middle" class="step-num">步骤 4 · 深度分析</text>
+  <text x="673" y="104" text-anchor="middle" class="card-t">SQL 分析与脱敏辅助</text>
+  <text x="602" y="126" class="card-b">• 支持跨表/跨库关联</text>
+  <text x="602" y="144" class="card-b">• 改删前逐行对比确认</text>
+  <text x="602" y="162" class="card-b">• 公网提问敏感原值脱敏</text>
+  <text x="602" y="180" class="card-b">• 内置脚本清洗对账</text>
+  <text x="602" y="198" class="card-b">• 耗时任务可随时停止</text>
+  <text x="602" y="218" class="card-b" style="fill:#0F766E;font-weight:600;">→ 过程留痕、结果可复核</text>
+
+  <line x1="756" y1="145" x2="776" y2="145" class="arr"/>
+
+  <!-- Step 5 -->
+  <rect x="778" y="56" width="156" height="178" rx="8" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.4"/>
+  <rect x="778" y="56" width="156" height="28" rx="8" fill="#0F766E"/>
+  <text x="856" y="74" text-anchor="middle" class="step-num">步骤 5 · 取证复用</text>
+  <text x="856" y="104" text-anchor="middle" class="card-t">防损导出与模板沉淀</text>
+  <text x="790" y="126" class="card-b">• 单表/批量/按列拆分</text>
+  <text x="790" y="144" class="card-b">• 敏感列一键脱敏导出</text>
+  <text x="790" y="162" class="card-b">• 脚本保存供离线复跑</text>
+  <text x="790" y="180" class="card-b">• 导出脱敏日志备查</text>
+  <text x="790" y="198" class="card-b">• 临时库一键存盘归档</text>
+  <text x="790" y="218" class="card-b" style="fill:#0F766E;font-weight:600;">→ 成果规范、便于复用</text>
+
+  <!-- Bottom Scenarios -->
+  <rect x="26" y="264" width="908" height="152" rx="8" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.2"/>
+  <text x="480" y="290" text-anchor="middle" class="sub-t">三类常见基层审计场景应用示例（已作脱敏处理）</text>
+
+  <rect x="44" y="304" width="280" height="96" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="184" y="325" text-anchor="middle" class="card-t">场景一 · 多乡镇补贴台账汇总核查</text>
+  <text x="56" y="346" class="sub-b">整文件夹拖入 80 余份 Excel/WPS 补贴表</text>
+  <text x="56" y="364" class="sub-b">→ 按列名自动合并，并追加「来源表」字段</text>
+  <text x="56" y="382" class="sub-b">→ 快速查出重复申领、超标准发放等疑点</text>
+
+  <rect x="340" y="304" width="280" height="96" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="480" y="325" text-anchor="middle" class="card-t">场景二 · 百万级预算执行明细筛查</text>
+  <text x="352" y="346" class="sub-b">200 万行财政明细 CSV 外挂直查，低内存占用</text>
+  <text x="352" y="364" class="sub-b">→ 固定「预算单位」「摘要」列横向核对宽表</text>
+  <text x="352" y="382" class="sub-b">→ 双击金额列看分布直方图，定位异常大额支出</text>
+
+  <rect x="636" y="304" width="280" height="96" rx="6" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="776" y="325" text-anchor="middle" class="card-t">场景三 · 敏感数据脱敏辅助与离线复跑</text>
+  <text x="648" y="346" class="sub-b">启用「严格审计」防护，自动替换身份证/手机号</text>
+  <text x="648" y="364" class="sub-b">→ 辅助编写本地对账脚本，先落临时区审核再入库</text>
+  <text x="648" y="382" class="sub-b">→ 保存为常用命令，后续账期离线一键重复执行</text>
+
+  <path d="M 856 234 L 856 254 L 109 254 L 109 264" class="arr2"/>
+</svg>
