@@ -15,9 +15,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::control_view::SecuritySubTab;
 use crate::palette::{InkPalette, TypeScale};
 use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
-use crate::workspace::AurryWorkspace;
+use crate::workspace::{AurryWorkspace, ControlSection};
 
 pub(crate) const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 176.0;
@@ -37,6 +38,7 @@ pub(crate) struct TableSidebarState {
     pub(crate) renaming_table: Option<TableRef>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) pending_focus_column: Option<(TableRef, String)>,
+    pub(crate) cached_db_key: String,
 }
 
 impl TableSidebarState {
@@ -68,6 +70,7 @@ impl TableSidebarState {
             renaming_table: None,
             rename_input,
             pending_focus_column: None,
+            cached_db_key: String::new(),
         }
     }
 }
@@ -180,8 +183,36 @@ impl AurryWorkspace {
         .detach();
     }
 
-    /// 切换数据表后，同步把当前 Sheet 的最新完整列写入侧边栏缓存，并响应挂起的列定位跳转
-    pub(crate) fn sync_sidebar_after_snapshot(&mut self, cx: &mut Context<Self>) {
+    /// 切换库/表后：自动清理过期缓存、写入当前表完整列、响应列跳转，并在有表且停留在 Folio 时直达工作台
+    pub(crate) fn sync_sidebar_after_snapshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_db_key = self.snapshot.workspace_kind.display_title();
+        if self.sheet.sidebar.cached_db_key != cur_db_key {
+            self.sheet.sidebar.cached_db_key = cur_db_key;
+            self.sheet.sidebar.columns_cache.clear();
+            self.sheet.sidebar.expanded_tables.clear();
+            self.sheet.sidebar.loading_tables.clear();
+            self.sheet.sidebar.renaming_table = None;
+        }
+        // 移除已被删除或重命名的过期缓存表
+        let alive: HashSet<TableRef> = self
+            .snapshot
+            .folio_cards
+            .iter()
+            .map(|c| c.table_ref.clone())
+            .collect();
+        self.sheet
+            .sidebar
+            .columns_cache
+            .retain(|k, _| alive.contains(k));
+        self.sheet
+            .sidebar
+            .expanded_tables
+            .retain(|k| alive.contains(k));
+
         if let (Some(tbl), Some(page)) =
             (self.snapshot.focused_table.clone(), self.snapshot.sheet_page.as_ref())
             && !page.columns.is_empty()
@@ -195,6 +226,24 @@ impl AurryWorkspace {
             {
                 self.sheet.sidebar.pending_focus_column = None;
                 self.jump_to_first_matching_column(&col_name, cx);
+            }
+        }
+
+        // 有表且停留在 Folio 时自动打开当前聚焦表或首表，避免停在空荡过渡页
+        if self.snapshot.stage == SpatialStage::Folio && !self.snapshot.folio_cards.is_empty() {
+            let target = self
+                .snapshot
+                .focused_table
+                .clone()
+                .filter(|t| alive.contains(t))
+                .or_else(|| {
+                    self.snapshot
+                        .folio_cards
+                        .first()
+                        .map(|c| c.table_ref.clone())
+                });
+            if let Some(tbl) = target {
+                self.open_table_from_folio(tbl, window, cx);
             }
         }
     }
@@ -828,6 +877,9 @@ impl AurryWorkspace {
 
         let total_tables = self.snapshot.folio_cards.len();
         let can_restore = self.snapshot.can_restore_deleted;
+        let is_mem = self.snapshot.workspace_kind.is_in_memory();
+        let db_title = self.snapshot.workspace_kind.display_title();
+        let db_open = self.db_menu_open;
         let sidebar_w = self.sheet.sidebar.width;
 
         div()
@@ -846,7 +898,92 @@ impl AurryWorkspace {
                     .border_color(pal.border)
                     .flex()
                     .flex_col()
-                    // 顶部极简凹槽搜索框（表名/拼音/列名一体化过滤）
+                    // 顶部一体化数据库切换头（点击直接唤起数据库切换/新建/挂载面板）
+                    .child(
+                        div()
+                            .h(px(34.0))
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .border_b_1()
+                            .border_color(pal.hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("sb-db-switcher-btn")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(24.0))
+                                    .px(px(6.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .when(db_open, |d| {
+                                        d.bg(pal.accent_soft)
+                                            .border_1()
+                                            .border_color(pal.accent_border)
+                                    })
+                                    .when(!db_open, |d| d.hover(|s| s.bg(pal.surface_hover)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("切换数据库 / 新建 / 打开本地库 / 挂载协同库")
+                                            .build(w, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.db_menu_open = !this.db_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if is_mem { pal.accent } else { pal.jade_ok }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(db_title),
+                                    )
+                                    .child(vec_icon(IconName::ChevronDown, 11.0, pal.ink_muted)),
+                            )
+                            .when(is_mem && total_tables > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("sb-quick-save-db")
+                                        .cursor_pointer()
+                                        .size(px(22.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("将当前内存库落盘保存为 .duckdb")
+                                                .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.pick_and_save_memory_db(false, win, cx);
+                                        }))
+                                        .child(vec_icon(IconName::Save, 12.0, pal.ink_secondary)),
+                                )
+                            }),
+                    )
+                    // 极简凹槽搜索框（表名/拼音/列名一体化过滤）
                     .child(
                         div()
                             .h(px(36.0))
@@ -994,12 +1131,12 @@ impl AurryWorkspace {
                             )
                             .child(Scrollbar::vertical(&self.sheet.sidebar.scroll_handle)),
                     )
-                    // 底部 30px 极简工具栏（导入 / 还原 / 表数）
+                    // 底部 30px 极简工具栏（融入导入 / 导出 / 密级雷达 / 还原 / 表数）
                     .child(
                         div()
                             .h(px(30.0))
                             .flex_shrink_0()
-                            .px(px(8.0))
+                            .px(px(6.0))
                             .border_t_1()
                             .border_color(pal.hairline)
                             .flex()
@@ -1009,18 +1146,18 @@ impl AurryWorkspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(2.0))
                                     .child(
                                         div()
                                             .id("sb-bottom-import")
                                             .cursor_pointer()
                                             .h(px(22.0))
-                                            .px(px(7.0))
+                                            .px(px(6.0))
                                             .rounded(px(5.0))
                                             .hover(|s| s.bg(pal.surface_hover))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(3.5))
                                             .text_size(ts.micro)
                                             .text_color(pal.ink_secondary)
                                             .tooltip(|w, cx| {
@@ -1031,6 +1168,56 @@ impl AurryWorkspace {
                                             }))
                                             .child(vec_icon(IconName::Plus, 11.5, pal.accent))
                                             .child("导入"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sb-bottom-export")
+                                            .cursor_pointer()
+                                            .size(px(22.0))
+                                            .rounded(px(5.0))
+                                            .hover(|s| s.bg(pal.surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("打开批量导出工作台").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.open_export_staging_stage(win, cx);
+                                            }))
+                                            .child(vec_icon(
+                                                IconName::ArrowUpFromLine,
+                                                11.5,
+                                                pal.jade_ok,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sb-bottom-radar")
+                                            .cursor_pointer()
+                                            .size(px(22.0))
+                                            .rounded(px(5.0))
+                                            .hover(|s| s.bg(pal.surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("库表密级雷达与脱敏管理").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.control.security_subtab =
+                                                    SecuritySubTab::AssetRadar;
+                                                this.open_preferences_section(
+                                                    ControlSection::Security,
+                                                    win,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(vec_icon(
+                                                IconName::ShieldCheck,
+                                                11.5,
+                                                pal.amber_warn,
+                                            )),
                                     )
                                     .when(can_restore, |d| {
                                         d.child(
@@ -1065,6 +1252,7 @@ impl AurryWorkspace {
                             )
                             .child(
                                 div()
+                                    .pr(px(2.0))
                                     .font_features(tabular_nums())
                                     .text_size(px(10.5))
                                     .text_color(pal.ink_faint)

@@ -4,7 +4,7 @@ use aurry_agent::simulate_airlock_mask;
 use aurry_proto::{
     AirlockComplianceTier, AuditReportFormat, SecurityPosture, SensitivityLevel, WorkbenchAction,
 };
-use aurry_storage::cn_format::{format_audit_timestamp, matches_pinyin_query};
+use aurry_storage::cn_format::format_audit_timestamp;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -14,7 +14,7 @@ use gpui_kit::*;
 use crate::airlock_diff_view::render_airlock_diff_view;
 use crate::control_view::SecuritySubTab;
 use crate::palette::{InkPalette, TypeScale};
-use crate::ui_kit::{mono_font_family, render_precision_search_box, tabular_nums, vec_icon};
+use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
 use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
@@ -177,10 +177,18 @@ impl AurryWorkspace {
                                     .hover(|s| s.text_color(pal.ink_primary))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.control.security_subtab = tab;
-                                        if tab == SecuritySubTab::AssetRadar
-                                            || tab == SecuritySubTab::Simulator
-                                        {
-                                            this.refresh_asset_radar(cx);
+                                        match tab {
+                                            SecuritySubTab::AssetRadar => {
+                                                if this.control.asset_radar_items.is_empty() {
+                                                    this.refresh_asset_radar(cx);
+                                                }
+                                            }
+                                            SecuritySubTab::Simulator => {
+                                                if this.control.airlock_sim_entities.is_empty() {
+                                                    this.refresh_simulator_entities(cx);
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                         cx.notify();
                                     }))
@@ -812,345 +820,6 @@ impl AurryWorkspace {
     }
 
     /// 涉密治理 Subtab 2：库表密级雷达（统一精工搜索仪 + 透明玻璃列清单 + 原位改级）
-    fn render_security_asset_radar_subtab(
-        &self,
-        pal: InkPalette,
-        ts: TypeScale,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let query = self.control.asset_radar_search_input.read(cx).value().trim().to_string();
-        let mut secret_n = 0usize;
-        let mut sens_n = 0usize;
-        let mut pub_n = 0usize;
-        for it in &self.control.asset_radar_items {
-            match it.sensitivity {
-                SensitivityLevel::Secret => secret_n += 1,
-                SensitivityLevel::Sensitive => sens_n += 1,
-                SensitivityLevel::Public => pub_n += 1,
-            }
-        }
-        let total_cols = self.control.asset_radar_items.len();
-
-        let filtered: Vec<_> = self
-            .control.asset_radar_items
-            .iter()
-            .filter(|it| {
-                if query.is_empty() {
-                    true
-                } else {
-                    matches_pinyin_query(&it.table_ref.name, "", "", &query)
-                        || matches_pinyin_query(&it.column_name, "", "", &query)
-                        || it.reason_cn.to_lowercase().contains(&query.to_lowercase())
-                }
-            })
-            .cloned()
-            .collect();
-        let filtered_len = filtered.len();
-
-        Self::glass_pane(None, pal)
-            // 顶部统计与精工毛玻璃搜索仪工具条
-            .child(
-                div()
-                    .px(px(22.0))
-                    .py(px(16.0))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .font_features(tabular_nums())
-                            .child(
-                                div()
-                                    .px(px(9.5))
-                                    .py(px(3.5))
-                                    .rounded_full()
-                                    .bg(pal.cinnabar_soft)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.cinnabar_danger)
-                                    .child(format!("涉密 {} 列", secret_n)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(9.5))
-                                    .py(px(3.5))
-                                    .rounded_full()
-                                    .bg(pal.amber_soft)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.amber_warn)
-                                    .child(format!("敏感 {} 列", sens_n)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(9.5))
-                                    .py(px(3.5))
-                                    .rounded_full()
-                                    .bg(pal.glass_pill)
-                                    .border_1()
-                                    .border_color(pal.glass_border)
-                                    .text_size(px(11.0))
-                                    .text_color(pal.ink_muted)
-                                    .child(format!("公开 {} 列", pub_n)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div().w(px(250.0)).child(render_precision_search_box(
-                                    "radar-search",
-                                    &self.control.asset_radar_search_input,
-                                    pal.accent,
-                                    if query.is_empty() {
-                                        None
-                                    } else {
-                                        Some(format!("{}/{}", filtered_len, total_cols))
-                                    },
-                                    pal,
-                                    ts,
-                                    cx,
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .id("radar-rescan-btn")
-                                    .cursor_pointer()
-                                    .h(px(33.0))
-                                    .px(px(12.5))
-                                    .rounded(px(9.5))
-                                    .bg(pal.glass_pill)
-                                    .border_1()
-                                    .border_color(pal.glass_border)
-                                    .hover(|s| s.border_color(pal.accent_border))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(ts.micro)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.ink_primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_asset_radar(cx);
-                                        this.show_ephemeral_toast("已完成全库字段密级扫描", cx);
-                                    }))
-                                    .child(vec_icon(IconName::RefreshCw, 12.0, pal.accent))
-                                    .child("重新扫描"),
-                            ),
-                    ),
-            )
-            // 列头
-            .child(
-                div()
-                    .px(px(22.0))
-                    .py(px(9.5))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink_faint)
-                    .child(div().w(px(220.0)).child("字段 · 所属表"))
-                    .child(div().flex_1().child("判定依据"))
-                    .child(div().w(px(164.0)).child("脱敏样本"))
-                    .child(div().w(px(150.0)).child("密级控制")),
-            )
-            // 扫描清单
-            .child(
-                div()
-                    .max_h(px(480.0))
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .when(filtered.is_empty(), |d| {
-                        d.p(px(32.0))
-                            .items_center()
-                            .text_size(ts.caption)
-                            .text_color(pal.ink_faint)
-                            .child(if self.control.asset_radar_items.is_empty() {
-                                "当前工作台暂无数据表。导入数据或载入示例数据集后，此处将自动透视每一列的识别依据。"
-                            } else {
-                                "未匹配到符合筛选条件的字段"
-                            })
-                    })
-                    .children(filtered.into_iter().enumerate().map(|(i, item)| {
-                        let levels = [
-                            (
-                                SensitivityLevel::Public,
-                                "公开",
-                                pal.ink_secondary,
-                                pal.surface_hover,
-                            ),
-                            (
-                                SensitivityLevel::Sensitive,
-                                "敏感",
-                                pal.amber_warn,
-                                pal.amber_soft,
-                            ),
-                            (
-                                SensitivityLevel::Secret,
-                                "涉密",
-                                pal.cinnabar_danger,
-                                pal.cinnabar_soft,
-                            ),
-                        ];
-                        div()
-                            .id(("radar-row", i))
-                            .px(px(22.0))
-                            .py(px(11.0))
-                            .when(i > 0, |d| d.border_t_1().border_color(pal.hairline))
-                            .hover(|s| s.bg(pal.surface_hover.opacity(0.40)))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .w(px(220.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(ts.body)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .child(item.column_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(10.5))
-                                            .text_color(pal.ink_faint)
-                                            .child(format!(
-                                                "{} · {}",
-                                                item.table_ref.name, item.data_type
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    div()
-                                        .self_start()
-                                        .px(px(8.5))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(if item.is_user_override {
-                                            pal.pulse_soft
-                                        } else if item.sensitivity == SensitivityLevel::Secret {
-                                            pal.cinnabar_soft
-                                        } else if item.sensitivity == SensitivityLevel::Sensitive {
-                                            pal.amber_soft
-                                        } else {
-                                            pal.glass_pill
-                                        })
-                                        .text_size(px(10.5))
-                                        .text_color(if item.is_user_override {
-                                            pal.pulse
-                                        } else if item.sensitivity == SensitivityLevel::Secret {
-                                            pal.cinnabar_danger
-                                        } else if item.sensitivity == SensitivityLevel::Sensitive {
-                                            pal.amber_warn
-                                        } else {
-                                            pal.ink_muted
-                                        })
-                                        .child(item.reason_cn.clone()),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(164.0))
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(11.0))
-                                    .text_color(pal.ink_muted)
-                                    .child(if item.sample_preview.is_empty() {
-                                        "—".to_string()
-                                    } else {
-                                        item.sample_preview.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(150.0))
-                                    .flex_shrink_0()
-                                    .p(px(2.5))
-                                    .rounded_full()
-                                    .bg(pal.glass_pill)
-                                    .border_1()
-                                    .border_color(pal.glass_border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .children(levels.into_iter().map(|(lvl, lbl, fg, bg)| {
-                                        let active = item.sensitivity == lvl;
-                                        let tref = item.table_ref.clone();
-                                        let cname = item.column_name.clone();
-                                        div()
-                                            .id((
-                                                SharedString::from(format!(
-                                                    "radar-lvl-{}-{}",
-                                                    i,
-                                                    lvl.label_cn()
-                                                )),
-                                                i,
-                                            ))
-                                            .cursor_pointer()
-                                            .flex_1()
-                                            .py(px(3.5))
-                                            .rounded_full()
-                                            .bg(if active {
-                                                bg
-                                            } else {
-                                                Hsla::transparent_black()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.5))
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if active { fg } else { pal.ink_faint })
-                                            .on_click(cx.listener(move |this, _, win, cx| {
-                                                this.apply_action(
-                                                    WorkbenchAction::SetColumnSensitivity {
-                                                        table: tref.clone(),
-                                                        column: cname.clone(),
-                                                        level: lvl,
-                                                    },
-                                                    "用户",
-                                                    win,
-                                                    cx,
-                                                );
-                                                this.refresh_asset_radar(cx);
-                                            }))
-                                            .child(lbl)
-                                    })),
-                            )
-                    })),
-            )
-    }
-
     /// 涉密治理 Subtab 3：零消耗脱敏实测沙盘 + 全新量子空气锁并排对照
     fn render_security_simulator_subtab(
         &self,
@@ -1243,7 +912,7 @@ impl AurryWorkspace {
                                                 .text_color(pal.accent)
                                                 .on_click(cx.listener(|this, _, win, cx| {
                                                     let kernel = this.kernel.clone();
-                                                    this.refresh_asset_radar(cx);
+                                                    this.refresh_simulator_entities(cx);
                                                     cx.spawn_in(win, async move |this, cx| {
                                                         let sentence = kernel
                                                             .call(|k| k.sample_secret_row_sentence())

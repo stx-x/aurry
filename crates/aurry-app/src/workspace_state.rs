@@ -126,7 +126,6 @@ pub(crate) struct AgentDomainState {
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
     pub(crate) agent_model_menu_open: bool,
-    pub(crate) hud_motion: crate::hud_motion::HudMotionState,
 }
 
 /// 设置中心、涉密护栏治理台与大模型连接控制面领域状态
@@ -135,8 +134,10 @@ pub(crate) struct ControlDomainState {
     pub(crate) security_subtab: SecuritySubTab,
     /// 记录进入设置页前的原舞台（从沉浸对话进设置后返回仍直达沉浸对话）
     pub(crate) pre_control_stage: Option<SpatialStage>,
-    pub(crate) asset_radar_items: Vec<AssetClassificationItem>,
+    pub(crate) asset_radar_items: Arc<Vec<AssetClassificationItem>>,
     pub(crate) asset_radar_search_input: Entity<InputState>,
+    pub(crate) asset_radar_scroll_handle: UniformListScrollHandle,
+    pub(crate) asset_radar_scanning: bool,
     pub(crate) airlock_sim_input: Entity<TextareaState>,
     pub(crate) airlock_sim_entities: Vec<(String, String)>,
     pub(crate) airlock_sim_cache: Mutex<Option<(String, AirlockDiffReport, bool)>>,
@@ -211,6 +212,7 @@ pub(crate) struct WorkspaceTasks {
     pub(crate) first_row_fx_slot: LatestTask,
     pub(crate) copied_flash_slot: LatestTask,
     pub(crate) toast_slot: LatestTask,
+    pub(crate) asset_radar_slot: LatestTask,
     pub(crate) active_heavy_op: Option<ActiveHeavyOp>,
     pub(crate) _kernel_event_task: Task<()>,
 }

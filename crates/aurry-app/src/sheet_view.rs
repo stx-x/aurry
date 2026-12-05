@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aurry_core::DEFAULT_SHEET_WINDOW;
-use aurry_proto::{SensitivityLevel, SheetColumn, SheetPage, SpatialStage, WorkbenchAction};
+use aurry_proto::{SensitivityLevel, SheetColumn, SheetPage, WorkbenchAction};
 use aurry_storage::cn_format::{format_cn_rows, visual_char_width};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -236,7 +236,6 @@ impl AurryWorkspace {
         {
             self.sheet.sheet_viewport_top_row = next_top;
             self.sheet.sheet_viewport_sub_px = next_sub;
-            self.retract_floating_hud_now(cx);
             cx.notify();
         }
     }
@@ -622,25 +621,32 @@ impl AurryWorkspace {
                             .id("sheet-crumb-home")
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .px(px(7.0))
+                            .px(px(8.0))
                             .py(px(3.5))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(pal.surface_hover))
+                            .rounded(px(6.5))
+                            .border_1()
+                            .when(self.db_menu_open, |d| {
+                                d.bg(pal.accent_soft).border_color(pal.accent_border)
+                            })
+                            .when(!self.db_menu_open, |d| {
+                                d.border_color(gpui_kit::transparent_black())
+                                    .hover(|s| s.bg(pal.surface_hover).border_color(pal.border))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .tooltip(|window, cx| Tooltip::new("返回全部数据表").build(window, cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("切换数据库 / 新建 / 打开本地库 / 挂载协同库")
+                                    .build(window, cx)
+                            })
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .gap(px(5.5))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.sheet.open_filter_column = None;
-                                this.apply_action(
-                                    WorkbenchAction::SwitchStage(SpatialStage::Folio),
-                                    "用户",
-                                    window,
-                                    cx,
-                                );
+                                this.io.export_popover_open = false;
+                                this.db_menu_open = !this.db_menu_open;
+                                cx.notify();
                             }))
-                            .child(vec_icon(IconName::Orbit, 13.5, pal.accent))
+                            .child(vec_icon(IconName::Orbit, 13.0, pal.accent))
                             .child(
                                 div()
                                     .max_w(px(160.0))
@@ -649,9 +655,10 @@ impl AurryWorkspace {
                                     .text_ellipsis()
                                     .text_size(ts.caption)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.ink_muted)
+                                    .text_color(pal.ink_primary)
                                     .child(db_title),
-                            ),
+                            )
+                            .child(vec_icon(IconName::ChevronDown, 11.0, pal.ink_muted)),
                     )
                     .child(
                         div()
@@ -1142,12 +1149,6 @@ impl AurryWorkspace {
             .relative()
             .flex()
             .flex_col()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.retract_floating_hud_now(cx);
-                }),
-            )
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("sheet-sql-split").children([

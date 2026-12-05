@@ -24,7 +24,6 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_view::{AgentRightTab, ArtifactChartMode};
 use crate::ascii_pond::{AmbientPondView, AsciiPondEngine};
 use crate::control_view::SecuritySubTab;
-use crate::hud_motion::HudMotionState;
 use crate::latest_task::LatestTask;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
@@ -102,11 +101,6 @@ pub struct AurryWorkspace {
     pub(crate) kernel: KernelHandle,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) focus_handle: FocusHandle,
-
-    /// 全屏画卷 Schema 过滤、列表滚动与快搜输入
-    pub(crate) selected_schema_filter: Option<(String, String)>,
-    pub(crate) folio_list_scroll_handle: UniformListScrollHandle,
-    pub(crate) folio_search_input: Entity<InputState>,
     /// 左上角数据库切换面板开关
     pub(crate) db_menu_open: bool,
 
@@ -166,9 +160,6 @@ impl AurryWorkspace {
 
         let font_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索本机已安装字体名称…")
-        });
-        let folio_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按表名或分区筛选…")
         });
         let folio_export_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("快速筛表名…")
@@ -366,20 +357,7 @@ impl AurryWorkspace {
                         this.handle_omni_submit(&trimmed, window, cx);
                     }
                 }
-                InputEvent::Focus => {
-                    this.agent.hud_motion.input_focused = true;
-                    this.expand_floating_hud(cx);
-                }
-                InputEvent::Blur => {
-                    this.agent.hud_motion.input_focused = false;
-                    this.schedule_floating_hud_auto_retract(cx);
-                }
-                InputEvent::Change => {
-                    if !state.read(cx).value().trim().is_empty() {
-                        this.expand_floating_hud(cx);
-                    }
-                    cx.notify();
-                }
+                InputEvent::Change => cx.notify(),
                 _ => {}
             },
         )
@@ -436,17 +414,6 @@ impl AurryWorkspace {
 
         cx.subscribe_in(
             &font_search_input,
-            window,
-            |_this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe_in(
-            &folio_search_input,
             window,
             |_this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -912,9 +879,6 @@ impl AurryWorkspace {
             kernel,
             snapshot,
             focus_handle: cx.focus_handle(),
-            selected_schema_filter: None,
-            folio_list_scroll_handle: UniformListScrollHandle::new(),
-            folio_search_input,
             db_menu_open: false,
             base_stage: initial_base,
             omni_input,
@@ -1004,14 +968,15 @@ impl AurryWorkspace {
                 ai_suggestions_cache: HashMap::new(),
                 ai_suggestions_loading_key: None,
                 agent_model_menu_open: false,
-                hud_motion: HudMotionState::default(),
             },
             control: ControlDomainState {
                 control_section: ControlSection::General,
                 security_subtab: SecuritySubTab::Overview,
                 pre_control_stage: None,
-                asset_radar_items: Vec::new(),
+                asset_radar_items: Arc::new(Vec::new()),
                 asset_radar_search_input,
+                asset_radar_scroll_handle: UniformListScrollHandle::new(),
+                asset_radar_scanning: false,
                 airlock_sim_input,
                 airlock_sim_entities: Vec::new(),
                 airlock_sim_cache: Mutex::new(None),
@@ -1082,6 +1047,7 @@ impl AurryWorkspace {
                 first_row_fx_slot: LatestTask::new(),
                 copied_flash_slot: LatestTask::new(),
                 toast_slot: LatestTask::new(),
+                asset_radar_slot: LatestTask::new(),
                 active_heavy_op: None,
                 _kernel_event_task: kernel_event_task,
             },
@@ -1788,10 +1754,7 @@ impl AurryWorkspace {
 
                 self.sheet.last_sql_error = None;
                 self.snapshot = next_snap;
-                self.sync_sidebar_after_snapshot(cx);
-                if self.snapshot.stage == SpatialStage::Sheet {
-                    self.schedule_floating_hud_auto_retract(cx);
-                }
+                self.sync_sidebar_after_snapshot(window, cx);
                 self.db_menu_open = false;
                 self.io.export_popover_open = false;
                 self.io.folio_export_popover_open = false;
@@ -2014,7 +1977,7 @@ impl AurryWorkspace {
         self.io.export_popover_open = false;
         self.io.folio_export_popover_open = false;
         self.sheet.open_filter_column = None;
-        self.io.export_schema_filter = self.selected_schema_filter.clone();
+        self.io.export_schema_filter = None;
 
         let valid_refs: HashSet<TableRef> = self
             .snapshot
@@ -2197,32 +2160,6 @@ impl AurryWorkspace {
             cx.notify();
         }
     }
-
-    /// 异步刷新涉密治理中心「库表密级雷达」与「脱敏实测沙盘」实体字典（0 UI 阻塞）
-    pub(crate) fn refresh_asset_radar(&mut self, cx: &mut Context<Self>) {
-        let kernel = self.kernel.clone();
-        cx.spawn(async move |this, cx| {
-            let res = kernel
-                .call(|guard| {
-                    let items = guard.scan_asset_classification().ok();
-                    let ents = guard.collect_secret_entity_values(500);
-                    (items, ents)
-                })
-                .await;
-            if let Ok((items_opt, ents)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(items) = items_opt {
-                        this.control.asset_radar_items = items;
-                    }
-                    this.control.airlock_sim_entities = ents;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-
 
     pub(crate) fn open_column_filter_popover(
         &mut self,
@@ -2672,7 +2609,6 @@ impl Render for AurryWorkspace {
             self.external_drag_hover = false;
         }
 
-        let hud_t = self.tick_floating_hud_animation(window, cx);
         let show_sidebar = self.should_show_table_sidebar();
         let sidebar_pane = show_sidebar.then(|| {
             self.render_table_sidebar_pane(pal, ts, cx)
@@ -2723,7 +2659,6 @@ impl Render for AurryWorkspace {
                 this.handle_external_file_drop(paths, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusOmniInput, window, cx| {
-                this.expand_floating_hud(cx);
                 this.omni_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }))
@@ -2848,14 +2783,6 @@ impl Render for AurryWorkspace {
                     this.toggle_immersive_agent_mode(window, cx);
                 } else if this.snapshot.stage == SpatialStage::Control {
                     this.toggle_preferences_stage(window, cx);
-                } else if this.snapshot.stage == SpatialStage::Sheet
-                    && !this.agent.hud_motion.pinned
-                    && this.agent.hud_motion.progress > 0.15
-                {
-                    this.agent.hud_motion.input_focused = false;
-                    this.agent.hud_motion.hovered = false;
-                    window.focus(&this.focus_handle, cx);
-                    this.retract_floating_hud_now(cx);
                 } else if this.snapshot.stage == SpatialStage::Sheet {
                     this.apply_action(
                         WorkbenchAction::SwitchStage(SpatialStage::Folio),
@@ -2932,8 +2859,8 @@ impl Render for AurryWorkspace {
                             .child(stage_body),
                     ),
             )
-            // 3. Apple Pencil 风格流畅自动收起/展开悬浮对话指令舱
-            .child(self.render_floating_agent_hud(hud_t, pal, ts, window, cx))
+            // 3. 永驻单行/多行悬浮指令舱（恢复原版稳定居中形态）
+            .child(self.render_floating_agent_hud(pal, ts, window, cx))
             // 4. 数据库切换面板
             .when(self.db_menu_open, |el| {
                 el.child(self.render_db_switcher_sheet(pal, ts, window, cx))

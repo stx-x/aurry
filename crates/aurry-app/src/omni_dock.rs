@@ -168,13 +168,12 @@ impl AurryWorkspace {
             )
     }
 
-    /// Apple Pencil 风格流畅自动收起/展开悬浮指令舱（120Hz 帧同步缩放并贴靠右下角，悬停/点击/⌘K 丝滑展开）
+    /// 永驻单行科幻悬浮指令舱（内嵌双模态沉浸切换键 · 表格态上移 48px 完整避让底部横向滚动条）
     pub(crate) fn render_floating_agent_hud(
         &self,
-        hud_t: f32,
         pal: InkPalette,
         ts: TypeScale,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let raw_val = self.omni_input.read(cx).value().to_string();
@@ -277,78 +276,36 @@ impl AurryWorkspace {
                     .import_session
                     .as_ref()
                     .is_some_and(|s| s.inspected_table_id.is_some()));
-        let expanded_w_f32: f32 = if in_agent_space { 760.0 } else { 672.0 };
-        let capsule_width = px(expanded_w_f32);
-        let t = if in_agent_space {
-            1.0
-        } else {
-            hud_t.clamp(0.0, 1.0)
-        };
-        let win_w = f32::from(window.bounds().size.width).max(960.0);
-        let side_w = if self.should_show_table_sidebar() {
-            self.sheet.sidebar.width
-        } else {
-            0.0
-        };
-        let stage_w = (win_w - side_w).max(expanded_w_f32 + 40.0);
-        let tucked_w: f32 = if is_streaming { 114.0 } else { 46.0 };
-        let cur_w = crate::hud_motion::lerp_f32(tucked_w, expanded_w_f32, t);
-        let centered_right = ((stage_w - expanded_w_f32) * 0.5).max(20.0);
-        let cur_right = if in_agent_space {
-            ((win_w - expanded_w_f32) * 0.5).max(20.0)
-        } else {
-            crate::hud_motion::lerp_f32(20.0, centered_right, t)
-        };
-        let cur_radius =
-            crate::hud_motion::lerp_f32(23.0, if is_multiline { 15.0 } else { 14.0 }, t);
-        let show_expanded_chrome = t >= 0.32;
-        let show_tucked_orb = !in_agent_space && t < 0.45;
-        let orb_alpha = ((0.45 - t) / 0.45).clamp(0.0, 1.0);
-        let full_alpha = ((t - 0.32) / 0.68).clamp(0.0, 1.0);
-        let chips_alpha = ((t - 0.76) / 0.24).clamp(0.0, 1.0);
-        let is_pinned = self.agent.hud_motion.pinned;
-
+        let capsule_width = if in_agent_space { px(760.0) } else { px(672.0) };
         // 在表格页及全屏导入预演页自动抬高至 bottom 48px，让底栏 + 横向滚动条完全露出可拖动
         let bottom_offset = if has_bottom_hscroll { px(48.0) } else { px(22.0) };
 
         div()
-            .id("aurry-hud-motion-anchor")
             .absolute()
             .bottom(bottom_offset)
-            .right(px(cur_right))
-            .w(px(cur_w))
+            .left_0()
+            .right_0()
             .flex()
             .flex_col()
-            .items_end()
+            .items_center()
             .gap(px(8.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.agent.hud_motion.hovered = *hovered;
-                if *hovered {
-                    this.expand_floating_hud(cx);
-                } else {
-                    this.schedule_floating_hud_auto_retract(cx);
-                }
-            }))
             // 0. 悬浮态实时流式对话气泡卡（非沉浸态直接伴随工作台呈现结果，支持一键展开全屏沉浸空间）
-            .when(show_floating_reply && show_expanded_chrome, |el| {
+            .when(show_floating_reply, |el| {
                 el.child(self.render_floating_agent_reply_card(capsule_width, pal, ts, cx))
             })
             // 0.2. 非沉浸页悬浮决策问询卡
-            .when(show_expanded_chrome, |el| {
-                el.when_some(active_decision, |el, (dec_turn_idx, dec)| {
-                    el.child(self.render_floating_user_decision_card(
-                        dec_turn_idx,
-                        dec,
-                        capsule_width,
-                        pal,
-                        ts,
-                        cx,
-                    ))
-                })
+            .when_some(active_decision, |el, (dec_turn_idx, dec)| {
+                el.child(self.render_floating_user_decision_card(
+                    dec_turn_idx,
+                    dec,
+                    capsule_width,
+                    pal,
+                    ts,
+                    cx,
+                ))
             })
             // 0.25. 非沉浸页悬浮高危/写改审批提醒条
-            .when(show_expanded_chrome, |el| {
-                el.when_some(active_approval, |el, (appr_turn_idx, appr)| {
+            .when_some(active_approval, |el, (appr_turn_idx, appr)| {
                 let title = appr.request.title.clone();
                 let is_l2 = appr.request.is_l2_mutation_preview;
                 let fork_name = appr
@@ -467,12 +424,10 @@ impl AurryWorkspace {
                         ),
                 )
             })
-            })
-            // 0.5. 动态情境灵光悬浮条（仅在完全展开尾段淡入，避免收放过程抖动）
-            .when(!contextual_chips.is_empty() && chips_alpha > 0.02, |el| {
+            // 0.5. 动态情境灵光悬浮条（极简毛玻璃精工胶囊，悬停预告完整指令，支持一键调用大模型定制建议）
+            .when(!contextual_chips.is_empty(), |el| {
                 el.child(
                     div()
-                        .opacity(chips_alpha)
                         .max_w(capsule_width)
                         .flex()
                         .flex_wrap()
@@ -899,20 +854,19 @@ impl AurryWorkspace {
                         ),
                 )
             })
-            // 3. 单行/多行自生长悬浮指令舱本体（平滑变形成 Apple Pencil 贴边悬浮球）
+            // 3. 单行/多行自生长科幻指令舱本体（内置全屏沉浸对话折跃键）
             .child(
                 div()
                     .id("aurry-floating-agent-hud")
                     .occlude()
-                    .w(px(cur_w))
-                    .min_h(px(46.0))
-                    .rounded(px(cur_radius))
+                    .w(capsule_width)
+                    .rounded(px(if is_multiline { 15.0 } else { 14.0 }))
                     .bg(pal.glass_hud)
-                    .shadow(pal.hud_glow_shadow(is_multiline || has_input || show_tucked_orb))
+                    .shadow(pal.hud_glow_shadow(is_multiline || has_input))
                     .border_1()
                     .border_color(if is_multiline {
                         pal.accent
-                    } else if has_input || (show_tucked_orb && is_streaming) {
+                    } else if has_input {
                         pal.accent_border
                     } else {
                         pal.border_strong
@@ -920,381 +874,250 @@ impl AurryWorkspace {
                     .overflow_hidden()
                     .relative()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(show_tucked_orb, |d| {
-                        d.cursor_pointer().on_click(cx.listener(|this, _, win, cx| {
-                            this.expand_floating_hud(cx);
-                            this.omni_input.update(cx, |s, cx| s.focus(win, cx));
-                        }))
-                    })
                     .flex()
                     .flex_col()
-                    // 收起态：Apple Pencil 极简贴边悬浮圆球 / 流式推演胶囊
-                    .when(show_tucked_orb, |el| {
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .bg(if is_multiline || has_input {
+                                pal.accent
+                            } else {
+                                pal.specular_top
+                            }),
+                    )
+                    // 多行展开态顶部提示条
+                    .when(is_multiline, |el| {
                         el.child(
                             div()
-                                .id("hud-tucked-orb")
-                                .absolute()
-                                .inset_0()
-                                .opacity(orb_alpha)
+                                .px(px(14.0))
+                                .py(px(5.0))
+                                .border_b_1()
+                                .border_color(pal.hairline)
+                                .bg(pal.accent_soft)
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .gap(px(6.5))
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("悬停或点击展开 AI 指令舱 (⌘K)").build(w, cx)
-                                })
+                                .justify_between()
+                                .text_size(ts.micro)
                                 .child(
                                     div()
-                                        .relative()
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .child(vec_icon(
-                                            IconName::Sparkles,
-                                            17.0,
-                                            if is_streaming { pal.pulse } else { pal.accent },
-                                        ))
-                                        .when(is_streaming, |ic| {
-                                            ic.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(-2.0))
-                                                    .right(px(-3.0))
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(pal.jade_ok),
-                                            )
-                                        }),
+                                        .gap(px(6.0))
+                                        .text_color(pal.accent)
+                                        .child(div().size(px(5.0)).rounded_full().bg(pal.accent))
+                                        .child("多行指令模式"),
                                 )
-                                .when(is_streaming, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.ink_primary)
-                                            .child("推演中…"),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(show_expanded_chrome, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .opacity(full_alpha)
-                                .flex()
-                                .flex_col()
                                 .child(
                                     div()
-                                        .w_full()
-                                        .h(px(1.0))
-                                        .bg(if is_multiline || has_input {
-                                            pal.accent
-                                        } else {
-                                            pal.specular_top
-                                        }),
-                                )
-                                // 多行展开态顶部提示条
-                                .when(is_multiline, |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(14.0))
-                                            .py(px(5.0))
-                                            .border_b_1()
-                                            .border_color(pal.hairline)
-                                            .bg(pal.accent_soft)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .text_size(ts.micro)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .text_color(pal.accent)
-                                                    .child(
-                                                        div()
-                                                            .size(px(5.0))
-                                                            .rounded_full()
-                                                            .bg(pal.accent),
-                                                    )
-                                                    .child("多行指令模式"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(pal.ink_muted)
-                                                    .child("Shift + 回车换行 · 回车发送"),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .pl(px(11.0))
-                                        .pr(px(9.0))
-                                        .py(px(7.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.5))
-                                        // 左侧上下文锚点
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(8.0))
-                                                .py(px(3.5))
-                                                .rounded(px(7.0))
-                                                .bg(pal.accent_soft)
-                                                .border_1()
-                                                .border_color(pal.accent_border)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.5))
-                                                .child(vec_icon(IconName::Orbit, 12.5, pal.accent))
-                                                .child(
-                                                    div()
-                                                        .max_w(px(116.0))
-                                                        .overflow_hidden()
-                                                        .text_size(ts.micro)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.accent)
-                                                        .child(ctx_anchor),
-                                                ),
-                                        )
-                                        // 单行起步、自动多行生长输入域
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(pal.ink_primary)
-                                                .child(
-                                                    Textarea::new(&self.omni_input)
-                                                        .appearance(false)
-                                                        .bordered(false),
-                                                ),
-                                        )
-                                        // 快捷 @ 索引触发键
-                                        .child(
-                                            div()
-                                                .id("hud-at-trigger")
-                                                .cursor_pointer()
-                                                .size(px(27.0))
-                                                .rounded(px(6.5))
-                                                .bg(pal.surface_subtle)
-                                                .border_1()
-                                                .border_color(pal.border)
-                                                .hover(|s| {
-                                                    s.border_color(pal.accent_border)
-                                                        .bg(pal.accent_soft)
-                                                })
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("引用数据表或字段 (@)")
-                                                        .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, win, cx| {
-                                                    let cur =
-                                                        this.omni_input.read(cx).value().to_string();
-                                                    let next = if cur.ends_with('@') {
-                                                        cur
-                                                    } else {
-                                                        format!("{}@", cur)
-                                                    };
-                                                    this.omni_input.update(cx, |st, cx| {
-                                                        st.set_value(next, win, cx);
-                                                        st.focus(win, cx);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(vec_icon(
-                                                    IconName::AtSign,
-                                                    12.5,
-                                                    pal.ink_secondary,
-                                                )),
-                                        )
-                                        // Apple Pencil 自动收起 / 固定常展切换键（非沉浸态显示）
-                                        .when(!in_agent_space, |row| {
-                                            row.child(
-                                                div()
-                                                    .id("hud-pin-toggle")
-                                                    .cursor_pointer()
-                                                    .size(px(27.0))
-                                                    .rounded(px(6.5))
-                                                    .border_1()
-                                                    .when(is_pinned, |d| {
-                                                        d.bg(pal.accent_soft)
-                                                            .border_color(pal.accent_border)
-                                                    })
-                                                    .when(!is_pinned, |d| {
-                                                        d.bg(pal.surface_subtle)
-                                                            .border_color(pal.border)
-                                                            .hover(|s| {
-                                                                s.border_color(pal.accent_border)
-                                                                    .bg(pal.accent_soft)
-                                                            })
-                                                    })
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(if is_pinned {
-                                                            "已固定悬浮窗（点击恢复自动贴边收起）"
-                                                        } else {
-                                                            "空闲自动贴边收起中（点击固定常展）"
-                                                        })
-                                                        .build(window, cx)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.agent.hud_motion.pinned =
-                                                            !this.agent.hud_motion.pinned;
-                                                        if !this.agent.hud_motion.pinned {
-                                                            this.schedule_floating_hud_auto_retract(
-                                                                cx,
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child(vec_icon(
-                                                        IconName::Pin,
-                                                        12.0,
-                                                        if is_pinned {
-                                                            pal.accent
-                                                        } else {
-                                                            pal.ink_muted
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        // 自然内嵌在指令舱右侧的「悬浮 ⇄ 全屏沉浸模式」折跃开关（⌘J）
-                                        .child(
-                                            div()
-                                                .id("hud-immersive-toggle")
-                                                .cursor_pointer()
-                                                .size(px(27.0))
-                                                .rounded(px(6.5))
-                                                .border_1()
-                                                .when(in_agent_space, |d| {
-                                                    d.bg(pal.pulse).border_color(pal.pulse)
-                                                })
-                                                .when(!in_agent_space, |d| {
-                                                    d.bg(pal.pulse_soft)
-                                                        .border_color(pal.pulse_border)
-                                                        .hover(|s| {
-                                                            s.bg(pal.accent_soft)
-                                                                .border_color(pal.accent_border)
-                                                        })
-                                                })
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(if in_agent_space {
-                                                        "收起为悬浮对话框 (⌘J)"
-                                                    } else {
-                                                        "展开全屏沉浸对话 (⌘J)"
-                                                    })
-                                                    .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, win, cx| {
-                                                    this.toggle_immersive_agent_mode(win, cx);
-                                                }))
-                                                .child(vec_icon(
-                                                    if in_agent_space {
-                                                        IconName::Minimize2
-                                                    } else {
-                                                        IconName::Maximize2
-                                                    },
-                                                    12.5,
-                                                    if in_agent_space {
-                                                        gpui_kit::white()
-                                                    } else {
-                                                        pal.pulse
-                                                    },
-                                                )),
-                                        )
-                                        // 发送键 / 流式推理中切换为停止键
-                                        .child(if is_streaming {
-                                            div()
-                                                .id("hud-stop-stream-btn")
-                                                .cursor_pointer()
-                                                .size(px(27.0))
-                                                .rounded(px(6.5))
-                                                .bg(pal.cinnabar_soft)
-                                                .border_1()
-                                                .border_color(pal.cinnabar_danger)
-                                                .hover(|s| s.opacity(0.85))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("停止生成").build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.stop_active_agent_stream(cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .size(px(9.0))
-                                                        .rounded(px(2.0))
-                                                        .bg(pal.cinnabar_danger),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("hud-send-btn")
-                                                .cursor_pointer()
-                                                .size(px(27.0))
-                                                .rounded(px(6.5))
-                                                .bg(if has_input {
-                                                    pal.accent
-                                                } else {
-                                                    pal.surface_subtle
-                                                })
-                                                .border_1()
-                                                .border_color(if has_input {
-                                                    pal.accent
-                                                } else {
-                                                    pal.border
-                                                })
-                                                .hover(|s| s.opacity(0.9))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("发送指令 (回车)").build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, win, cx| {
-                                                    let raw =
-                                                        this.omni_input.read(cx).value().to_string();
-                                                    let trimmed = raw.trim().to_string();
-                                                    if !trimmed.is_empty() {
-                                                        this.omni_input.update(cx, |s, cx| {
-                                                            s.set_value("", win, cx);
-                                                        });
-                                                        this.handle_omni_submit(&trimmed, win, cx);
-                                                    }
-                                                }))
-                                                .child(vec_icon(
-                                                    IconName::ArrowUp,
-                                                    13.0,
-                                                    if has_input {
-                                                        pal.accent_fg
-                                                    } else {
-                                                        pal.ink_muted
-                                                    },
-                                                ))
-                                                .into_any_element()
-                                        }),
+                                        .text_color(pal.ink_muted)
+                                        .child("Shift + 回车换行 · 回车发送"),
                                 ),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .pl(px(11.0))
+                            .pr(px(9.0))
+                            .py(px(7.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.5))
+                            // 左侧上下文锚点
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(7.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .child(vec_icon(IconName::Orbit, 12.5, pal.accent))
+                                    .child(
+                                        div()
+                                            .max_w(px(116.0))
+                                            .overflow_hidden()
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent)
+                                            .child(ctx_anchor),
+                                    ),
+                            )
+                            // 单行起步、自动多行生长输入域
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(pal.ink_primary)
+                                    .child(
+                                        Textarea::new(&self.omni_input)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                            )
+                            // 快捷 @ 索引触发键
+                            .child(
+                                div()
+                                    .id("hud-at-trigger")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(pal.surface_subtle)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .hover(|s| {
+                                        s.border_color(pal.accent_border)
+                                            .bg(pal.accent_soft)
+                                    })
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("引用数据表或字段 (@)").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        let cur = this.omni_input.read(cx).value().to_string();
+                                        let next = if cur.ends_with('@') {
+                                            cur
+                                        } else {
+                                            format!("{}@", cur)
+                                        };
+                                        this.omni_input.update(cx, |st, cx| {
+                                            st.set_value(next, win, cx);
+                                            st.focus(win, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(vec_icon(IconName::AtSign, 12.5, pal.ink_secondary)),
+                            )
+                            // 自然内嵌在指令舱右侧的「悬浮 ⇄ 全屏沉浸模式」折跃开关（⌘J）
+                            .child(
+                                div()
+                                    .id("hud-immersive-toggle")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .border_1()
+                                    .when(in_agent_space, |d| {
+                                        d.bg(pal.pulse).border_color(pal.pulse)
+                                    })
+                                    .when(!in_agent_space, |d| {
+                                        d.bg(pal.pulse_soft)
+                                            .border_color(pal.pulse_border)
+                                            .hover(|s| {
+                                                s.bg(pal.accent_soft)
+                                                    .border_color(pal.accent_border)
+                                            })
+                                    })
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if in_agent_space {
+                                            "收起为悬浮对话框 (⌘J)"
+                                        } else {
+                                            "展开全屏沉浸对话 (⌘J)"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.toggle_immersive_agent_mode(win, cx);
+                                    }))
+                                    .child(vec_icon(
+                                        if in_agent_space {
+                                            IconName::Minimize2
+                                        } else {
+                                            IconName::Maximize2
+                                        },
+                                        12.5,
+                                        if in_agent_space {
+                                            gpui_kit::white()
+                                        } else {
+                                            pal.pulse
+                                        },
+                                    )),
+                            )
+                            // 发送键 / 流式推理中切换为停止键
+                            .child(if is_streaming {
+                                div()
+                                    .id("hud-stop-stream-btn")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(pal.cinnabar_soft)
+                                    .border_1()
+                                    .border_color(pal.cinnabar_danger)
+                                    .hover(|s| s.opacity(0.85))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("停止生成").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_active_agent_stream(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(9.0))
+                                            .rounded(px(2.0))
+                                            .bg(pal.cinnabar_danger),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("hud-send-btn")
+                                    .cursor_pointer()
+                                    .size(px(27.0))
+                                    .rounded(px(6.5))
+                                    .bg(if has_input {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_subtle
+                                    })
+                                    .border_1()
+                                    .border_color(if has_input {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    })
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("发送指令 (回车)").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        let raw = this.omni_input.read(cx).value().to_string();
+                                        let trimmed = raw.trim().to_string();
+                                        if !trimmed.is_empty() {
+                                            this.omni_input
+                                                .update(cx, |s, cx| s.set_value("", win, cx));
+                                            this.handle_omni_submit(&trimmed, win, cx);
+                                        }
+                                    }))
+                                    .child(vec_icon(
+                                        IconName::ArrowUp,
+                                        13.0,
+                                        if has_input {
+                                            pal.accent_fg
+                                        } else {
+                                            pal.ink_muted
+                                        },
+                                    ))
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
 
@@ -2066,7 +1889,7 @@ impl AurryWorkspace {
                     .occlude()
                     .absolute()
                     .top(px(46.0))
-                    .left(px(86.0))
+                    .left(px(14.0))
                     .w(px(296.0))
                     .p(px(8.0))
                     .rounded(px(12.0))
