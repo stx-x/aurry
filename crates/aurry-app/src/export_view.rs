@@ -21,6 +21,30 @@ use crate::ui_kit::{mono_font_family, render_precision_search_box, tabular_nums,
 use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
+    /// 计算从「批量导出工作台」返回的目标舞台（从数据表进入则原路回到当前数据表，绝不误丢回空白页）
+    pub(crate) fn export_return_stage(&self) -> SpatialStage {
+        match self.io.pre_export_stage.as_ref() {
+            Some(SpatialStage::Sheet) if self.snapshot.sheet_page.is_some() => SpatialStage::Sheet,
+            Some(SpatialStage::AgentSpace) => SpatialStage::AgentSpace,
+            Some(SpatialStage::ImportStaging) if self.snapshot.import_session.is_some() => {
+                SpatialStage::ImportStaging
+            }
+            Some(SpatialStage::Folio) => SpatialStage::Folio,
+            _ if self.snapshot.sheet_page.is_some() => SpatialStage::Sheet,
+            _ => SpatialStage::Folio,
+        }
+    }
+
+    pub(crate) fn exit_export_staging_stage(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.export_return_stage();
+        self.io.pre_export_stage = None;
+        self.apply_action(WorkbenchAction::SwitchStage(target), "用户", window, cx);
+    }
+
     /// 对偶批量导出工作台极简顶栏（与批量导入顶栏严格对称：翡翠绿主色 + 返回药丸 / 库名 / 批量导出 + 确认导出主药丸）
     pub(crate) fn render_export_titlebar_row(
         &self,
@@ -102,14 +126,17 @@ impl AurryWorkspace {
                             .text_size(ts.caption)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.ink_primary)
-                            .tooltip(|window, cx| Tooltip::new("返回全部数据表 (ESC)").build(window, cx))
+                            .tooltip({
+                                let tip: &'static str = match self.export_return_stage() {
+                                    SpatialStage::Sheet => "返回当前数据表 (ESC)",
+                                    SpatialStage::AgentSpace => "返回沉浸对话 (ESC)",
+                                    SpatialStage::ImportStaging => "返回导入预览 (ESC)",
+                                    _ => "返回全部数据表 (ESC)",
+                                };
+                                move |window, cx| Tooltip::new(tip).build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, win, cx| {
-                                this.apply_action(
-                                    WorkbenchAction::SwitchStage(SpatialStage::Folio),
-                                    "用户",
-                                    win,
-                                    cx,
-                                );
+                                this.exit_export_staging_stage(win, cx);
                             }))
                             .child(vec_icon(IconName::ArrowLeft, 12.5, pal.jade_ok))
                             .child("返回"),

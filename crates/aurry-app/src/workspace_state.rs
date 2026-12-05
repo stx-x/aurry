@@ -193,6 +193,8 @@ pub(crate) struct IoTransferState {
     pub(crate) export_inspect_scroll_handle: UniformListScrollHandle,
     pub(crate) export_inspect_h_scroll_handle: ScrollHandle,
     pub(crate) export_schema_filter: Option<(String, String)>,
+    /// 记录进入批量导出工作台前的原舞台（从数据表进导出后点击返回/ESC 精准回到原数据表）
+    pub(crate) pre_export_stage: Option<SpatialStage>,
 }
 
 /// 统一结构化异步任务槽容器（全部瞬态 GPUI 后台任务均收口至此，Drop 即取消）

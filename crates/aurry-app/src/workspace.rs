@@ -998,6 +998,7 @@ impl AurryWorkspace {
                 export_inspect_scroll_handle: UniformListScrollHandle::new(),
                 export_inspect_h_scroll_handle: ScrollHandle::new(),
                 export_schema_filter: None,
+                pre_export_stage: None,
             },
             tasks: WorkspaceTasks {
                 action_slot: LatestTask::new(),
@@ -1940,6 +1941,9 @@ impl AurryWorkspace {
             self.show_ephemeral_toast("当前库暂无可导出的数据表", cx);
             return;
         }
+        if self.snapshot.stage != SpatialStage::ExportStaging {
+            self.io.pre_export_stage = Some(self.snapshot.stage.clone());
+        }
         self.db_menu_open = false;
         self.io.export_popover_open = false;
         self.io.folio_export_popover_open = false;
@@ -1972,7 +1976,8 @@ impl AurryWorkspace {
         }
 
         let first_inspect = self
-            .io.export_inspected_table
+            .snapshot
+            .focused_table
             .as_ref()
             .filter(|t| {
                 self.snapshot
@@ -1981,6 +1986,18 @@ impl AurryWorkspace {
                     .any(|c| &c.table_ref == *t)
             })
             .cloned()
+            .or_else(|| {
+                self.io
+                    .export_inspected_table
+                    .as_ref()
+                    .filter(|t| {
+                        self.snapshot
+                            .folio_cards
+                            .iter()
+                            .any(|c| &c.table_ref == *t)
+                    })
+                    .cloned()
+            })
             .or_else(|| {
                 self.snapshot
                     .folio_cards
@@ -2736,12 +2753,7 @@ impl Render for AurryWorkspace {
                         cx,
                     );
                 } else if this.snapshot.stage == SpatialStage::ExportStaging {
-                    this.apply_action(
-                        WorkbenchAction::SwitchStage(SpatialStage::Folio),
-                        "用户",
-                        window,
-                        cx,
-                    );
+                    this.exit_export_staging_stage(window, cx);
                 } else if this.snapshot.stage == SpatialStage::AgentSpace {
                     this.toggle_immersive_agent_mode(window, cx);
                 } else if this.snapshot.stage == SpatialStage::Control {
