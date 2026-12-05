@@ -871,6 +871,7 @@ impl AurryWorkspace {
                 profile_temporal_granularity: TemporalGranularity::Auto,
                 copied_flash_cell: None,
                 col_widths: HashMap::new(),
+                pinned_columns: HashMap::new(),
                 resizing_col: None,
                 selection_anchor: None,
                 selection_focus: None,

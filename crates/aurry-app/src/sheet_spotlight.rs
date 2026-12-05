@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use aurry_core::DEFAULT_SHEET_WINDOW;
 use aurry_proto::{SensitivityLevel, SheetColumn, SheetPage, WorkbenchAction};
 use aurry_storage::LiveGlobalFilterEvent;
-use aurry_storage::cn_format::matches_pinyin_text;
+use aurry_storage::cn_format::{format_cn_rows, matches_pinyin_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -20,6 +20,28 @@ use crate::palette::{InkPalette, TypeScale};
 use crate::sheet_view::{ROW_NUM_GUTTER_WIDTH, seed_initial_tiles_into_cache};
 use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
 use crate::workspace::{AurryWorkspace, LiveGlobalFilterState};
+
+/// 将列索引拆分为「左侧固定列（保持固定顺序）」与「右侧可横滚列（保持原表顺序）」
+pub(crate) fn split_column_indices_by_pins(
+    cols: &[SheetColumn],
+    pinned_names: &[String],
+) -> (Vec<usize>, Vec<usize>) {
+    if pinned_names.is_empty() {
+        return (Vec::new(), (0..cols.len()).collect());
+    }
+    let mut pinned = Vec::with_capacity(pinned_names.len());
+    for name in pinned_names {
+        if let Some(idx) = cols.iter().position(|c| &c.name == name)
+            && !pinned.contains(&idx)
+        {
+            pinned.push(idx);
+        }
+    }
+    let unpinned: Vec<usize> = (0..cols.len())
+        .filter(|idx| !pinned.contains(idx))
+        .collect();
+    (pinned, unpinned)
+}
 
 impl AurryWorkspace {
     pub(crate) fn toggle_column_spotlight(
@@ -63,7 +85,58 @@ impl AurryWorkspace {
             || col.short_type_badge().contains(q)
     }
 
-    /// 精确计算目标列横向像素偏移并秒跳至舒适可视位置，同时自动高亮整列（200 列宽表秒级找列）
+    pub(crate) fn current_sheet_pin_key(&self) -> String {
+        self.snapshot
+            .focused_table
+            .as_ref()
+            .map(|t| t.qualified_sql())
+            .unwrap_or_else(|| "__ad_hoc_sql__".to_string())
+    }
+
+    pub(crate) fn current_pinned_column_names(&self) -> &[String] {
+        let key = self.current_sheet_pin_key();
+        self.sheet
+            .pinned_columns
+            .get(&key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn is_column_pinned(&self, col_name: &str) -> bool {
+        self.current_pinned_column_names()
+            .iter()
+            .any(|n| n == col_name)
+    }
+
+    /// 切换指定列的左侧固定状态（支持同时固定多列，按表独立记忆）
+    pub(crate) fn toggle_pin_column(&mut self, col_name: String, cx: &mut Context<Self>) {
+        let key = self.current_sheet_pin_key();
+        let list = self.sheet.pinned_columns.entry(key).or_default();
+        let toast = if let Some(pos) = list.iter().position(|n| n == &col_name) {
+            list.remove(pos);
+            format!("已取消固定「{}」", col_name)
+        } else {
+            list.push(col_name.clone());
+            format!("已将「{}」固定到左侧", col_name)
+        };
+        if list.is_empty() {
+            let k_rm = self.current_sheet_pin_key();
+            self.sheet.pinned_columns.remove(&k_rm);
+        }
+        self.show_ephemeral_toast(toast, cx);
+        cx.notify();
+    }
+
+    /// 一键取消当前表的全部固定列
+    pub(crate) fn unpin_all_columns(&mut self, cx: &mut Context<Self>) {
+        let key = self.current_sheet_pin_key();
+        if self.sheet.pinned_columns.remove(&key).is_some() {
+            self.show_ephemeral_toast("已取消全部固定列", cx);
+            cx.notify();
+        }
+    }
+
+    /// 精确计算目标列横向像素偏移并秒跳至舒适可视位置（自动感知左侧固定列，200 列宽表秒级找列）
     pub(crate) fn jump_sheet_to_column(&mut self, col_idx: usize, cx: &mut Context<Self>) {
         let Some(page) = self.snapshot.sheet_page.clone() else {
             return;
@@ -71,23 +144,32 @@ impl AurryWorkspace {
         if col_idx >= page.columns.len() {
             return;
         }
-        let mut x_acc = 0.0f32;
-        for i in 0..col_idx {
-            let w = self
-                .sheet.sheet_cached_col_widths
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| self.effective_col_width(&page.columns[i], &page.rows, i));
-            x_acc += w;
+        let (pinned, unpinned) =
+            split_column_indices_by_pins(&page.columns, self.current_pinned_column_names());
+        if !pinned.contains(&col_idx) {
+            let mut x_acc = 0.0f32;
+            for &ci in &unpinned {
+                if ci == col_idx {
+                    break;
+                }
+                let w = self
+                    .sheet
+                    .sheet_cached_col_widths
+                    .get(ci)
+                    .copied()
+                    .unwrap_or_else(|| self.effective_col_width(&page.columns[ci], &page.rows, ci));
+                x_acc += w;
+            }
+            let max_x = f32::from(self.sheet.sheet_h_scroll_handle.max_offset().x).max(0.0);
+            let target_x = if max_x > 0.5 {
+                (x_acc - 72.0).clamp(0.0, max_x)
+            } else {
+                (x_acc - 72.0).max(0.0)
+            };
+            self.sheet
+                .sheet_h_scroll_handle
+                .set_offset(point(px(-target_x), px(0.0)));
         }
-        let max_x = f32::from(self.sheet.sheet_h_scroll_handle.max_offset().x).max(0.0);
-        let target_x = if max_x > 0.5 {
-            (x_acc - 72.0).clamp(0.0, max_x)
-        } else {
-            (x_acc - 72.0).max(0.0)
-        };
-        self.sheet.sheet_h_scroll_handle
-            .set_offset(point(px(-target_x), px(0.0)));
         self.sheet.highlighted_sheet_col = Some(col_idx);
         self.sheet.focused_sheet_column = Some(page.columns[col_idx].name.clone());
         self.sheet.column_spotlight_open = false;
@@ -403,6 +485,7 @@ impl AurryWorkspace {
                                 .gap(px(6.0))
                                 .children(pair.into_iter().map(|(ci, col)| {
                                     let is_hi = hi_col == Some(ci);
+                                    let is_pinned = self.is_column_pinned(&col.name);
                                     let dot_color = match col.sensitivity {
                                         SensitivityLevel::Secret => pal.cinnabar_danger,
                                         SensitivityLevel::Sensitive => pal.amber_warn,
@@ -499,9 +582,18 @@ impl AurryWorkspace {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(9.5))
-                                                .text_color(pal.ink_faint)
-                                                .child(col.short_type_badge()),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when(is_pinned, |el| {
+                                                    el.child(vec_icon(IconName::Pin, 9.5, pal.accent))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(pal.ink_faint)
+                                                        .child(col.short_type_badge()),
+                                                ),
                                         )
                                 }))
                                 .when(needs_spacer, |row| row.child(div().flex_1().min_w_0()))
@@ -1346,5 +1438,375 @@ impl AurryWorkspace {
                         )
                     }),
             )
+    }
+
+    /// 极简全中文底部状态栏（体量统计 + 固定列一键清除 + 当前活跃筛选/多重排序 + 首行/末行 · 首列/末列 四向快跳）
+    pub(crate) fn render_sheet_status_footer(
+        &self,
+        page: SheetPage,
+        pal: InkPalette,
+        _ts: TypeScale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let live_ref = self.sheet.live_filter.as_ref();
+        let effective_total_rows = live_ref
+            .map(|lf| lf.total_matched)
+            .unwrap_or(page.total_rows);
+        let total_rows = effective_total_rows as usize;
+        let total_cols = page.columns.len();
+        let (pinned_indices, _) =
+            split_column_indices_by_pins(&page.columns, self.current_pinned_column_names());
+        let pinned_cnt = pinned_indices.len();
+        let active_global_q = live_ref
+            .map(|lf| lf.query.as_str())
+            .or(page.global_search_query.as_deref());
+        let has_global_filter = active_global_q.is_some();
+        let is_live_scanning = live_ref.is_some_and(|lf| lf.scanning);
+        let is_live_stopped = live_ref.is_some_and(|lf| lf.stopped_early);
+        let filter_summary: Option<String> = {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(gq) = active_global_q {
+                let short: String = gq.chars().take(12).collect();
+                if is_live_scanning {
+                    parts.push(format!("全表检索「{}」…", short));
+                } else if is_live_stopped {
+                    parts.push(format!("全表含「{}」(已提前停止)", short));
+                } else {
+                    parts.push(format!("全表含「{}」", short));
+                }
+            }
+            for f in &page.active_filters {
+                parts.push(f.display_chip.clone());
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            }
+        };
+        let sort_summary: Option<String> = if page.sort_states.is_empty() {
+            None
+        } else {
+            Some(
+                page.sort_states
+                    .iter()
+                    .map(|s| {
+                        let arrow = if s.descending { "↓" } else { "↑" };
+                        if s.pinyin_collation {
+                            format!("{} 拼音{}", s.column, arrow)
+                        } else {
+                            format!("{} {}", s.column, arrow)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+        };
+
+        div()
+            .h(px(26.0))
+            .w_full()
+            .px(px(14.0))
+            .bg(pal.surface_subtle)
+            .border_t_1()
+            .border_color(pal.border)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .text_size(px(10.5))
+            .text_color(pal.ink_muted)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .font_features(tabular_nums())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child({
+                                let rows_lit = self.sheet.sheet_search_open || has_global_filter;
+                                div()
+                                    .id("footer-row-count-filter-btn")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.5))
+                                    .bg(if rows_lit {
+                                        pal.accent_soft
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(pal.surface_hover).text_color(pal.ink_primary)
+                                    })
+                                    .text_color(if rows_lit {
+                                        pal.accent
+                                    } else {
+                                        pal.ink_secondary
+                                    })
+                                    .tooltip(|window, cx| {
+                                        let tip = if cfg!(target_os = "macos") {
+                                            "点击筛选行 · 回车执行筛选 (⌘F)"
+                                        } else {
+                                            "点击筛选行 · 回车执行筛选 (Ctrl+F)"
+                                        };
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if this.sheet.sheet_search_open {
+                                            this.close_sheet_search(cx);
+                                        } else {
+                                            this.open_sheet_search(win, cx);
+                                        }
+                                    }))
+                                    .child(format!(
+                                        "共 {}{}",
+                                        if live_ref.is_none() && page.row_count_estimated {
+                                            "~"
+                                        } else {
+                                            ""
+                                        },
+                                        format_cn_rows(effective_total_rows),
+                                    ))
+                            })
+                            .child("·")
+                            .child({
+                                let cols_lit = self.sheet.column_spotlight_open
+                                    || self.sheet.highlighted_sheet_col.is_some();
+                                div()
+                                    .id("footer-col-count-jump-btn")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.5))
+                                    .bg(if self.sheet.column_spotlight_open {
+                                        pal.accent_soft
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(pal.surface_hover).text_color(pal.ink_primary)
+                                    })
+                                    .text_color(if cols_lit {
+                                        pal.accent
+                                    } else {
+                                        pal.ink_secondary
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("点击定位列 · 支持列名、拼音与列号秒跳")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.toggle_column_spotlight(win, cx);
+                                    }))
+                                    .child(format!("{} 列", page.columns.len()))
+                            })
+                            .when(pinned_cnt > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("footer-unpin-all-btn")
+                                        .cursor_pointer()
+                                        .px(px(6.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .bg(pal.accent_soft)
+                                        .border_1()
+                                        .border_color(pal.accent_border)
+                                        .hover(|s| s.opacity(0.85))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_color(pal.accent)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("点击取消全部固定列").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.unpin_all_columns(cx);
+                                        }))
+                                        .child(vec_icon(IconName::Pin, 9.5, pal.accent))
+                                        .child(format!("已固定 {} 列", pinned_cnt))
+                                        .child(vec_icon(IconName::X, 9.0, pal.accent)),
+                                )
+                            }),
+                    )
+                    .when_some(filter_summary, |d, fs| {
+                        d.child(div().h(px(10.0)).w(px(1.0)).flex_shrink_0().bg(pal.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_color(pal.accent)
+                                    .child(vec_icon(IconName::Funnel, 10.0, pal.accent))
+                                    .child(fs)
+                                    .child(
+                                        div()
+                                            .id("footer-clear-filters")
+                                            .cursor_pointer()
+                                            .p(px(1.5))
+                                            .rounded(px(3.0))
+                                            .hover(|s| s.bg(pal.surface_hover))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("清空全部筛选").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.sheet.sheet_search_open = false;
+                                                this.sheet.column_spotlight_open = false;
+                                                this.cancel_live_global_filter(cx);
+                                                this.sheet.sheet_search_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", win, cx)
+                                                });
+                                                this.apply_action(
+                                                    WorkbenchAction::ClearColumnFilters,
+                                                    "用户",
+                                                    win,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(vec_icon(IconName::X, 9.5, pal.accent)),
+                                    ),
+                            )
+                    })
+                    .when_some(sort_summary, |d, ss| {
+                        d.child(div().h(px(10.0)).w(px(1.0)).flex_shrink_0().bg(pal.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_color(pal.ink_secondary)
+                                    .child(vec_icon(IconName::ArrowUpDown, 10.0, pal.accent))
+                                    .child(ss),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(total_rows > 0, |d| {
+                        let last_ix = total_rows.saturating_sub(1);
+                        d.child(
+                            div()
+                                .id("jump-first-row")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_sheet_to_row(0, cx);
+                                }))
+                                .child(vec_icon(IconName::ArrowUpToLine, 10.5, pal.ink_muted))
+                                .child("首行"),
+                        )
+                        .child(
+                            div()
+                                .id("jump-last-row")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_sheet_to_row(last_ix as u64, cx);
+                                }))
+                                .child(vec_icon(IconName::ArrowDownToLine, 10.5, pal.ink_muted))
+                                .child("末行"),
+                        )
+                    })
+                    .when(total_rows > 0 && total_cols > 1, |d| {
+                        d.child(div().h(px(10.0)).w(px(1.0)).flex_shrink_0().bg(pal.border))
+                    })
+                    .when(total_cols > 1, |d| {
+                        d.child(
+                            div()
+                                .id("jump-first-col")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sheet
+                                        .sheet_h_scroll_handle
+                                        .set_offset(point(px(0.0), px(0.0)));
+                                    cx.notify();
+                                }))
+                                .child(vec_icon(IconName::ArrowLeft, 10.5, pal.ink_muted))
+                                .child("首列"),
+                        )
+                        .child(
+                            div()
+                                .id("jump-last-col")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.ink_primary))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let max_x = this.sheet.sheet_h_scroll_handle.max_offset().x;
+                                    this.sheet
+                                        .sheet_h_scroll_handle
+                                        .set_offset(point(-max_x, px(0.0)));
+                                    cx.notify();
+                                }))
+                                .child(vec_icon(IconName::ArrowRight, 10.5, pal.ink_muted))
+                                .child("末列"),
+                        )
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod pin_column_tests {
+    use super::split_column_indices_by_pins;
+    use aurry_proto::{SensitivityLevel, SheetColumn};
+
+    fn dummy_col(name: &str) -> SheetColumn {
+        SheetColumn {
+            name: name.to_string(),
+            data_type: "VARCHAR".to_string(),
+            is_numeric: false,
+            sensitivity: SensitivityLevel::Public,
+        }
+    }
+
+    #[test]
+    fn split_pinned_columns_preserves_pin_order_and_unpinned_table_order() {
+        let cols = vec![
+            dummy_col("编号"),
+            dummy_col("姓名"),
+            dummy_col("部门"),
+            dummy_col("金额"),
+        ];
+        let pins = vec!["金额".to_string(), "姓名".to_string(), "不存在列".to_string()];
+        let (p, u) = split_column_indices_by_pins(&cols, &pins);
+        assert_eq!(p, vec![3, 1]);
+        assert_eq!(u, vec![0, 2]);
     }
 }

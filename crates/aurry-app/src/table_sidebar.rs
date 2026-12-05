@@ -1085,12 +1085,15 @@ impl AurryWorkspace {
                                         div()
                                             .id("sb-bottom-export")
                                             .cursor_pointer()
-                                            .size(px(22.0))
+                                            .h(px(22.0))
+                                            .px(px(6.0))
                                             .rounded(px(5.0))
                                             .hover(|s| s.bg(pal.surface_hover))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
+                                            .gap(px(3.5))
+                                            .text_size(ts.micro)
+                                            .text_color(pal.ink_secondary)
                                             .tooltip(|w, cx| {
                                                 Tooltip::new("打开批量导出工作台").build(w, cx)
                                             })
@@ -1101,7 +1104,8 @@ impl AurryWorkspace {
                                                 IconName::ArrowUpFromLine,
                                                 11.5,
                                                 pal.jade_ok,
-                                            )),
+                                            ))
+                                            .child("导出"),
                                     )
                                     .child(
                                         div()
@@ -1288,6 +1292,29 @@ impl AurryWorkspace {
                             }))
                             .child(vec_icon(IconName::ArrowDownToLine, 13.0, pal.accent))
                             .child("导入新表"),
+                    )
+                    .child(
+                        div()
+                            .id("landing-batch-export")
+                            .cursor_pointer()
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(pal.jade_soft)
+                            .border_1()
+                            .border_color(pal.jade_ok.opacity(0.45))
+                            .hover(|s| s.border_color(pal.jade_ok).opacity(0.92))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(ts.caption)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.jade_ok)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                this.open_export_staging_stage(win, cx);
+                            }))
+                            .child(vec_icon(IconName::ArrowUpFromLine, 13.0, pal.jade_ok))
+                            .child("批量导出"),
                     ),
             )
     }

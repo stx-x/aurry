@@ -39,6 +39,10 @@ impl AurryWorkspace {
             page.sql.clone()
         };
 
+        let has_save_pill = self.snapshot.workspace_kind.is_in_memory()
+            && !self.snapshot.folio_cards.is_empty();
+        let popover_right_px = if has_save_pill { 132.0 } else { 58.0 };
+
         div()
             .id("export-popover-backdrop")
             .absolute()
@@ -56,7 +60,7 @@ impl AurryWorkspace {
                     .occlude()
                     .absolute()
                     .top(px(6.0))
-                    .right(px(58.0))
+                    .right(px(popover_right_px))
                     .w(px(220.0))
                     .p(px(6.0))
                     .rounded(px(12.0))
@@ -234,7 +238,42 @@ impl AurryWorkspace {
                                     .child("涉密脱敏"),
                             )
                             .child(Self::render_micro_switch(mask_on, pal.amber_warn, pal)),
-                    ),
+                    )
+                    .when(!self.snapshot.folio_cards.is_empty(), |el| {
+                        el.child(div().my(px(4.0)).h(px(1.0)).w_full().bg(pal.hairline))
+                            .child(
+                                div()
+                                    .id("exp-open-batch-staging")
+                                    .cursor_pointer()
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| s.bg(pal.jade_soft))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.io.export_popover_open = false;
+                                        this.open_export_staging_stage(win, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.5))
+                                            .text_size(ts.micro)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.jade_ok)
+                                            .child(vec_icon(
+                                                IconName::Layers,
+                                                12.5,
+                                                pal.jade_ok,
+                                            ))
+                                            .child("批量导出多表工作台"),
+                                    )
+                                    .child(vec_icon(IconName::ArrowRight, 11.5, pal.jade_ok)),
+                            )
+                    }),
             )
     }
 

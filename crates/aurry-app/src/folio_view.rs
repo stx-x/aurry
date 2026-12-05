@@ -148,7 +148,7 @@ impl AurryWorkspace {
                             .id("folio-import-files-pill")
                             .cursor_pointer()
                             .h(px(26.0))
-                            .px(px(12.0))
+                            .px(px(10.0))
                             .rounded_full()
                             .bg(pal.chip_tint())
                             .border_1()
@@ -158,13 +158,19 @@ impl AurryWorkspace {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.5))
+                            .text_size(ts.micro)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.accent)
                             .tooltip(|window, cx| {
-                                Tooltip::new("导入数据（支持拖入文件或文件夹）").build(window, cx)
+                                Tooltip::new("导入本地表格或文件夹（也支持直接拖拽至窗口）")
+                                    .build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, win, cx| {
                                 this.pick_and_import_files(win, cx);
                             }))
-                            .child(vec_icon(IconName::ArrowDownToLine, 13.0, pal.accent)),
+                            .child(vec_icon(IconName::ArrowDownToLine, 12.5, pal.accent))
+                            .child("导入"),
                     )
                     // 批量导出药丸
                     .when(total_tables > 0, |el| {
@@ -173,7 +179,7 @@ impl AurryWorkspace {
                                 .id("folio-export-all-pill")
                                 .cursor_pointer()
                                 .h(px(26.0))
-                                .px(px(12.0))
+                                .px(px(10.0))
                                 .rounded_full()
                                 .border_1()
                                 .bg(pal.jade_soft)
@@ -183,6 +189,10 @@ impl AurryWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .gap(px(4.5))
+                                .text_size(ts.micro)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.jade_ok)
                                 .tooltip(|window, cx| {
                                     Tooltip::new("批量导出工作台（支持多表筛选、预览与脱敏导出）")
                                         .build(window, cx)
@@ -190,7 +200,8 @@ impl AurryWorkspace {
                                 .on_click(cx.listener(|this, _, win, cx| {
                                     this.open_export_staging_stage(win, cx);
                                 }))
-                                .child(vec_icon(IconName::ArrowUpFromLine, 13.0, pal.jade_ok)),
+                                .child(vec_icon(IconName::ArrowUpFromLine, 12.5, pal.jade_ok))
+                                .child("批量导出"),
                         )
                     })
                     .when(total_tables > 0 && is_mem, |el| {

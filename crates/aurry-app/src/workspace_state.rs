@@ -44,6 +44,7 @@ pub(crate) struct SheetDomainState {
     pub(crate) copied_flash_cell: Option<(usize, usize)>,
 
     pub(crate) col_widths: HashMap<String, f32>,
+    pub(crate) pinned_columns: HashMap<String, Vec<String>>,
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) selection_anchor: Option<(usize, usize)>,
     pub(crate) selection_focus: Option<(usize, usize)>,
