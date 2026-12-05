@@ -168,16 +168,10 @@ pub(crate) fn render_editorial_markdown(
                         lang_raw.trim().to_ascii_lowercase().as_str(),
                         "sql" | "duckdb" | "sqlite" | "postgresql" | "postgres"
                     );
-                    let is_py = matches!(
-                        lang_raw.trim().to_ascii_lowercase().as_str(),
-                        "python" | "py" | "python3"
-                    );
                     let code_for_copy = block.code().to_string();
                     let code_for_sql = code_for_copy.clone();
-                    let code_for_py = code_for_copy.clone();
                     let ws_copy = ws_code.clone();
                     let ws_run = ws_code.clone();
-                    let ws_run_py = ws_code.clone();
 
                     div()
                         .flex()
@@ -223,34 +217,6 @@ pub(crate) fn render_editorial_markdown(
                                     })
                                     .child(vec_icon(IconName::Play, 9.5, pal.accent))
                                     .child("载入 SQL"),
-                            )
-                        })
-                        .when(is_py, |row| {
-                            row.child(
-                                div()
-                                    .id("md-code-load-py")
-                                    .cursor_pointer()
-                                    .px(px(7.5))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(pal.pulse_soft)
-                                    .border_1()
-                                    .border_color(pal.pulse.opacity(0.6))
-                                    .hover(|s| s.opacity(0.88))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.pulse)
-                                    .on_click(move |_, win, cx| {
-                                        let py = code_for_py.clone();
-                                        ws_run_py.update(cx, |this, cx| {
-                                            this.load_python_into_editor_and_open(py, win, cx);
-                                        });
-                                    })
-                                    .child(vec_icon(IconName::Play, 9.5, pal.pulse))
-                                    .child("载入 Python"),
                             )
                         })
                         .child(
@@ -339,7 +305,7 @@ pub(crate) fn format_table_tsv(headers: &[String], rows: &[Vec<String>]) -> Stri
     out
 }
 
-/// 将某轮所有工具执行步骤拼接为完整可复刻脚本（按步骤编号有序输出 SQL / Python / 参数）
+/// 将某轮所有工具执行步骤拼接为完整可复刻脚本（按步骤编号有序输出 SQL / JS / 参数）
 pub(crate) fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
     let mut out = format!("-- Aurry 星轨复刻脚本 · 对话 #{:02}\n-- 提问：{}\n\n", turn.id, turn.prompt.replace('\n', " "));
     if turn.execution_steps.is_empty() {
@@ -350,22 +316,22 @@ pub(crate) fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
                     out.push_str(sql.trim());
                     out.push_str(";\n");
                 }
-                AgentArtifact::PythonCleanResult {
+                AgentArtifact::JsCleanResult {
                     table_name, script, ..
                 } => {
-                    out.push_str(&format!("# Python 清洗脚本 -> {}\n", table_name));
+                    out.push_str(&format!("// QuickJS 清洗脚本 -> {}\n", table_name));
                     out.push_str(script.trim());
                     out.push('\n');
                 }
-                AgentArtifact::PythonWorkbenchResult {
+                AgentArtifact::JsWorkbenchResult {
                     title,
                     script,
                     action_summaries,
                     ..
                 } => {
-                    out.push_str(&format!("# Python Workbench 剧本 · {}\n", title));
+                    out.push_str(&format!("// QuickJS 分析剧本 · {}\n", title));
                     if !action_summaries.is_empty() {
-                        out.push_str(&format!("# 执行动作：{}\n", action_summaries.join("；")));
+                        out.push_str(&format!("// 执行动作：{}\n", action_summaries.join("；")));
                     }
                     out.push_str(script.trim());
                     out.push('\n');
@@ -397,20 +363,20 @@ pub(crate) fn build_turn_repro_script(turn: &AgentTurnRecord) -> String {
                     }
                     out.push_str("\n\n");
                 }
-                AgentArtifact::PythonCleanResult {
+                AgentArtifact::JsCleanResult {
                     table_name, script, ..
                 } => {
-                    out.push_str(&format!("# 目标产物表：{}\n{}\n\n", table_name, script.trim()));
+                    out.push_str(&format!("// 目标产物表：{}\n{}\n\n", table_name, script.trim()));
                 }
-                AgentArtifact::PythonWorkbenchResult {
+                AgentArtifact::JsWorkbenchResult {
                     title,
                     script,
                     action_summaries,
                     ..
                 } => {
-                    out.push_str(&format!("# Python 剧本：{}\n", title));
+                    out.push_str(&format!("// QuickJS 剧本：{}\n", title));
                     if !action_summaries.is_empty() {
-                        out.push_str(&format!("# 桥接轨迹：{}\n", action_summaries.join("；")));
+                        out.push_str(&format!("// 桥接轨迹：{}\n", action_summaries.join("；")));
                     }
                     out.push_str(script.trim());
                     out.push_str("\n\n");

@@ -23,6 +23,7 @@ pub async fn test_llm_connectivity(
 ) -> Result<(String, u64)> {
     let started = Instant::now();
     let cancel = AtomicBool::new(false);
+    let cancel_token = tokio_util::sync::CancellationToken::new();
     let mut airlock = AirlockSession::new(posture, &[], &[]);
     let msgs = vec![ChatMessage::user("请仅回复：连通正常")];
     let out = stream_llm_with_airlock(
@@ -34,6 +35,7 @@ pub async fn test_llm_connectivity(
         &mut airlock,
         kernel,
         &cancel,
+        &cancel_token,
         |_, _| {},
     )
     .await?;

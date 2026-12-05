@@ -14,12 +14,11 @@ use aurry_proto::{
 use aurry_storage::cn_format::matches_pinyin_text;
 use aurry_storage::{is_supported_tabular_path, quote_ident, sanitize_table_name};
 use parking_lot::Mutex;
-use rustpython::{InterpreterBuilder, InterpreterBuilderExt, vm};
+use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::airlock::AirlockSession;
-use crate::python_sandbox::SANDBOX_SAFE_STDLIB_SHIMS_PY;
 use crate::sql_guard::{
     classify_sql_ast, harden_secret_sql_for_airlock, propagate_secret_taint_to_columns_ext,
     rewrite_sql_tables_to_schema,
@@ -29,42 +28,13 @@ use crate::synthetic_shadow::{
     DEFAULT_SYNTH_ROW_COUNT, SYNTH_SHADOW_SCHEMA, ensure_synthetic_shadow_tables,
 };
 
-/// 由内嵌 RustPython 附带的 Ruff Python 3.13 解析器产出的实时语法诊断条目（零额外依赖，亚毫秒执行）
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PythonSyntaxDiagnostic {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub message: String,
-}
-
-/// 调用 RustPython 内置的 Ruff (`rustpython::vm::compiler::parser`) 对 Python 代码做实时 AST 语法诊断
-/// - 零 Python VM 启动开销，耗时 < 0.1ms，适合随编辑器每次按键实时驱动 GPUI 红波浪线
-pub fn check_python_syntax_with_ruff(source: &str) -> Vec<PythonSyntaxDiagnostic> {
-    use vm::compiler::parser;
-
-    if source.trim().is_empty() {
-        return Vec::new();
-    }
-    let parsed = parser::parse_unchecked(source, parser::Mode::Module.into());
-    parsed
-        .errors()
-        .iter()
-        .map(|err| {
-            let start = usize::from(err.location.start()).min(source.len());
-            let end = usize::from(err.location.end()).min(source.len()).max(start);
-            PythonSyntaxDiagnostic {
-                start_byte: start,
-                end_byte: end,
-                message: format!("Python 语法错误：{}", err.error),
-            }
-        })
-        .collect()
-}
+const JS_WORKBENCH_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const JS_WORKBENCH_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// 影子草稿分区名（严格模式或主动预演时隔离写入，绝不污染用户正式分区）
 pub const SHADOW_STAGE_SCHEMA: &str = "__aurry_stage";
 
-/// 单次 Python Workbench 桥接动作审计轨迹
+/// 单次 QuickJS Workbench 桥接动作审计轨迹
 #[derive(Debug, Clone)]
 pub struct BridgeActionRecord {
     pub op: String,
@@ -73,39 +43,42 @@ pub struct BridgeActionRecord {
     pub ok: bool,
 }
 
-/// Python Workbench 运行时策略与双域安全配置
+/// AI 专用 QuickJS Workbench 运行时策略与双域安全配置
 #[derive(Debug, Clone)]
-pub struct PythonWorkbenchConfig {
+pub struct JsWorkbenchConfig {
     pub posture: SecurityPosture,
     pub approval_mode: ToolApprovalMode,
     /// 本地 Ollama / 内网 vLLM / TrustedIntranet 下可放开上下文出口上限
     pub local_trusted_context: bool,
     pub timeout_secs: u64,
     pub max_bridge_calls: usize,
-    /// Airlock v3 合规档位（StrictAudit / ZeroKnowledgeShadow 下 Python VM 物理零明文）
+    /// Airlock v3 合规档位（StrictAudit / ZeroKnowledgeShadow 下 QuickJS VM 物理零明文）
     pub airlock_tier: AirlockComplianceTier,
     /// $k$-匿名聚合地板阈值（默认 5）
     pub k_floor: usize,
+    /// 未纳入 AI 可见范围的表清单（白名单/作用域诚实强制拦截）
+    pub excluded_tables: Vec<String>,
 }
 
-impl Default for PythonWorkbenchConfig {
+impl Default for JsWorkbenchConfig {
     fn default() -> Self {
         Self {
             posture: SecurityPosture::PublicAirlock,
             approval_mode: ToolApprovalMode::Standard,
             local_trusted_context: false,
-            // 0 = 不设人为超时与调用次数上限，完全由用户点击「停止」实时物理中断
+            // 0 = 不设人为超时与调用次数上限，完全由用户点击「制止」实时物理中断
             timeout_secs: 0,
             max_bridge_calls: 0,
             airlock_tier: AirlockComplianceTier::StrictAudit,
             k_floor: 5,
+            excluded_tables: Vec::new(),
         }
     }
 }
 
-/// Aurry Python Workbench 执行完整回执（供 Agent Harness、出口空气锁与 UI 过程面板共同消费）
+/// AI 专用 QuickJS Workbench 执行完整回执（供 Agent Harness、出口空气锁与 UI 过程面板共同消费）
 #[derive(Debug, Clone)]
-pub struct PythonWorkbenchOutput {
+pub struct JsWorkbenchOutput {
     pub stdout_log: String,
     pub stdout_truncated: bool,
     pub summary_markdown: Option<String>,
@@ -145,7 +118,7 @@ struct StreamingWriterSession {
 
 struct BridgeRuntimeState {
     kernel: KernelHandle,
-    cfg: PythonWorkbenchConfig,
+    cfg: JsWorkbenchConfig,
     airlock: Option<AirlockSession>,
     cancel: Option<Arc<AtomicBool>>,
     bridge_calls: usize,
@@ -169,7 +142,7 @@ struct BridgeRuntimeState {
 impl BridgeRuntimeState {
     fn new(
         kernel: KernelHandle,
-        cfg: PythonWorkbenchConfig,
+        cfg: JsWorkbenchConfig,
         airlock: Option<AirlockSession>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
@@ -439,19 +412,42 @@ impl BridgeRuntimeState {
         Ok(())
     }
 
+    fn is_table_excluded(&self, tref: &aurry_proto::TableRef) -> bool {
+        is_table_ref_excluded(tref, &self.cfg.excluded_tables)
+    }
+
+    fn ensure_table_in_scope(&self, tref: &aurry_proto::TableRef) -> Result<()> {
+        if self.is_table_excluded(tref) {
+            bail!(
+                "表「{}」当前未纳入 AI 可见范围。如需访问，请先在「AI 可见范围」中勾选该表，或在智能对话框中 @{} 引用。",
+                tref.name,
+                tref.name
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_sql_in_scope(&self, sql: &str) -> Result<()> {
+        if self.cfg.excluded_tables.is_empty() {
+            return Ok(());
+        }
+        let snap = self.kernel.latest_snapshot();
+        ensure_sql_respects_ai_scope(sql, &snap.folio_cards, &self.cfg.excluded_tables)
+    }
+
     fn handle_bridge_call(&mut self, op: &str, payload: &Value) -> Result<Value> {
         if self
             .cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            bail!("已按用户要求中止 Python 剧本");
+            bail!("已按用户要求制止 JS 剧本");
         }
         if op != "writer_append" {
             self.bridge_calls += 1;
             if self.cfg.max_bridge_calls > 0 && self.bridge_calls > self.cfg.max_bridge_calls {
                 bail!(
-                    "单次 Python 脚本桥接调用次数超过设定上限（{} 次）",
+                    "单次 JS 脚本桥接调用次数超过设定上限（{} 次）",
                     self.cfg.max_bridge_calls
                 );
             }
@@ -463,6 +459,7 @@ impl BridgeRuntimeState {
                 let items: Vec<Value> = snap
                     .folio_cards
                     .iter()
+                    .filter(|c| !self.is_table_excluded(&c.table_ref))
                     .map(|c| {
                         let cols: Vec<Value> = c
                             .preview_headers
@@ -513,6 +510,9 @@ impl BridgeRuntimeState {
                 let snap = self.kernel.call_blocking(|g| g.snapshot())??;
                 let mut matched = Vec::new();
                 for c in &snap.folio_cards {
+                    if self.is_table_excluded(&c.table_ref) {
+                        continue;
+                    }
                     let hay_hit = query.is_empty()
                         || matches_pinyin_text(&c.table_ref.name, query)
                         || matches_pinyin_text(&c.table_ref.schema, query)
@@ -552,6 +552,7 @@ impl BridgeRuntimeState {
                 let (tbl, cols) = self
                     .kernel
                     .call_blocking(move |g| g.list_table_columns_full(&table))??;
+                self.ensure_table_in_scope(&tbl)?;
                 let col_json: Vec<Value> = cols
                     .iter()
                     .map(|c| {
@@ -594,6 +595,7 @@ impl BridgeRuntimeState {
                 if query.is_empty() {
                     bail!("aurry.sql(query) 不能为空");
                 }
+                self.ensure_sql_in_scope(query)?;
 
                 let verdict = classify_sql_ast(query);
                 match verdict.risk {
@@ -605,7 +607,7 @@ impl BridgeRuntimeState {
                             false,
                         );
                         bail!(
-                            "L2 物理安全护栏已阻断 `{}`。Python 沙箱禁止静默原地修改或删表；如需更新/删除原表请调用 `aurry.propose_mutation(sql, reason)` 进入人工差异预演，或用 `aurry.save_sql_table(name, select_sql)` 新建派生表。",
+                            "L2 物理安全护栏已阻断 `{}`。QuickJS 沙箱禁止静默原地修改或删表；如需更新/删除原表请调用 `aurry.proposeMutation(sql, reason)` 进入人工差异预演，或用 `aurry.saveSqlTable(name, selectSql)` 新建派生表。",
                             verdict.summary_cn
                         );
                     }
@@ -776,6 +778,7 @@ impl BridgeRuntimeState {
                 if source.is_empty() {
                     bail!("source 不能为空");
                 }
+                self.ensure_sql_in_scope(source)?;
 
                 // Layer 5 绝密零知识仿真沙箱：read_table 同样重定向至 __aurry_synth 合成假表
                 if self.is_airlock_enforced()
@@ -937,6 +940,7 @@ impl BridgeRuntimeState {
                 if table.is_empty() {
                     bail!("aurry.dna(table) 必须提供表名");
                 }
+                self.ensure_sql_in_scope(table)?;
                 let sample_rows = payload
                     .get("max_sample_rows")
                     .and_then(|v| v.as_u64())
@@ -969,6 +973,8 @@ impl BridgeRuntimeState {
                 if lt.is_empty() || lc.is_empty() || rt.is_empty() || rc.is_empty() {
                     bail!("aurry.join_overlap 必须提供 left_table, left_col, right_table, right_col");
                 }
+                self.ensure_sql_in_scope(lt)?;
+                self.ensure_sql_in_scope(rt)?;
                 let fallback_salt = *uuid::Uuid::new_v4().as_bytes();
                 let salt = self
                     .airlock
@@ -1015,6 +1021,7 @@ impl BridgeRuntimeState {
                     _ => TemporalGranularity::Auto,
                 };
                 let tbl_owned = table.to_string();
+                self.ensure_sql_in_scope(&tbl_owned)?;
                 let col_owned = column.to_string();
                 let mut prof = self
                     .kernel
@@ -1238,6 +1245,7 @@ impl BridgeRuntimeState {
                 if verdict.risk != ToolRiskLevel::L0ReadOnly {
                     bail!("save_sql_table 的 select_sql 参数仅允许只读 SELECT / WITH 查询");
                 }
+                self.ensure_sql_in_scope(select_sql)?;
                 // 若 SQL 中包含合法会话代号（如 `WHERE "姓名" = '⟨人名_01⟩'`），在受信任本机物化前透明还原真值
                 let effective_sql = self.detokenize_for_local_user(select_sql);
 
@@ -1700,6 +1708,7 @@ impl BridgeRuntimeState {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let sql = normalize_sql_or_table(src, &self.kernel)?;
+                self.ensure_sql_in_scope(&sql)?;
                 let verdict = classify_sql_ast(&sql);
                 if verdict.risk != ToolRiskLevel::L0ReadOnly {
                     bail!("导出仅允许只读表名或 SELECT 查询");
@@ -1754,6 +1763,7 @@ impl BridgeRuntimeState {
                             .trim();
                         if !sname.is_empty() && !src.is_empty() {
                             let sql = normalize_sql_or_table(src, &self.kernel)?;
+                            self.ensure_sql_in_scope(&sql)?;
                             let verdict = classify_sql_ast(&sql);
                             if verdict.risk != ToolRiskLevel::L0ReadOnly {
                                 bail!("Sheet「{}」仅允许只读表名或 SELECT 查询", sname);
@@ -1828,6 +1838,7 @@ impl BridgeRuntimeState {
                     other => bail!("无效密级 `{}`，仅支持 public / sensitive / secret", other),
                 };
                 let tbl_owned = table.to_string();
+                self.ensure_sql_in_scope(&tbl_owned)?;
                 let col_owned = column.to_string();
                 let tbl = self.kernel.call_blocking(move |guard| {
                     let tbl = guard.resolve_table_ref(&tbl_owned)?;
@@ -2138,6 +2149,8 @@ impl BridgeRuntimeState {
                 let r = g.list_table_columns_full(&right_owned)?;
                 Ok::<_, anyhow::Error>((l, r))
             })??;
+        self.ensure_table_in_scope(&left_ref)?;
+        self.ensure_table_in_scope(&right_ref)?;
 
         let left_names: HashSet<&str> = left_cols.iter().map(|c| c.name.as_str()).collect();
         let right_names: HashSet<&str> = right_cols.iter().map(|c| c.name.as_str()).collect();
@@ -2338,43 +2351,267 @@ impl BridgeRuntimeState {
     }
 }
 
-/// 在纯 Rust 隔离沙箱中运行 Aurry Python Workbench 脚本（原生能力桥 + 污点追踪 + 双域出口熔断）
-pub fn run_workbench_script(
-    script: &str,
-    kernel: KernelHandle,
-    cfg: PythonWorkbenchConfig,
-) -> Result<PythonWorkbenchOutput> {
-    run_workbench_script_cancellable(script, kernel, cfg, None)
+/// 判断某张表是否已被排除出 AI 可见范围
+pub fn is_table_ref_excluded(tref: &aurry_proto::TableRef, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let qual = tref.qualified_sql();
+    let plain = format!("{}.{}", tref.schema, tref.name);
+    excluded
+        .iter()
+        .any(|ex| ex == &qual || ex == &plain || ex == &tref.name)
 }
 
-/// 可协同取消版本的 Python Workbench 执行器（兼容直接调用，公网模式下自动创建临时空气锁实例）
-pub fn run_workbench_script_cancellable(
+/// 诚实执行「AI 可见范围」：若 SQL 或表名引用了未纳入 AI 视野的数据表，硬性拦截并给出直白指引
+pub fn ensure_sql_respects_ai_scope(
+    sql_or_table: &str,
+    cards: &[aurry_proto::FolioTableCard],
+    excluded_tables: &[String],
+) -> Result<()> {
+    if excluded_tables.is_empty() {
+        return Ok(());
+    }
+    let trimmed = sql_or_table.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    // 1. 直接按表名/限定名匹配
+    let unquoted = trimmed.trim_matches('"');
+    for card in cards {
+        if !is_table_ref_excluded(&card.table_ref, excluded_tables) {
+            continue;
+        }
+        let plain = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
+        if unquoted == card.table_ref.name
+            || unquoted == plain
+            || trimmed == card.table_ref.qualified_sql()
+        {
+            bail!(
+                "表「{}」当前未纳入 AI 可见范围。如需访问，请先在「AI 可见范围」中勾选该表，或在智能对话框中 @{} 引用。",
+                card.table_ref.name,
+                card.table_ref.name
+            );
+        }
+    }
+
+    // 2. 通过 SQL AST + 词法回退提取所有引用的表标识符并逐一核验（兼容 DuckDB 扩展语法如 SUMMARIZE / PIVOT / DESCRIBE）
+    let mut referenced: Vec<String> = Vec::new();
+    let dialect = sqlparser::dialect::DuckDbDialect {};
+    if let Ok(stmts) = sqlparser::parser::Parser::parse_sql(&dialect, trimmed) {
+        fn push_obj_name(name: &sqlparser::ast::ObjectName, out: &mut Vec<String>) {
+            let parts: Vec<String> = name
+                .0
+                .iter()
+                .map(|id| id.to_string().trim_matches('"').to_string())
+                .collect();
+            if let Some(last) = parts.last() {
+                out.push(last.clone());
+            }
+            if parts.len() >= 2 {
+                out.push(format!(
+                    "{}.{}",
+                    parts[parts.len() - 2],
+                    parts[parts.len() - 1]
+                ));
+            }
+        }
+        fn collect_expr(expr: &sqlparser::ast::Expr, out: &mut Vec<String>) {
+            use sqlparser::ast::Expr;
+            match expr {
+                Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => collect_query(q, out),
+                Expr::In { expr, target, .. } => {
+                    collect_expr(expr, out);
+                    match target {
+                        sqlparser::ast::InTarget::Subquery(q) => collect_query(q, out),
+                        sqlparser::ast::InTarget::Table { name, .. } => push_obj_name(name, out),
+                        sqlparser::ast::InTarget::List(list) => {
+                            for e in list {
+                                collect_expr(e, out);
+                            }
+                        }
+                        sqlparser::ast::InTarget::Unnest(e) => collect_expr(e, out),
+                    }
+                }
+                Expr::BinaryOp { left, right, .. } => {
+                    collect_expr(left, out);
+                    collect_expr(right, out);
+                }
+                Expr::UnaryOp { expr, .. }
+                | Expr::Nested(expr)
+                | Expr::IsNull(expr)
+                | Expr::IsNotNull(expr)
+                | Expr::Cast { expr, .. } => collect_expr(expr, out),
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    collect_expr(expr, out);
+                    collect_expr(low, out);
+                    collect_expr(high, out);
+                }
+                Expr::Case {
+                    operand,
+                    conditions,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        collect_expr(op, out);
+                    }
+                    for cw in conditions {
+                        collect_expr(&cw.condition, out);
+                        collect_expr(&cw.result, out);
+                    }
+                    if let Some(el) = else_result {
+                        collect_expr(el, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_table_factor(tf: &sqlparser::ast::TableFactor, out: &mut Vec<String>) {
+            use sqlparser::ast::TableFactor;
+            match tf {
+                TableFactor::Table { name, .. } => push_obj_name(name, out),
+                TableFactor::Derived { subquery, .. } => collect_query(subquery, out),
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => {
+                    collect_table_factor(&table_with_joins.relation, out);
+                    for j in &table_with_joins.joins {
+                        collect_table_factor(&j.relation, out);
+                    }
+                }
+                TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+                    collect_table_factor(table, out);
+                }
+                _ => {}
+            }
+        }
+        fn collect_set_expr(body: &sqlparser::ast::SetExpr, out: &mut Vec<String>) {
+            use sqlparser::ast::SetExpr;
+            match body {
+                SetExpr::Select(sel) => {
+                    for twj in &sel.from {
+                        collect_table_factor(&twj.relation, out);
+                        for j in &twj.joins {
+                            collect_table_factor(&j.relation, out);
+                        }
+                    }
+                    if let Some(w) = &sel.selection {
+                        collect_expr(w, out);
+                    }
+                    if let Some(h) = &sel.having {
+                        collect_expr(h, out);
+                    }
+                    for item in &sel.projection {
+                        match item {
+                            sqlparser::ast::SelectItem::UnnamedExpr(e)
+                            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                                collect_expr(e, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SetExpr::Query(q) => collect_query(q, out),
+                SetExpr::SetOperation { left, right, .. } => {
+                    collect_set_expr(left, out);
+                    collect_set_expr(right, out);
+                }
+                _ => {}
+            }
+        }
+        fn collect_query(q: &sqlparser::ast::Query, out: &mut Vec<String>) {
+            if let Some(with) = &q.with {
+                for cte in &with.cte_tables {
+                    collect_query(&cte.query, out);
+                }
+            }
+            collect_set_expr(&q.body, out);
+        }
+        for stmt in &stmts {
+            match stmt {
+                sqlparser::ast::Statement::Query(q) => collect_query(q, &mut referenced),
+                sqlparser::ast::Statement::CreateTable(ct) => {
+                    if let Some(q) = &ct.query {
+                        collect_query(q, &mut referenced);
+                    }
+                }
+                sqlparser::ast::Statement::CreateView(cv) => collect_query(&cv.query, &mut referenced),
+                sqlparser::ast::Statement::Explain { statement, .. } => {
+                    if let sqlparser::ast::Statement::Query(q) = statement.as_ref() {
+                        collect_query(q, &mut referenced);
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Ok(tokens) = sqlparser::tokenizer::Tokenizer::new(&dialect, trimmed).tokenize() {
+        // DuckDB 特有语法（如 SUMMARIZE tbl / FROM tbl SELECT ... / DESCRIBE tbl）词法兜底
+        for tok in tokens {
+            if let sqlparser::tokenizer::Token::Word(w) = tok {
+                referenced.push(w.value.trim_matches('"').to_string());
+            }
+        }
+    }
+
+    for card in cards {
+        if !is_table_ref_excluded(&card.table_ref, excluded_tables) {
+            continue;
+        }
+        let plain = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
+        if referenced
+            .iter()
+            .any(|r| r == &card.table_ref.name || r == &plain)
+        {
+            bail!(
+                "SQL 引用了未纳入 AI 可见范围的表「{}」。请先在「AI 可见范围」中勾选该表，或在智能对话框中 @{} 引用。",
+                card.table_ref.name,
+                card.table_ref.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 在 AI 专用 QuickJS (ES2023) 隔离沙箱中运行 Aurry Workbench 脚本（原生能力桥 + 污点追踪 + 双域出口熔断）
+pub fn run_js_workbench_script(
     script: &str,
     kernel: KernelHandle,
-    cfg: PythonWorkbenchConfig,
+    cfg: JsWorkbenchConfig,
+) -> Result<JsWorkbenchOutput> {
+    run_js_workbench_script_cancellable(script, kernel, cfg, None)
+}
+
+/// 可协同取消版本的 QuickJS Workbench 执行器（公网模式下自动创建临时空气锁实例）
+pub fn run_js_workbench_script_cancellable(
+    script: &str,
+    kernel: KernelHandle,
+    cfg: JsWorkbenchConfig,
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<PythonWorkbenchOutput> {
+) -> Result<JsWorkbenchOutput> {
     let mut temp_airlock = AirlockSession::new(cfg.posture, &[], &[]);
-    run_workbench_script_with_airlock(script, kernel, cfg, Some(&mut temp_airlock), cancel)
+    run_js_workbench_script_with_airlock(script, kernel, cfg, Some(&mut temp_airlock), cancel)
 }
 
-/// 绑定会话级 `AirlockSession` 的企业双域盲算 Python Workbench 执行器：
+/// 绑定会话级 `AirlockSession` 的企业双域盲算 QuickJS Workbench 执行器（AI 专用）：
 /// - 共享同一会话 AES-FF1 密钥、实体代号字典与数值盲化因子 $\alpha$；
-/// - 无论脚本成功、报错、超时还是取消，均通过 RAII 守卫无损归还 `AirlockSession` 给调用方；
-/// - 无论是用户主动停止还是执行超时，都会立刻物理中断 DuckDB 读写双通道（`interrupt_write` + `interrupt_agent`）。
-pub fn run_workbench_script_with_airlock(
+/// - 128MB 内存上限 + 2MB 栈上限 + QuickJS 原生字节码 `set_interrupt_handler`，点击「制止」<1ms 物理中断；
+/// - 无论是用户主动制止还是执行超时，都会立刻物理中断 DuckDB 读写双通道（`interrupt_write` + `interrupt_agent`）。
+pub fn run_js_workbench_script_with_airlock(
     script: &str,
     kernel: KernelHandle,
-    cfg: PythonWorkbenchConfig,
+    cfg: JsWorkbenchConfig,
     mut airlock: Option<&mut AirlockSession>,
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<PythonWorkbenchOutput> {
+) -> Result<JsWorkbenchOutput> {
     if script.trim().is_empty() {
-        bail!("Python 剧本代码不能为空");
+        bail!("JS 剧本代码不能为空");
     }
 
     let script_owned = script.to_string();
-    // timeout_secs == 0 表示不设人为超时，由用户随时点击「停止」实时中断
     let deadline: Option<Duration> = if cfg.timeout_secs == 0 {
         None
     } else {
@@ -2384,6 +2621,7 @@ pub fn run_workbench_script_with_airlock(
     let local_trusted = cfg.local_trusted_context;
     let posture = cfg.posture;
     let started = Instant::now();
+    let effective_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
     let moved_airlock = airlock.as_deref_mut().map(|a| {
         std::mem::replace(a, AirlockSession::new(SecurityPosture::OfflineAirgap, &[], &[]))
@@ -2394,7 +2632,7 @@ pub fn run_workbench_script_with_airlock(
         kernel,
         cfg,
         moved_airlock,
-        cancel.clone(),
+        Some(effective_cancel.clone()),
     )));
     // RAII 归还守卫：确保即使早退/报错/超时，会话空气锁密钥与代号字典也完整归还
     struct AirlockRestoreGuard<'a> {
@@ -2416,44 +2654,49 @@ pub fn run_workbench_script_with_airlock(
     };
 
     let state_worker = state.clone();
+    let cancel_worker = effective_cancel.clone();
+    let deadline_instant = deadline.map(|d| started + d);
     let (tx, rx) = mpsc::channel::<Result<RawWorkbenchPayload>>();
 
     std::thread::Builder::new()
-        .name("aurry-py-workbench".into())
+        .name("aurry-js-workbench".into())
         .spawn(move || {
-            let res = execute_workbench_vm(&script_owned, state_worker);
+            let res = execute_js_workbench_vm(
+                &script_owned,
+                state_worker,
+                cancel_worker,
+                deadline_instant,
+            );
             let _ = tx.send(res);
         })
-        .map_err(|e| anyhow!("无法启动 Python Workbench 沙箱线程：{}", e))?;
+        .map_err(|e| anyhow!("无法启动 QuickJS Workbench 沙箱线程：{}", e))?;
 
     let raw = loop {
-        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if effective_cancel.load(Ordering::Relaxed) {
             kernel_for_interrupt.interrupt_write();
             kernel_for_interrupt.interrupt_agent();
-            bail!("已按用户要求中止 Python 剧本（底层 DuckDB 算子已同步中断）");
+            bail!("已按用户要求制止 JS 剧本（QuickJS 虚拟机与底层 DuckDB 算子已同步中断）");
         }
         let slice = if let Some(limit) = deadline {
             let elapsed = started.elapsed();
             if elapsed >= limit {
-                if let Some(ref c) = cancel {
-                    c.store(true, Ordering::Relaxed);
-                }
+                effective_cancel.store(true, Ordering::Relaxed);
                 kernel_for_interrupt.interrupt_write();
                 kernel_for_interrupt.interrupt_agent();
                 bail!(
-                    "Python Workbench 脚本执行超时（>{} 秒），已安全中止并物理中断底层 DuckDB 计算",
+                    "QuickJS Workbench 脚本执行超时（>{} 秒），已安全中断并终止底层 DuckDB 计算",
                     timeout_secs
                 );
             }
-            (limit - elapsed).min(Duration::from_millis(120))
+            (limit - elapsed).min(Duration::from_millis(80))
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(80)
         };
         match rx.recv_timeout(slice) {
             Ok(res) => break res?,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                bail!("Python Workbench 沙箱异常终止");
+                bail!("QuickJS Workbench 沙箱异常终止");
             }
         }
     };
@@ -2461,7 +2704,7 @@ pub fn run_workbench_script_with_airlock(
     if !raw.ok {
         let mut msg = raw
             .error
-            .unwrap_or_else(|| "Python Workbench 脚本执行失败".to_string());
+            .unwrap_or_else(|| "QuickJS Workbench 脚本执行失败".to_string());
         if !raw.stdout.trim().is_empty() {
             let tail: String = raw.stdout.trim().chars().take(600).collect();
             msg.push_str(&format!("\n【前置输出】{}", tail));
@@ -2481,7 +2724,7 @@ pub fn run_workbench_script_with_airlock(
         !tainted.is_empty(),
     );
 
-    Ok(PythonWorkbenchOutput {
+    Ok(JsWorkbenchOutput {
         stdout_log,
         stdout_truncated,
         summary_markdown: raw.summary_markdown.filter(|s| !s.trim().is_empty()),
@@ -2500,34 +2743,39 @@ pub fn run_workbench_script_with_airlock(
     })
 }
 
-fn execute_workbench_vm(
+fn execute_js_workbench_vm(
     user_script: &str,
     state: Arc<Mutex<BridgeRuntimeState>>,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 ) -> Result<RawWorkbenchPayload> {
-    let interp = InterpreterBuilder::new().init_stdlib().build();
+    let rt = Runtime::new().map_err(|e| anyhow!("初始化 QuickJS 运行时失败：{}", e))?;
+    rt.set_memory_limit(JS_WORKBENCH_MEMORY_LIMIT_BYTES);
+    rt.set_max_stack_size(JS_WORKBENCH_STACK_LIMIT_BYTES);
 
-    let raw_json_result: Result<String> = interp.enter(|vm| {
-        let scope = vm.new_scope_with_builtins();
-        let entropy_seed = {
-            let u = uuid::Uuid::new_v4().as_u128();
-            ((u >> 64) as u64) ^ (u as u64)
-        };
-        scope
-            .globals
-            .set_item("__aurry_user_code__", vm.ctx.new_str(user_script).into(), vm)
-            .map_err(|e| format_py_err(vm, e))?;
-        scope
-            .globals
-            .set_item(
-                "__aurry_entropy_seed__",
-                vm.ctx.new_int(entropy_seed).into(),
-                vm,
-            )
-            .map_err(|e| format_py_err(vm, e))?;
+    let cancel_cb = cancel.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if cancel_cb.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return true;
+        }
+        false
+    })));
+
+    let ctx = Context::full(&rt).map_err(|e| anyhow!("初始化 QuickJS 上下文失败：{}", e))?;
+    let raw_json_result: Result<String> = ctx.with(|ctx| {
+        let globals = ctx.globals();
+        globals
+            .set("__aurry_user_code__", user_script)
+            .map_err(|e| anyhow!("注入 JS 剧本代码失败：{}", e))?;
 
         let bridge_state = state.clone();
-        let bridge_fn = vm.new_function(
-            "__aurry_bridge_call__",
+        let bridge_fn = Function::new(
+            ctx.clone(),
             move |op: String, payload_json: String| -> String {
                 let payload: Value =
                     serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
@@ -2537,35 +2785,35 @@ fn execute_workbench_vm(
                     Err(e) => json!({ "ok": false, "error": format!("{}", e) }).to_string(),
                 }
             },
-        );
-        scope
-            .globals
-            .set_item("__aurry_bridge_call__", bridge_fn.into(), vm)
-            .map_err(|e| format_py_err(vm, e))?;
+        )
+        .map_err(|e| anyhow!("注册 QuickJS 桥接函数失败：{}", e))?;
+        globals
+            .set("__aurry_bridge_call__", bridge_fn)
+            .map_err(|e| anyhow!("挂载 QuickJS 桥接函数失败：{}", e))?;
 
-        let full_harness = format!("{}\n{}", SANDBOX_SAFE_STDLIB_SHIMS_PY, WORKBENCH_HARNESS_PY);
-        let code_obj = vm
-            .compile(
-                &full_harness,
-                vm::compiler::Mode::Exec,
-                "<aurry_workbench_harness>".to_owned(),
-            )
-            .map_err(|e| anyhow!("Workbench 沙箱引导脚本编译失败：{:?}", e))?;
+        let uuid_fn = Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())
+            .map_err(|e| anyhow!("注册 QuickJS uuid 函数失败：{}", e))?;
+        globals
+            .set("__aurry_uuid_v4__", uuid_fn)
+            .map_err(|e| anyhow!("挂载 QuickJS uuid 函数失败：{}", e))?;
 
-        vm.run_code_obj(code_obj, scope.clone())
-            .map_err(|e| format_py_err(vm, e))?;
-
-        let out_obj = scope
-            .globals
-            .get_item("__aurry_output_json__", vm)
-            .map_err(|e| format_py_err(vm, e))?;
-        let out_str: String = out_obj.try_into_value(vm).map_err(|e| format_py_err(vm, e))?;
-        Ok(out_str)
+        match ctx.eval::<String, _>(WORKBENCH_HARNESS_JS).catch(&ctx) {
+            Ok(s) => Ok(s),
+            Err(caught) => {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("已按用户要求制止 JS 剧本");
+                }
+                Err(anyhow!("QuickJS Workbench 异常：{}", caught))
+            }
+        }
     });
+    rt.set_interrupt_handler(None);
+    drop(ctx);
+    drop(rt);
 
     let raw = raw_json_result?;
-    let parsed: RawWorkbenchPayload =
-        serde_json::from_str(&raw).map_err(|e| anyhow!("解析 Workbench 沙箱输出失败：{}", e))?;
+    let parsed: RawWorkbenchPayload = serde_json::from_str(&raw)
+        .map_err(|e| anyhow!("解析 QuickJS Workbench 沙箱输出失败：{}", e))?;
     Ok(parsed)
 }
 
@@ -2679,455 +2927,456 @@ fn page_to_bridge_json(page: &aurry_proto::SheetPage, limit: u64) -> Value {
     })
 }
 
-fn format_py_err(vm: &vm::VirtualMachine, exc: vm::builtins::PyBaseExceptionRef) -> anyhow::Error {
-    let mut msg = String::new();
-    let _ = vm.write_exception(&mut msg, &exc);
-    anyhow!("Python Workbench 异常：{}", msg.trim())
-}
+const WORKBENCH_HARNESS_JS: &str = r#"
+(() => {
+  const _logs = [];
+  const _fmtVal = (v) => {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "string") return v;
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+    try { return JSON.stringify(v); } catch (_) { return String(v); }
+  };
+  const _print = (...args) => { _logs.push(args.map(_fmtVal).join(" ")); };
+  globalThis.print = _print;
+  globalThis.console = { log: _print, info: _print, warn: _print, error: _print };
+  globalThis.summary_markdown = null;
 
-const WORKBENCH_HARNESS_PY: &str = r#"
-import io
-import json
+  const _rawBridge = __aurry_bridge_call__;
+  const _rawUuid = __aurry_uuid_v4__;
+  const _userCode = __aurry_user_code__;
+  delete globalThis.__aurry_bridge_call__;
+  delete globalThis.__aurry_uuid_v4__;
+  delete globalThis.__aurry_user_code__;
 
-_ALLOWED_MODULES = {
-    "re", "json", "csv", "math", "cmath", "decimal", "datetime", "time", "calendar",
-    "collections", "itertools", "functools", "operator", "string", "textwrap",
-    "unicodedata", "statistics", "fractions", "bisect", "heapq", "copy", "io",
-    "typing", "enum", "dataclasses", "numbers", "difflib", "hashlib", "hmac", "base64",
-    "urllib", "urllib.parse",
-    "random", "uuid", "secrets", "struct", "array", "binascii", "zlib", "gzip",
-    "pprint", "shlex", "fnmatch", "abc", "contextlib", "types", "weakref", "copyreg",
-    "html", "html.parser", "xml", "xml.etree", "xml.etree.ElementTree",
-    "email", "email.utils", "ipaddress", "colorsys", "graphlib", "keyword",
-}
+  const _callBridge = (op, payload) => {
+    const raw = _rawBridge(op, JSON.stringify(payload || {}));
+    const resp = JSON.parse(raw);
+    if (!resp.ok) {
+      throw new Error(resp.error || `桥接调用 ${op} 失败`);
+    }
+    return resp.data || {};
+  };
 
-# 预先在沙箱锁定前加载依赖底层熵源（如 os.urandom）的纯数据安全模块：
-# 用户代码 `import random / uuid / secrets / statistics / gzip / ipaddress` 可 100% 正常使用，
-# 但直接 `import os / sys / subprocess / socket` 或调用 `open()` 仍会被铁闸彻底阻断！
-_PRELOADED_SAFE = _install_safe_entropy_modules(__aurry_entropy_seed__)
-for _mod_name in (
-    "statistics", "datetime", "decimal",
-    "hashlib", "hmac", "base64", "zlib", "ipaddress",
-    "collections", "itertools", "functools", "re", "csv", "math", "cmath",
-    "struct", "array", "binascii", "string", "textwrap", "unicodedata",
-    "difflib", "pprint", "shlex", "fnmatch", "html", "colorsys", "graphlib",
-):
-    try:
-        _PRELOADED_SAFE[_mod_name] = __import__(_mod_name, None, None, (), 0)
-    except Exception:
-        pass
-
-_orig_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
-
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = name.split(".")[0]
-    if name not in _ALLOWED_MODULES and root not in _ALLOWED_MODULES:
-        raise ImportError(f"安全沙箱已禁止导入外部/系统模块: {name}")
-    if name in _PRELOADED_SAFE and not fromlist and level == 0:
-        return _PRELOADED_SAFE[name]
-    return _orig_import(name, globals, locals, fromlist, level)
-
-_raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
-_safe_builtins = {
-    k: v for k, v in _raw_builtins.items()
-    if k not in ("open", "exec", "eval", "compile", "input", "breakpoint", "__import__")
-}
-_safe_builtins["__import__"] = _safe_import
-
-_stdout_buf = io.StringIO()
-def _safe_print(*args, sep=" ", end="\n", **kwargs):
-    _stdout_buf.write(sep.join(str(a) for a in args) + end)
-_safe_builtins["print"] = _safe_print
-
-_native_bridge = __aurry_bridge_call__
-
-def _call_bridge(op, payload=None):
-    raw = _native_bridge(op, json.dumps(payload or {}, ensure_ascii=False))
-    resp = json.loads(raw)
-    if not resp.get("ok"):
-        raise RuntimeError(resp.get("error") or f"桥接调用 {op} 失败")
-    return resp.get("data", {})
-
-class QueryResult:
-    def __init__(self, payload):
-        self.headers = list(payload.get("headers", []))
-        self.rows = [list(r) for r in payload.get("rows", [])]
-        self.total_rows = int(payload.get("total_rows", len(self.rows)))
-        self.truncated = bool(payload.get("truncated", False))
-        self.elapsed_ms = int(payload.get("elapsed_ms", 0))
-        self.columns = list(payload.get("columns", []))
-        self.has_secret = bool(payload.get("has_secret", False))
-
-    def __len__(self):
-        return len(self.rows)
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def to_dicts(self):
-        return [dict(zip(self.headers, r)) for r in self.rows]
-
-    def col(self, name):
-        idx = self.headers.index(name)
-        return [r[idx] if idx < len(r) else "" for r in self.rows]
-
-    def nums(self, name):
-        out = []
-        for v in self.col(name):
-            s = str(v).strip().replace(",", "").replace("¥", "").replace("$", "").replace("元", "").replace("%", "")
-            if not s or s == "—":
-                continue
-            try:
-                out.append(float(s))
-            except Exception:
-                pass
-        return out
-
-    def scalar(self, default=None):
-        if self.rows and self.rows[0]:
-            return self.rows[0][0]
-        return default
-
-    def head(self, n=5):
-        return self.rows[:n]
-
-    def summary(self, max_rows=8):
-        if not self.headers:
-            return "(空结果集)"
-        lines = [" | ".join(self.headers), " | ".join(["---"] * len(self.headers))]
-        for r in self.rows[:max_rows]:
-            lines.append(" | ".join(str(c)[:36] for c in r))
-        if self.total_rows > max_rows:
-            lines.append(f"... 共 {self.total_rows} 行")
-        return "\n".join(lines)
-
-def _normalize_tabular_input(headers_or_dicts, rows=None):
-    if rows is None and isinstance(headers_or_dicts, (list, tuple)) and len(headers_or_dicts) > 0 and isinstance(headers_or_dicts[0], dict):
-        seen = []
-        for item in headers_or_dicts:
-            if isinstance(item, dict):
-                for k in item.keys():
-                    ks = str(k)
-                    if ks not in seen:
-                        seen.append(ks)
-        norm_rows = [["" if item.get(h) is None else str(item.get(h)) for h in seen] for item in headers_or_dicts if isinstance(item, dict)]
-        return seen, norm_rows
-    headers = [str(h) for h in (headers_or_dicts or [])]
-    norm_rows = []
-    for r in (rows or []):
-        if isinstance(r, dict):
-            norm_rows.append(["" if r.get(h) is None else str(r.get(h)) for h in headers])
-        elif isinstance(r, (list, tuple)):
-            norm_rows.append(["" if c is None else str(c) for c in r])
-        else:
-            norm_rows.append(["" if r is None else str(r)])
-    return headers, norm_rows
-
-class TableWriter:
-    """高速流式写表器：分批直通 DuckDB 原生 Appender，支持 with 上下文自动刷盘收尾"""
-    def __init__(self, name, columns, schema="main", note=None, show=True, batch_size=5000):
-        norm_cols = []
-        col_names = []
-        for c in (columns or []):
-            if isinstance(c, (list, tuple)) and len(c) >= 2:
-                norm_cols.append([str(c[0]), str(c[1])])
-                col_names.append(str(c[0]))
-            elif isinstance(c, dict):
-                nm = str(c.get("name", ""))
-                tp = str(c.get("type", "VARCHAR"))
-                norm_cols.append([nm, tp])
-                col_names.append(nm)
-            else:
-                norm_cols.append([str(c), "VARCHAR"])
-                col_names.append(str(c))
-        meta = _call_bridge("writer_open", {
-            "name": str(name),
-            "columns": norm_cols,
-            "schema": str(schema or "main"),
-            "note": note,
-            "show": bool(show),
-        })
-        self.writer_id = meta["writer_id"]
-        self.schema = meta["schema"]
-        self.name = meta["name"]
-        self.qualified = meta["qualified"]
-        self.columns = col_names
-        self.batch_size = max(100, min(int(batch_size or 5000), 50000))
-        self._buf = []
-        self._closed = False
-        self.row_count = 0
-
-    def _norm_row(self, row):
-        if isinstance(row, dict):
-            return [None if row.get(c) is None else row.get(c) for c in self.columns]
-        if isinstance(row, (list, tuple)):
-            return [None if v is None else v for v in row]
-        return [row]
-
-    def write_row(self, row):
-        if self._closed:
-            raise RuntimeError("TableWriter 已关闭")
-        self._buf.append(self._norm_row(row))
-        if len(self._buf) >= self.batch_size:
-            self.flush()
-
-    def write_rows(self, rows):
-        if self._closed:
-            raise RuntimeError("TableWriter 已关闭")
-        for r in rows:
-            self._buf.append(self._norm_row(r))
-            if len(self._buf) >= self.batch_size:
-                self.flush()
-
-    def flush(self):
-        if not self._buf:
-            return 0
-        res = _call_bridge("writer_append", {
-            "writer_id": self.writer_id,
-            "rows": self._buf,
-        })
-        self._buf = []
-        self.row_count = int(res.get("total_rows", self.row_count))
-        return int(res.get("written", 0))
-
-    def finish(self):
-        if self._closed:
-            return {"schema": self.schema, "name": self.name, "qualified": self.qualified, "row_count": self.row_count}
-        self.flush()
-        self._closed = True
-        res = _call_bridge("writer_close", {"writer_id": self.writer_id})
-        self.row_count = int(res.get("row_count", self.row_count))
-        return res
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.finish()
-        return False
-
-class AurryWorkbench:
-    def capabilities(self):
-        return {
-            "python_modules": sorted(_ALLOWED_MODULES),
-            "forbidden": ["os", "sys", "subprocess", "socket", "open (物理断网零逃逸)"],
-            "duckdb_sql": [
-                "aurry.sql(query, limit=5000) -> QueryResult（DuckDB SQL 查询，L0 只读走并发通道）",
-                "aurry.save_sql_table(name, select_sql, schema='main', note=None, show=True) -> 亚秒级 DuckDB 向量化建表/造数（推荐百万行大表用 range(N)）",
-                "aurry.stage_table(name, headers_or_sql, rows=None) -> 写入影子草稿分区 __aurry_stage",
-            ],
-            "streaming_writer": [
-                "with aurry.writer(name, columns, schema='main', batch_size=5000) as w: w.write_row(r) / w.write_rows(batch) -> 直通 DuckDB Appender 高速流式写表（columns 支持 ['col'] 或 [('id','BIGINT'),('amt','DOUBLE'),('dt','DATE')]）",
-                "aurry.save_table(name, headers_or_dicts, rows=None, schema='main', show=True) -> 中小表一键落表",
-            ],
-            "inspect_and_analysis": [
-                "aurry.tables() / aurry.search_tables(query) / aurry.schema(table) / aurry.read_table(source, limit=20000)",
-                "aurry.dna(table, max_sample_rows=2000) -> 零真值结构基因（模式骨架/脏格式/k-匿名分位，0明文泄露）",
-                "aurry.join_overlap(left_table, left_col, right_table, right_col) -> 加盐盲化哈希跨表关联重合度诊断",
-                "aurry.profile(table, column, granularity='auto') / aurry.diff_tables(left, right, keys, compare_cols=None)",
-                "aurry.chart(title, x_label, y_label, points, kind='bar'|'line') / aurry.view(table=..., sql=..., filter_col=..., sort_col=...)",
-            ],
-            "import_export_and_governance": [
-                "aurry.export(sql_or_table, file_name, format='xlsx'|'csv'|'parquet'|'json', mask_secret=False) -> 导出至桌面",
-                "aurry.export_workbook(sheets, file_name, mask_secret=False) -> 多 Sheet 工作簿导出至桌面",
-                "aurry.import_files(paths) / aurry.staged_imports() / aurry.configure_import(...) / aurry.commit_import()",
-                "aurry.mark_sensitivity(table, column, level) / aurry.propose_mutation(sql, reason) / aurry.memories() / aurry.telemetry()",
-            ],
+  class QueryResult {
+    constructor(payload) {
+      const p = payload || {};
+      this.headers = Array.isArray(p.headers) ? p.headers.slice() : [];
+      this.rows = Array.isArray(p.rows) ? p.rows.map(r => Array.isArray(r) ? r.slice() : [r]) : [];
+      this.total_rows = Number(p.total_rows ?? this.rows.length);
+      this.totalRows = this.total_rows;
+      this.truncated = Boolean(p.truncated);
+      this.elapsed_ms = Number(p.elapsed_ms ?? 0);
+      this.elapsedMs = this.elapsed_ms;
+      this.columns = Array.isArray(p.columns) ? p.columns.slice() : [];
+      this.has_secret = Boolean(p.has_secret);
+      this.hasSecret = this.has_secret;
+    }
+    get length() { return this.rows.length; }
+    [Symbol.iterator]() { return this.rows[Symbol.iterator](); }
+    toObjects() {
+      return this.rows.map(r => {
+        const obj = {};
+        for (let i = 0; i < this.headers.length; i++) {
+          obj[this.headers[i]] = i < r.length ? r[i] : "";
         }
+        return obj;
+      });
+    }
+    to_dicts() { return this.toObjects(); }
+    col(name) {
+      const idx = this.headers.indexOf(name);
+      if (idx < 0) throw new Error(`结果集中不存在列「${name}」`);
+      return this.rows.map(r => (idx < r.length ? r[idx] : ""));
+    }
+    nums(name) {
+      const out = [];
+      for (const v of this.col(name)) {
+        const s = String(v ?? "").trim().replace(/[¥$,元%\s]/g, "");
+        if (!s || s === "—") continue;
+        const n = Number(s);
+        if (Number.isFinite(n)) out.push(n);
+      }
+      return out;
+    }
+    scalar(defaultVal = null) {
+      return (this.rows.length > 0 && this.rows[0].length > 0) ? this.rows[0][0] : defaultVal;
+    }
+    head(n = 5) { return this.rows.slice(0, n); }
+    summary(maxRows = 8) {
+      if (!this.headers.length) return "(空结果集)";
+      const lines = [
+        this.headers.join(" | "),
+        this.headers.map(() => "---").join(" | "),
+      ];
+      for (const r of this.rows.slice(0, maxRows)) {
+        lines.push(r.map(c => String(c ?? "").slice(0, 36)).join(" | "));
+      }
+      if (this.total_rows > maxRows) {
+        lines.push(`... 共 ${this.total_rows} 行`);
+      }
+      return lines.join("\n");
+    }
+  }
 
-    def help(self):
-        cap = self.capabilities()
-        lines = [
-            "=== Aurry Python Workbench 能力自省 ===",
-            "可用标准库: " + ", ".join(cap["python_modules"]),
-            "安全禁区: " + ", ".join(cap["forbidden"]),
-            "[DuckDB SQL 直通]",
-            *("  - " + x for x in cap["duckdb_sql"]),
-            "[高速流式写表 / 造数]",
-            *("  - " + x for x in cap["streaming_writer"]),
-            "[查表 / 统计 / 对账 / 图表]",
-            *("  - " + x for x in cap["inspect_and_analysis"]),
-            "[导入 / 桌面导出 / 治理]",
-            *("  - " + x for x in cap["import_export_and_governance"]),
-        ]
-        return "\n".join(lines)
+  const _normalizeTabular = (headersOrObjs, rows) => {
+    if ((rows === null || rows === undefined) && Array.isArray(headersOrObjs) && headersOrObjs.length > 0 && headersOrObjs[0] && typeof headersOrObjs[0] === "object" && !Array.isArray(headersOrObjs[0])) {
+      const seen = [];
+      for (const item of headersOrObjs) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          for (const k of Object.keys(item)) {
+            if (!seen.includes(k)) seen.push(k);
+          }
+        }
+      }
+      const normRows = headersOrObjs
+        .filter(item => item && typeof item === "object" && !Array.isArray(item))
+        .map(item => seen.map(h => (item[h] === null || item[h] === undefined) ? "" : String(item[h])));
+      return [seen, normRows];
+    }
+    const headers = (Array.isArray(headersOrObjs) ? headersOrObjs : []).map(h => String(h));
+    const normRows = (Array.isArray(rows) ? rows : []).map(r => {
+      if (Array.isArray(r)) return r.map(c => (c === null || c === undefined) ? "" : String(c));
+      if (r && typeof r === "object") return headers.map(h => (r[h] === null || r[h] === undefined) ? "" : String(r[h]));
+      return [r === null || r === undefined ? "" : String(r)];
+    });
+    return [headers, normRows];
+  };
 
-    def writer(self, name, columns, schema="main", note=None, show=True, batch_size=5000):
-        return TableWriter(name, columns, schema=schema, note=note, show=show, batch_size=batch_size)
+  const _openWriters = [];
 
-    def tables(self):
-        return _call_bridge("tables").get("tables", [])
+  class TableWriter {
+    constructor(name, columns, opts) {
+      const o = (opts && typeof opts === "object") ? opts : {};
+      const normCols = [];
+      const colNames = [];
+      for (const c of (Array.isArray(columns) ? columns : [])) {
+        if (Array.isArray(c) && c.length >= 2) {
+          normCols.push([String(c[0]), String(c[1])]);
+          colNames.push(String(c[0]));
+        } else if (c && typeof c === "object") {
+          const nm = String(c.name || "");
+          const tp = String(c.type || "VARCHAR");
+          normCols.push([nm, tp]);
+          colNames.push(nm);
+        } else {
+          normCols.push([String(c), "VARCHAR"]);
+          colNames.push(String(c));
+        }
+      }
+      const meta = _callBridge("writer_open", {
+        name: String(name),
+        columns: normCols,
+        schema: String(o.schema || "main"),
+        note: o.note ?? null,
+        show: o.show !== undefined ? Boolean(o.show) : true,
+      });
+      this.writer_id = meta.writer_id;
+      this.schema = meta.schema;
+      this.name = meta.name;
+      this.qualified = meta.qualified;
+      this.columns = colNames;
+      this.batch_size = Math.max(100, Math.min(Number(o.batch_size ?? o.batchSize ?? 5000), 50000));
+      this._buf = [];
+      this._closed = false;
+      this.row_count = 0;
+      _openWriters.push(this);
+    }
+    _normRow(row) {
+      if (Array.isArray(row)) return row.map(v => v === undefined ? null : v);
+      if (row && typeof row === "object") return this.columns.map(c => row[c] === undefined ? null : row[c]);
+      return [row === undefined ? null : row];
+    }
+    writeRow(row) {
+      if (this._closed) throw new Error("TableWriter 已关闭");
+      this._buf.push(this._normRow(row));
+      if (this._buf.length >= this.batch_size) this.flush();
+    }
+    write_row(row) { return this.writeRow(row); }
+    writeRows(rows) {
+      if (this._closed) throw new Error("TableWriter 已关闭");
+      for (const r of rows) {
+        this._buf.push(this._normRow(r));
+        if (this._buf.length >= this.batch_size) this.flush();
+      }
+    }
+    write_rows(rows) { return this.writeRows(rows); }
+    flush() {
+      if (!this._buf.length) return 0;
+      const res = _callBridge("writer_append", { writer_id: this.writer_id, rows: this._buf });
+      this._buf = [];
+      this.row_count = Number(res.total_rows ?? this.row_count);
+      return Number(res.written ?? 0);
+    }
+    finish() {
+      if (this._closed) {
+        return { schema: this.schema, name: this.name, qualified: this.qualified, row_count: this.row_count };
+      }
+      this.flush();
+      this._closed = true;
+      const res = _callBridge("writer_close", { writer_id: this.writer_id });
+      this.row_count = Number(res.row_count ?? this.row_count);
+      return res;
+    }
+    close() { return this.finish(); }
+  }
 
-    def search_tables(self, query="", limit=24):
-        return _call_bridge("search_tables", {"query": str(query or ""), "limit": int(limit)}).get("tables", [])
+  const aurry = {
+    capabilities() {
+      return {
+        engine: "QuickJS (ES2023)",
+        runtime: "QuickJS (ES2023, 128MB cap, sub-ms interrupt)",
+        builtins: ["JSON", "Math", "Date", "RegExp", "Map", "Set", "Array", "TypedArray", "BigInt", "Intl", "aurry.uuid()", "aurry.stats(nums)"],
+        forbidden: ["fs", "os", "process", "child_process", "fetch", "require (物理断网零逃逸)"],
+        duckdb_sql: [
+          "aurry.sql(query, limit=5000) -> QueryResult",
+          "aurry.saveSqlTable(name, selectSql, {schema, note, show}) -> 亚秒级 DuckDB 向量化建表/造数",
+          "aurry.stageTable(name, headersOrSql, rows, note) -> 写入影子草稿分区 __aurry_stage",
+        ],
+        streaming_writer: [
+          "const w = aurry.writer(name, columns, {schema, batchSize}); w.writeRows(batch); w.finish()",
+          "aurry.saveTable(name, headersOrObjects, rows, {schema, note, show})",
+        ],
+        inspect_and_analysis: [
+          "aurry.tables() / aurry.searchTables(query) / aurry.schema(table) / aurry.readTable(source, limit)",
+          "aurry.dna(table) / aurry.joinOverlap(lTbl, lCol, rTbl, rCol) / aurry.profile(table, col)",
+          "aurry.diffTables(left, right, keys, compareCols) / aurry.chart(title, xLabel, yLabel, points, kind, subtitle)",
+        ],
+        import_export_and_governance: [
+          "aurry.export(sqlOrTable, fileName, format, maskSecret) / aurry.exportWorkbook(sheets, fileName, maskSecret)",
+          "aurry.view({table, sql, filter_col, filter_expr, sort_col, descending}) / aurry.markSensitivity(table, col, level)",
+          "aurry.proposeMutation(sql, reason) / aurry.stagedImports() / aurry.importFiles(paths) / aurry.memories() / aurry.telemetry()",
+        ],
+      };
+    },
+    help() {
+      const cap = this.capabilities();
+      return [
+        "=== Aurry QuickJS (ES2023) AI 计算引擎能力自省 ===",
+        "运行时: " + cap.runtime,
+        "内置能力: " + cap.builtins.join(", "),
+        "安全禁区: " + cap.forbidden.join(", "),
+        "[DuckDB SQL 直通]\n  - " + cap.duckdb_sql.join("\n  - "),
+        "[流式写表]\n  - " + cap.streaming_writer.join("\n  - "),
+        "[查表/统计/对账/图表]\n  - " + cap.inspect_and_analysis.join("\n  - "),
+        "[导入/导出/治理]\n  - " + cap.import_export_and_governance.join("\n  - "),
+      ].join("\n");
+    },
+    uuid() { return _rawUuid(); },
+    stats(arr) {
+      const nums = (Array.isArray(arr) ? arr : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+      const n = nums.length;
+      if (!n) return { count: 0, sum: 0, mean: 0, median: 0, min: null, max: null, stdev: 0 };
+      const sum = nums.reduce((a, b) => a + b, 0);
+      const mean = sum / n;
+      const median = n % 2 === 1 ? nums[(n - 1) >> 1] : (nums[n / 2 - 1] + nums[n / 2]) / 2;
+      const variance = n > 1 ? nums.reduce((acc, x) => acc + (x - mean) ** 2, 0) / n : 0;
+      return { count: n, sum, mean, median, min: nums[0], max: nums[n - 1], stdev: Math.sqrt(variance) };
+    },
+    writer(name, columns, opts) { return new TableWriter(name, columns, opts); },
+    tables() { return _callBridge("tables").tables || []; },
+    searchTables(query = "", limit = 24) {
+      return _callBridge("search_tables", { query: String(query || ""), limit: Number(limit || 24) }).tables || [];
+    },
+    schema(table) { return _callBridge("schema", { table: String(table) }); },
+    dna(table, maxSampleRows = 2000) {
+      return _callBridge("dna", { table: String(table), max_sample_rows: Number(maxSampleRows || 2000) });
+    },
+    joinOverlap(leftTable, leftCol, rightTable, rightCol) {
+      return _callBridge("join_overlap", {
+        left_table: String(leftTable),
+        left_col: String(leftCol),
+        right_table: String(rightTable),
+        right_col: String(rightCol),
+      });
+    },
+    sql(query, limit = 5000) {
+      return new QueryResult(_callBridge("sql", { query: String(query), limit: Number(limit || 5000) }));
+    },
+    readTable(source, limit = 20000) {
+      return new QueryResult(_callBridge("read_table", { source: String(source), limit: Number(limit || 20000) }));
+    },
+    profile(table, column, granularity = "auto") {
+      return _callBridge("profile", { table: String(table), column: String(column), granularity: String(granularity || "auto") });
+    },
+    diffTables(leftTable, rightTable, keys, compareCols = null, sampleLimit = 20) {
+      const keyArr = typeof keys === "string" ? [keys] : (Array.isArray(keys) ? keys.map(String) : []);
+      return _callBridge("diff_tables", {
+        left_table: String(leftTable),
+        right_table: String(rightTable),
+        keys: keyArr,
+        compare_cols: Array.isArray(compareCols) ? compareCols.map(String) : [],
+        sample_limit: Number(sampleLimit || 20),
+      });
+    },
+    saveTable(name, headersOrObjs, rows = null, opts = null) {
+      const o = (opts && typeof opts === "object") ? opts : (typeof opts === "string" ? { schema: opts } : {});
+      const [headers, normRows] = _normalizeTabular(headersOrObjs, rows);
+      return _callBridge("save_table", {
+        name: String(name),
+        headers,
+        rows: normRows,
+        schema: String(o.schema || "main"),
+        note: o.note ?? null,
+        show: o.show !== undefined ? Boolean(o.show) : true,
+      });
+    },
+    saveSqlTable(name, selectSql, opts = null) {
+      const o = (opts && typeof opts === "object") ? opts : (typeof opts === "string" ? { schema: opts } : {});
+      return _callBridge("save_sql_table", {
+        name: String(name),
+        select_sql: String(selectSql),
+        schema: String(o.schema || "main"),
+        note: o.note ?? null,
+        show: o.show !== undefined ? Boolean(o.show) : true,
+      });
+    },
+    stageTable(name, headersOrSql, rows = null, note = null) {
+      if (typeof headersOrSql === "string" && (rows === null || rows === undefined)) {
+        return this.saveSqlTable(name, headersOrSql, { schema: "__aurry_stage", note: note || "影子草稿表", show: false });
+      }
+      return this.saveTable(name, headersOrSql, rows, { schema: "__aurry_stage", note: note || "影子草稿表", show: false });
+    },
+    chart(titleOrObj, xLabel, yLabel, points, kindOrOpts = "bar", subtitle = null) {
+      let title = titleOrObj;
+      let xl = xLabel, yl = yLabel, pts = points, k = "bar", sub = subtitle;
+      if (kindOrOpts && typeof kindOrOpts === "object") {
+        k = kindOrOpts.kind || "bar";
+        if (kindOrOpts.subtitle !== undefined) sub = kindOrOpts.subtitle;
+      } else if (typeof kindOrOpts === "string" && kindOrOpts) {
+        k = kindOrOpts;
+      }
+      if (titleOrObj && typeof titleOrObj === "object") {
+        title = titleOrObj.title || "分析图表";
+        xl = titleOrObj.x_label ?? titleOrObj.xLabel ?? "";
+        yl = titleOrObj.y_label ?? titleOrObj.yLabel ?? "";
+        pts = titleOrObj.points || [];
+        k = titleOrObj.kind || "bar";
+        sub = titleOrObj.subtitle ?? null;
+      }
+      const normPts = (Array.isArray(pts) ? pts : []).map(item => {
+        if (Array.isArray(item) && item.length >= 2) {
+          return { label: String(item[0]), value: Number(item[1]) || 0 };
+        }
+        return { label: String(item?.label ?? ""), value: Number(item?.value ?? 0) || 0 };
+      });
+      return _callBridge("chart", {
+        title: String(title),
+        x_label: String(xl ?? ""),
+        y_label: String(yl ?? ""),
+        points: normPts,
+        kind: String(k || "bar"),
+        subtitle: sub,
+      });
+    },
+    view(opts = {}) {
+      const o = typeof opts === "string" ? { table: opts } : (opts || {});
+      return _callBridge("view", {
+        table: o.table ?? null,
+        sql: o.sql ?? null,
+        filter_col: o.filter_col ?? o.filterCol ?? null,
+        filter_expr: o.filter_expr ?? o.filterExpr ?? null,
+        sort_col: o.sort_col ?? o.sortCol ?? null,
+        descending: Boolean(o.descending),
+      });
+    },
+    export(sqlOrTable, fileName, format = "xlsx", maskSecret = false) {
+      return _callBridge("export", {
+        sql_or_table: String(sqlOrTable),
+        file_name: String(fileName),
+        format: String(format || "xlsx"),
+        mask_secret: Boolean(maskSecret),
+      });
+    },
+    exportWorkbook(sheets, fileName, maskSecret = false) {
+      const normSheets = [];
+      if (Array.isArray(sheets)) {
+        for (const item of sheets) {
+          if (Array.isArray(item) && item.length >= 2) {
+            normSheets.push({ name: String(item[0]), sql_or_table: String(item[1]) });
+          } else if (item && typeof item === "object") {
+            normSheets.push({ name: String(item.name || "Sheet"), sql_or_table: String(item.sql_or_table ?? item.sql ?? "") });
+          }
+        }
+      } else if (sheets && typeof sheets === "object") {
+        for (const [k, v] of Object.entries(sheets)) {
+          normSheets.push({ name: String(k), sql_or_table: String(v) });
+        }
+      }
+      return _callBridge("export_workbook", {
+        sheets: normSheets,
+        file_name: String(fileName),
+        mask_secret: Boolean(maskSecret),
+      });
+    },
+    markSensitivity(table, column, level) {
+      return _callBridge("mark_sensitivity", { table: String(table), column: String(column), level: String(level) });
+    },
+    proposeMutation(sql, reason = null) {
+      return _callBridge("propose_mutation", { sql: String(sql), reason });
+    },
+    stagedImports() { return _callBridge("staged_imports"); },
+    importFiles(paths) {
+      const arr = typeof paths === "string" ? [paths] : (Array.isArray(paths) ? paths.map(String) : []);
+      return _callBridge("import_files", { paths: arr });
+    },
+    configureImport(stagedId, opts = {}) {
+      const o = opts || {};
+      return _callBridge("configure_import", {
+        id: String(stagedId),
+        target_name: o.target_name ?? o.targetName ?? null,
+        target_schema: o.target_schema ?? o.targetSchema ?? null,
+        selected: o.selected ?? null,
+        header_row: o.header_row ?? o.headerRow ?? null,
+      });
+    },
+    commitImport() { return _callBridge("commit_import"); },
+    memories() { return _callBridge("memories").memories || []; },
+    telemetry(onlyErrors = false, limit = 15) {
+      return _callBridge("telemetry", { only_errors: Boolean(onlyErrors), limit: Number(limit || 15) }).entries || [];
+    },
+  };
 
-    def schema(self, table):
-        return _call_bridge("schema", {"table": str(table)})
+  // 同时暴露 snake_case 别名，确保大模型无论使用 camelCase 还是 snake_case 均 100% 命中
+  aurry.search_tables = aurry.searchTables.bind(aurry);
+  aurry.join_overlap = aurry.joinOverlap.bind(aurry);
+  aurry.read_table = aurry.readTable.bind(aurry);
+  aurry.diff_tables = aurry.diffTables.bind(aurry);
+  aurry.save_table = aurry.saveTable.bind(aurry);
+  aurry.save_sql_table = aurry.saveSqlTable.bind(aurry);
+  aurry.stage_table = aurry.stageTable.bind(aurry);
+  aurry.export_workbook = aurry.exportWorkbook.bind(aurry);
+  aurry.mark_sensitivity = aurry.markSensitivity.bind(aurry);
+  aurry.propose_mutation = aurry.proposeMutation.bind(aurry);
+  aurry.staged_imports = aurry.stagedImports.bind(aurry);
+  aurry.import_files = aurry.importFiles.bind(aurry);
+  aurry.configure_import = aurry.configureImport.bind(aurry);
+  aurry.commit_import = aurry.commitImport.bind(aurry);
 
-    def dna(self, table, max_sample_rows=2000):
-        return _call_bridge("dna", {"table": str(table), "max_sample_rows": int(max_sample_rows)})
+  globalThis.aurry = aurry;
+  globalThis.QueryResult = QueryResult;
 
-    def join_overlap(self, left_table, left_col, right_table, right_col):
-        return _call_bridge("join_overlap", {
-            "left_table": str(left_table),
-            "left_col": str(left_col),
-            "right_table": str(right_table),
-            "right_col": str(right_col),
-        })
-
-    def sql(self, query, limit=5000):
-        return QueryResult(_call_bridge("sql", {"query": str(query), "limit": int(limit)}))
-
-    def read_table(self, source, limit=20000):
-        return QueryResult(_call_bridge("read_table", {"source": str(source), "limit": int(limit)}))
-
-    def profile(self, table, column, granularity="auto"):
-        return _call_bridge("profile", {"table": str(table), "column": str(column), "granularity": str(granularity)})
-
-    def diff_tables(self, left_table, right_table, keys, compare_cols=None, sample_limit=20):
-        if isinstance(keys, str):
-            keys = [keys]
-        return _call_bridge("diff_tables", {
-            "left_table": str(left_table),
-            "right_table": str(right_table),
-            "keys": [str(k) for k in keys],
-            "compare_cols": [str(c) for c in (compare_cols or [])],
-            "sample_limit": int(sample_limit),
-        })
-
-    def save_table(self, name, headers_or_dicts, rows=None, schema="main", note=None, show=True):
-        headers, norm_rows = _normalize_tabular_input(headers_or_dicts, rows)
-        return _call_bridge("save_table", {
-            "name": str(name),
-            "headers": headers,
-            "rows": norm_rows,
-            "schema": str(schema or "main"),
-            "note": note,
-            "show": bool(show),
-        })
-
-    def save_sql_table(self, name, select_sql, schema="main", note=None, show=True):
-        return _call_bridge("save_sql_table", {
-            "name": str(name),
-            "select_sql": str(select_sql),
-            "schema": str(schema or "main"),
-            "note": note,
-            "show": bool(show),
-        })
-
-    def stage_table(self, name, headers_or_sql, rows=None, note=None):
-        if isinstance(headers_or_sql, str) and rows is None:
-            return self.save_sql_table(name, headers_or_sql, schema="__aurry_stage", note=note or "影子草稿表", show=False)
-        return self.save_table(name, headers_or_sql, rows=rows, schema="__aurry_stage", note=note or "影子草稿表", show=False)
-
-    def chart(self, title, x_label, y_label, points, kind="bar", subtitle=None):
-        norm_pts = []
-        for item in points:
-            if isinstance(item, dict):
-                norm_pts.append({"label": str(item.get("label", "")), "value": float(item.get("value", 0))})
-            elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                norm_pts.append({"label": str(item[0]), "value": float(item[1])})
-        return _call_bridge("chart", {
-            "title": str(title),
-            "x_label": str(x_label),
-            "y_label": str(y_label),
-            "points": norm_pts,
-            "kind": str(kind or "bar"),
-            "subtitle": subtitle,
-        })
-
-    def view(self, table=None, sql=None, filter_col=None, filter_expr=None, sort_col=None, descending=False):
-        return _call_bridge("view", {
-            "table": table,
-            "sql": sql,
-            "filter_col": filter_col,
-            "filter_expr": filter_expr,
-            "sort_col": sort_col,
-            "descending": bool(descending),
-        })
-
-    def export(self, sql_or_table, file_name, format="xlsx", mask_secret=False):
-        return _call_bridge("export", {
-            "sql_or_table": str(sql_or_table),
-            "file_name": str(file_name),
-            "format": str(format),
-            "mask_secret": bool(mask_secret),
-        })
-
-    def export_workbook(self, sheets, file_name, mask_secret=False):
-        norm_sheets = []
-        if isinstance(sheets, dict):
-            for k, v in sheets.items():
-                norm_sheets.append({"name": str(k), "sql_or_table": str(v)})
-        else:
-            for item in sheets:
-                if isinstance(item, dict):
-                    norm_sheets.append({"name": str(item.get("name", "Sheet")), "sql_or_table": str(item.get("sql_or_table", ""))})
-                elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                    norm_sheets.append({"name": str(item[0]), "sql_or_table": str(item[1])})
-        return _call_bridge("export_workbook", {
-            "sheets": norm_sheets,
-            "file_name": str(file_name),
-            "mask_secret": bool(mask_secret),
-        })
-
-    def mark_sensitivity(self, table, column, level):
-        return _call_bridge("mark_sensitivity", {
-            "table": str(table),
-            "column": str(column),
-            "level": str(level),
-        })
-
-    def propose_mutation(self, sql, reason=None):
-        return _call_bridge("propose_mutation", {"sql": str(sql), "reason": reason})
-
-    def staged_imports(self):
-        return _call_bridge("staged_imports")
-
-    def import_files(self, paths):
-        if isinstance(paths, str):
-            paths = [paths]
-        return _call_bridge("import_files", {"paths": [str(p) for p in paths]})
-
-    def configure_import(self, staged_id, target_name=None, target_schema=None, selected=None, header_row=None):
-        return _call_bridge("configure_import", {
-            "id": str(staged_id),
-            "target_name": target_name,
-            "target_schema": target_schema,
-            "selected": selected,
-            "header_row": header_row,
-        })
-
-    def commit_import(self):
-        return _call_bridge("commit_import")
-
-    def memories(self):
-        return _call_bridge("memories").get("memories", [])
-
-    def telemetry(self, only_errors=False, limit=15):
-        return _call_bridge("telemetry", {"only_errors": bool(only_errors), "limit": int(limit)}).get("entries", [])
-
-_aurry_api = AurryWorkbench()
-_env = {
-    "__builtins__": _safe_builtins,
-    "aurry": _aurry_api,
-    "QueryResult": QueryResult,
-    "summary_markdown": None,
-}
-
-_out = {"ok": False, "error": None, "stdout": "", "summary_markdown": None}
-try:
-    _compiled = compile(__aurry_user_code__, "<aurry_workbench_script>", "exec")
-    exec(_compiled, _env, _env)
-    _out["ok"] = True
-    _out["stdout"] = _stdout_buf.getvalue()
-    _sm = _env.get("summary_markdown")
-    if _sm is not None:
-        _out["summary_markdown"] = str(_sm)
-except Exception as _exc:
-    _out["ok"] = False
-    _out["error"] = f"{type(_exc).__name__}: {_exc}"
-    _out["stdout"] = _stdout_buf.getvalue()
-
-__aurry_output_json__ = json.dumps(_out, ensure_ascii=False)
+  const out = { ok: false, error: null, stdout: "", summary_markdown: null };
+  try {
+    const _fn = new Function(_userCode);
+    const _ret = _fn();
+    for (const w of _openWriters) {
+      if (!w._closed) w.finish();
+    }
+    out.ok = true;
+    const sm = globalThis.summary_markdown;
+    if (sm !== null && sm !== undefined) {
+      out.summary_markdown = String(sm);
+    } else if (typeof _ret === "string" && _ret.trim().length > 0) {
+      out.summary_markdown = _ret;
+    }
+  } catch (e) {
+    for (const w of _openWriters) {
+      try { if (!w._closed) w.finish(); } catch (_) {}
+    }
+    out.ok = false;
+    out.error = (e && e.name && e.message) ? `${e.name}: ${e.message}` : String(e);
+  }
+  out.stdout = _logs.join("\n");
+  return JSON.stringify(out);
+})()
 "#;

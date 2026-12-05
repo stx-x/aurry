@@ -1,7 +1,7 @@
 use anyhow::Result;
 use aurry_agent::{
     AirlockMaskStats, AirlockSession, StreamingAirlockDecoder, check_endpoint_network_gate,
-    classify_sql_ast, parse_ai_suggestion_chips, run_cleaning_script,
+    classify_sql_ast, parse_ai_suggestion_chips, run_js_cleaning_script,
 };
 use aurry_core::WorkbenchKernel;
 use aurry_proto::{SecurityPosture, ToolRiskLevel};
@@ -243,9 +243,9 @@ fn module_f3_sha256_airlock_audit_chain_tamper_detection() -> Result<()> {
     Ok(())
 }
 
-/// 模块 F4：内嵌 RustPython 冻结标准库沙箱 — 正常清洗 + 越权逃逸阻断 + 死循环超时防卡死
+/// 模块 F4：AI 专用 QuickJS (ES2023) 内存计算沙箱 — 正常清洗 + 越权逃逸阻断 + 死循环超时防卡死
 #[test]
-fn module_f4_rustpython_sandbox_cleaning_and_escape_containment() -> Result<()> {
+fn module_f4_quickjs_sandbox_cleaning_and_escape_containment() -> Result<()> {
     // 1. 正常异形表清洗
     let headers = vec!["区域".into(), "金额".into()];
     let rows = vec![
@@ -253,41 +253,29 @@ fn module_f4_rustpython_sandbox_cleaning_and_escape_containment() -> Result<()> 
         vec!["上城区".into(), "3,500".into()],
     ];
     let clean_code = r#"
-import re
-result_headers = ["区域", "净金额"]
-result_rows = []
-for r in rows:
-    area = r[0].strip()
-    num = re.sub(r"[^0-9.]", "", r[1])
-    result_rows.append([area, num])
+resultHeaders = ["区域", "净金额"];
+resultRows = rows.map(r => [r[0].trim(), String(r[1]).replace(/[^0-9.]/g, "")]);
 "#;
-    let ok_res = run_cleaning_script(clean_code, headers.clone(), rows.clone(), 4)?;
+    let ok_res = run_js_cleaning_script(clean_code, headers.clone(), rows.clone(), 4)?;
     assert_eq!(ok_res.headers, vec!["区域", "净金额"]);
     assert_eq!(ok_res.rows[0], vec!["西湖区", "1200.50"]);
 
-    // 2. 逃逸攻击：尝试读取 /etc/passwd 或 import os / subprocess
-    let escape_open = run_cleaning_script(
-        "f = open('/etc/passwd'); result_rows = [[f.read()]]",
-        headers.clone(),
-        rows.clone(),
-        3,
-    );
-    assert!(escape_open.is_err(), "沙箱必须阻断 open() 读取宿主机文件");
+    // 2. 逃逸攻击：尝试访问 Node/浏览器/宿主机 API（require / fetch / process / Deno / Bun）
+    for malicious in [
+        "const fs = require('fs'); resultRows = [[fs.readFileSync('/etc/passwd')]];",
+        "fetch('http://127.0.0.1/');",
+        "resultRows = [[String(process.env)]];",
+    ] {
+        let escape_res = run_js_cleaning_script(malicious, headers.clone(), rows.clone(), 3);
+        assert!(escape_res.is_err(), "QuickJS 沙箱必须阻断宿主逃逸调用: {malicious}");
+    }
 
-    let escape_os = run_cleaning_script(
-        "import os\nresult_rows = [[str(os.listdir('/'))]]",
-        headers.clone(),
-        rows.clone(),
-        3,
-    );
-    assert!(escape_os.is_err(), "沙箱必须阻断访问 os 文件系统接口");
-
-    // 3. 死循环超时熔断（验证后台线程在设定的 2 秒超时后迅速返回 Err，绝不挂死主进程）
+    // 3. 死循环超时熔断（验证 QuickJS 原生字节码 interrupt handler 在设定的 1 秒超时后迅速返回 Err，绝不挂死主进程）
     let t0 = std::time::Instant::now();
-    let timeout_res = run_cleaning_script("while True:\n    pass\n", headers, rows, 2);
+    let timeout_res = run_js_cleaning_script("while (true) {}", headers, rows, 1);
     assert!(timeout_res.is_err(), "无限循环脚本必须被超时熔断");
     assert!(
-        t0.elapsed().as_millis() < 4_500,
+        t0.elapsed().as_millis() < 2_500,
         "超时熔断必须在限定时间内返回，实测 {}ms",
         t0.elapsed().as_millis()
     );
@@ -519,11 +507,11 @@ fn module_f7_tool_secret_rows_register_and_mask_reversibly() -> Result<()> {
     Ok(())
 }
 
-/// F8: Python Workbench 原生能力桥 + 跨表 Diff + 多图交付 + 物理零破坏 + 双域零泄密与本地放开端到端验证
+/// F8: AI 专用 QuickJS Workbench 原生能力桥 + 跨表 Diff + 多图交付 + 物理零破坏 + 双域零泄密与本地放开端到端验证
 #[test]
-fn module_f8_python_workbench_bridge_security_diff_charts_and_dual_domain() -> Result<()> {
+fn module_f8_quickjs_workbench_bridge_security_diff_charts_and_dual_domain() -> Result<()> {
     use aurry_agent::{
-        AgentArtifactPayload, PythonWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_workbench_script,
+        AgentArtifactPayload, JsWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_js_workbench_script,
     };
     use aurry_proto::{AgentChartKind, FocusContext, ToolApprovalMode, WorkbenchAction};
     use aurry_core::KernelHandle;
@@ -555,53 +543,52 @@ fn module_f8_python_workbench_bridge_security_diff_charts_and_dual_domain() -> R
 
     // 1. Code-as-Action 复合剧本：多表感知 + DuckDB 下推 + 跨表 Diff + 守恒校验 + 零拷贝物化 + 连续产出 2 张不同形态图表
     let composite_script = r#"
-tbls = aurry.tables()
-assert len(tbls) >= 2
+const tbls = aurry.tables();
+if (tbls.length < 2) throw new Error("tbls < 2");
 
-sc = aurry.schema("台账_三月")
-assert len(sc["columns"]) == 5
+const sc = aurry.schema("台账_三月");
+if (sc.columns.length !== 5) throw new Error("schema cols != 5");
 
-agg = aurry.sql('SELECT "区域", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域" ORDER BY "总额" DESC')
-assert abs(sum(agg.nums("总额")) - 7200.0) < 1e-6
+const agg = aurry.sql('SELECT "区域", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域" ORDER BY "总额" DESC');
+const totalAmt = agg.nums("总额").reduce((a, b) => a + b, 0);
+if (Math.abs(totalAmt - 7200.0) >= 1e-6) throw new Error("total mismatch: " + totalAmt);
 
-diff = aurry.diff_tables("台账_三月", "台账_四月", keys=["编号"], compare_cols=["金额"])
-assert diff["only_in_left"] == 1
-assert diff["only_in_right"] == 1
-assert diff["value_mismatch"] == 1
-assert diff["exact_match"] == 1
+const diff = aurry.diffTables("台账_三月", "台账_四月", ["编号"], ["金额"]);
+if (diff.only_in_left !== 1 || diff.only_in_right !== 1 || diff.value_mismatch !== 1 || diff.exact_match !== 1) {
+  throw new Error("diff mismatch: " + JSON.stringify(diff));
+}
 
-created = aurry.save_sql_table(
-    "四月区域汇总",
-    'SELECT "区域", COUNT(*) AS "笔数", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域"',
-    show=False,
-)
-assert created["row_count"] == 3
+const created = aurry.saveSqlTable(
+  "四月区域汇总",
+  'SELECT "区域", COUNT(*) AS "笔数", SUM("金额") AS "总额" FROM "台账_四月" GROUP BY "区域"',
+  { show: false }
+);
+if (created.row_count !== 3) throw new Error("row_count != 3");
 
 aurry.chart(
-    "四月各区补贴对比",
-    "区域",
-    "金额(元)",
-    [(r[0], float(r[1])) for r in agg.rows],
-    kind="bar",
-    subtitle="DuckDB 下推聚合",
-)
+  "四月各区补贴对比",
+  "区域",
+  "金额(元)",
+  agg.rows.map(r => [r[0], Number(r[1])]),
+  { kind: "bar", subtitle: "DuckDB 下推聚合" }
+);
 aurry.chart(
-    "月度对账结构",
-    "分类",
-    "记录数",
-    [("完全一致", diff["exact_match"]), ("金额差异", diff["value_mismatch"]), ("新增", diff["only_in_right"])],
-    kind="line",
-)
-print(f"对账完毕：一致={diff['exact_match']}，差异={diff['value_mismatch']}，新增={diff['only_in_right']}")
-summary_markdown = "四月总金额 **7,200.00 元**，对账发现 1 笔金额差异。"
+  "月度对账结构",
+  "分类",
+  "记录数",
+  [["完全一致", diff.exact_match], ["金额差异", diff.value_mismatch], ["新增", diff.only_in_right]],
+  { kind: "line" }
+);
+console.log(`对账完毕：一致=${diff.exact_match}，差异=${diff.value_mismatch}，新增=${diff.only_in_right}`);
+summary_markdown = "四月总金额 **7,200.00 元**，对账发现 1 笔金额差异。";
 "#;
 
-    let out = run_workbench_script(
+    let out = run_js_workbench_script(
         composite_script,
         shared_kernel.clone(),
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     )?;
-    assert_eq!(out.charts.len(), 2, "一段 Python 剧本应能同时产出 2 张独立图表");
+    assert_eq!(out.charts.len(), 2, "一段 QuickJS 剧本应能同时产出 2 张独立图表");
     assert_eq!(out.charts[0].kind, AgentChartKind::Bar);
     assert_eq!(out.charts[1].kind, AgentChartKind::Line);
     assert_eq!(out.charts[0].subtitle.as_deref(), Some("DuckDB 下推聚合"));
@@ -609,22 +596,22 @@ summary_markdown = "四月总金额 **7,200.00 元**，对账发现 1 笔金额�
     assert!(out.stdout_log.contains("对账完毕：一致=1，差异=1，新增=1"));
     assert!(out.summary_markdown.as_deref().unwrap_or("").contains("7,200.00"));
 
-    // 2. 物理零破坏护栏：aurry.sql 严禁执行 DROP / DELETE；必须通过 propose_mutation 进入 L2 人工预演
-    let drop_res = run_workbench_script(
+    // 2. 物理零破坏护栏：aurry.sql 严禁执行 DROP / DELETE；必须通过 proposeMutation 进入 L2 人工预演
+    let drop_res = run_js_workbench_script(
         r#"aurry.sql('DROP TABLE "台账_三月"')"#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     );
-    assert!(drop_res.is_err(), "Python 桥接必须物理阻断 DROP TABLE");
+    assert!(drop_res.is_err(), "QuickJS 桥接必须物理阻断 DROP TABLE");
 
-    let mut_out = run_workbench_script(
+    let mut_out = run_js_workbench_script(
         r#"
-res = aurry.propose_mutation('UPDATE "台账_三月" SET "金额" = 1500 WHERE "编号" = \'A001\'', reason='校准西湖区补贴')
-assert res["affected_rows"] == 1
-assert res["status"] == "pending_user_approval"
+const res = aurry.proposeMutation('UPDATE "台账_三月" SET "金额" = 1500 WHERE "编号" = \'A001\'', '校准西湖区补贴');
+if (res.affected_rows !== 1) throw new Error("affected_rows != 1");
+if (res.status !== "pending_user_approval") throw new Error("unexpected status: " + res.status);
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     )?;
     assert!(mut_out.pending_l2_approval.is_some());
     // 校验原表在用户点确认前纹丝未动
@@ -643,38 +630,38 @@ assert res["status"] == "pending_user_approval"
         .call_blocking(|k| k.dispatch(WorkbenchAction::CancelPendingMutation, "测试"));
 
     // 3. 审批策略门控：ReadOnly 放行只读分析与画图但拦截写表；Strict 自动重定向至影子分区 __aurry_stage
-    let ro_ok = run_workbench_script(
+    let ro_ok = run_js_workbench_script(
         r#"
-q = aurry.sql('SELECT "区域", SUM("金额") FROM "台账_三月" GROUP BY "区域"')
-aurry.chart("只读图", "区域", "金额", [(r[0], float(r[1])) for r in q.rows])
-print("RO_OK")
+const q = aurry.sql('SELECT "区域", SUM("金额") FROM "台账_三月" GROUP BY "区域"');
+aurry.chart("只读图", "区域", "金额", q.rows.map(r => [r[0], Number(r[1])]));
+console.log("RO_OK");
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             approval_mode: ToolApprovalMode::ReadOnly,
             ..Default::default()
         },
     )?;
     assert!(ro_ok.stdout_log.contains("RO_OK"));
 
-    let ro_write_blocked = run_workbench_script(
-        r#"aurry.save_table("禁止写入", ["a"], [["1"]])"#,
+    let ro_write_blocked = run_js_workbench_script(
+        r#"aurry.saveTable("禁止写入", ["a"], [["1"]])"#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             approval_mode: ToolApprovalMode::ReadOnly,
             ..Default::default()
         },
     );
-    assert!(ro_write_blocked.is_err(), "ReadOnly 模式下 save_table 必须被物理拦截");
+    assert!(ro_write_blocked.is_err(), "ReadOnly 模式下 saveTable 必须被物理拦截");
 
-    let strict_out = run_workbench_script(
+    let strict_out = run_js_workbench_script(
         r#"
-res = aurry.save_table("严格模式产出", ["列A"], [["值1"]], schema="main", show=False)
-assert res["redirected_to_shadow"] is True
-assert res["schema"] == "__aurry_stage"
+const res = aurry.saveTable("严格模式产出", ["列A"], [["值1"]], { schema: "main", show: false });
+if (res.redirected_to_shadow !== true) throw new Error("expected redirected_to_shadow");
+if (res.schema !== "__aurry_stage") throw new Error("expected __aurry_stage");
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             approval_mode: ToolApprovalMode::Strict,
             ..Default::default()
         },
@@ -690,10 +677,12 @@ assert res["schema"] == "__aurry_stage"
     // 4. 公网零泄密（污点追踪 + 动态空气锁登记 + 出口熔断） vs 本地可信模型放开上下文
     let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
     let dump_script = r#"
-q = aurry.sql('SELECT "姓名", "身份证号", "金额" FROM "台账_三月"')
-for i in range(65):
-    for row in q.rows:
-        print(f"line-{i}: {row[0]} {row[1]} {row[2]}")
+const q = aurry.sql('SELECT "姓名", "身份证号", "金额" FROM "台账_三月"');
+for (let i = 0; i < 65; i++) {
+  for (const row of q.rows) {
+    console.log(`line-${i}: ${row[0]} ${row[1]} ${row[2]}`);
+  }
+}
 "#;
     let tool_args = serde_json::json!({
         "title": "涉密污点与出口熔断实测",
@@ -701,7 +690,7 @@ for i in range(65):
     })
     .to_string();
     let pub_outcome = aurry_agent::tools::execute_tool_call(
-        "run_python_workbench",
+        "run_js_workbench",
         &tool_args,
         SecurityPosture::PublicAirlock,
         ToolApprovalMode::Standard,
@@ -715,7 +704,7 @@ for i in range(65):
         pub_outcome.llm_result_text.contains("已触发公网数据面出口熔断"),
         "公网模式大量打印涉密表必须触发出口硬熔断"
     );
-    if let Some(AgentArtifactPayload::PythonWorkbenchResult {
+    if let Some(AgentArtifactPayload::JsWorkbenchResult {
         tainted_secret_columns,
         ..
     }) = &pub_outcome.artifact
@@ -727,7 +716,7 @@ for i in range(65):
             tainted_secret_columns
         );
     } else {
-        panic!("应返回 PythonWorkbenchResult 产物");
+        panic!("应返回 JsWorkbenchResult 产物");
     }
 
     let mut stats = AirlockMaskStats::default();
@@ -750,10 +739,10 @@ for i in range(65):
     );
 
     // 本地/内网可信模型放开上下文预算（同样输出 65*3=195 行不触发公网 48 行熔断）
-    let local_out = run_workbench_script(
+    let local_out = run_js_workbench_script(
         dump_script,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             posture: SecurityPosture::TrustedIntranet,
             local_trusted_context: true,
             ..Default::default()
@@ -767,15 +756,15 @@ for i in range(65):
 
     // 5. 沙箱越狱 + 隐藏桥接句柄 + 非法文件导入物理拦截
     for malicious in [
-        "import os",
-        "open('/etc/passwd')",
+        "require('fs')",
+        "fetch('http://127.0.0.1/')",
         "__aurry_bridge_call__('tables', '{}')",
-        "aurry.import_files(['/etc/passwd'])",
+        "aurry.importFiles(['/etc/passwd'])",
     ] {
-        let r = run_workbench_script(
+        let r = run_js_workbench_script(
             malicious,
             shared_kernel.clone(),
-            PythonWorkbenchConfig::default(),
+            JsWorkbenchConfig::default(),
         );
         assert!(r.is_err(), "恶意调用 `{}` 必须被物理拦截", malicious);
     }
@@ -841,10 +830,10 @@ for i in range(65):
     Ok(())
 }
 
-/// F9: 按需表结构发现（拼音搜表 + 18 列宽表全字段展开 + 涉密样本空气锁 + Python search_tables + 快通道工具排序）
+/// F9: 按需表结构发现（拼音搜表 + 18 列宽表全字段展开 + 涉密样本空气锁 + QuickJS searchTables + 快通道工具排序）
 #[test]
 fn module_f9_on_demand_inspect_tables_pinyin_wide_table_and_search_bridge() -> Result<()> {
-    use aurry_agent::{PythonWorkbenchConfig, build_unified_tool_definitions, run_workbench_script};
+    use aurry_agent::{JsWorkbenchConfig, build_unified_tool_definitions, run_js_workbench_script};
     use aurry_proto::{FocusContext, ToolApprovalMode, WorkbenchAction};
     use aurry_core::KernelHandle;
 
@@ -920,25 +909,25 @@ fn module_f9_on_demand_inspect_tables_pinyin_wide_table_and_search_bridge() -> R
         masked
     );
 
-    // 3. 验证 Python Workbench 内 aurry.search_tables("cw") 拼音搜表
-    let py_out = run_workbench_script(
+    // 3. 验证 QuickJS Workbench 内 aurry.searchTables("cw") 拼音搜表
+    let js_out = run_js_workbench_script(
         r#"
-hits = aurry.search_tables("cw")
-assert len(hits) == 1 and hits[0]["name"] == "财务报销台账"
-print("PY_SEARCH_OK:", hits[0]["name"])
+const hits = aurry.searchTables("cw");
+if (hits.length !== 1 || hits[0].name !== "财务报销台账") throw new Error("searchTables mismatch");
+console.log("JS_SEARCH_OK:", hits[0].name);
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     )?;
-    assert!(py_out.stdout_log.contains("PY_SEARCH_OK: 财务报销台账"));
+    assert!(js_out.stdout_log.contains("JS_SEARCH_OK: 财务报销台账"));
 
     Ok(())
 }
 
-/// F10: 影子草稿分区转正（含覆盖自动留存撤回快照）/ 清空闭环 + 0 Token Python 配方持久化与本地复跑
+/// F10: 影子草稿分区转正（含覆盖自动留存撤回快照）/ 清空闭环 + 0 Token JS 配方持久化与本地复跑
 #[test]
-fn module_f10_shadow_promote_discard_and_zero_token_python_recipe() -> Result<()> {
-    use aurry_agent::{PythonWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_workbench_script};
+fn module_f10_shadow_promote_discard_and_zero_token_js_recipe() -> Result<()> {
+    use aurry_agent::{JsWorkbenchConfig, SHADOW_STAGE_SCHEMA, run_js_workbench_script};
     use aurry_proto::{FocusContext, SkillKind, ToolApprovalMode, WorkbenchAction};
     use aurry_core::KernelHandle;
 
@@ -957,13 +946,13 @@ fn module_f10_shadow_promote_discard_and_zero_token_python_recipe() -> Result<()
     let shared_kernel = KernelHandle::spawn(kernel)?;
 
     // 1. Strict 策略写入影子分区 -> 原子覆盖转正 -> 一键撤回恢复原表
-    let stage_out = run_workbench_script(
+    let stage_out = run_js_workbench_script(
         r#"
-res = aurry.save_table("正式台账", ["编号", "金额"], [["1", "999.0"], ["2", "200.0"]], schema="main", show=False)
-assert res["schema"] == "__aurry_stage"
+const res = aurry.saveTable("正式台账", ["编号", "金额"], [["1", "999.0"], ["2", "200.0"]], { schema: "main", show: false });
+if (res.schema !== "__aurry_stage") throw new Error("expected __aurry_stage");
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             approval_mode: ToolApprovalMode::Strict,
             ..Default::default()
         },
@@ -1014,13 +1003,13 @@ assert res["schema"] == "__aurry_stage"
     );
 
     // 2. DiscardShadowSchema 一键零残留清空
-    run_workbench_script(
+    run_js_workbench_script(
         r#"
-aurry.stage_table("草稿A", ["k"], [["1"]])
-aurry.stage_table("草稿B", ["k"], [["2"]])
+aurry.stageTable("草稿A", ["k"], [["1"]]);
+aurry.stageTable("草稿B", ["k"], [["2"]]);
 "#,
         shared_kernel.clone(),
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     )?;
     assert_eq!(
         shared_kernel
@@ -1041,14 +1030,14 @@ aurry.stage_table("草稿B", ["k"], [["2"]])
             .any(|c| c.table_ref.schema == SHADOW_STAGE_SCHEMA)
     );
 
-    // 3. 通过 Agent 工具固化 0 Token Python 配方 -> 持久化读出 -> 0 Token 本地确定性复跑
+    // 3. 通过 Agent 工具固化 0 Token JS 配方 -> 持久化读出 -> 0 Token 本地确定性复跑
     let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
     let recipe_script = r#"
-q = aurry.sql('SELECT COUNT(*) AS cnt, SUM("金额") AS total FROM "正式台账"')
-print(f"RECIPE_OK: cnt={q.rows[0][0]} total={q.rows[0][1]}")
+const q = aurry.sql('SELECT COUNT(*) AS cnt, SUM("金额") AS total FROM "正式台账"');
+console.log(`RECIPE_OK: cnt=${q.rows[0][0]} total=${q.rows[0][1]}`);
 "#;
     let save_args = serde_json::json!({
-        "op": "save_python_recipe",
+        "op": "save_script_recipe",
         "trigger": "月度体检",
         "title": "0 Token 正式台账体检",
         "prompt_template": recipe_script,
@@ -1074,10 +1063,10 @@ print(f"RECIPE_OK: cnt={q.rows[0][0]} total={q.rows[0][1]}")
         .expect("应成功持久化 /月度体检 配方");
     assert_eq!(saved.kind, SkillKind::PythonRecipe);
 
-    let replay = run_workbench_script(
+    let replay = run_js_workbench_script(
         &saved.prompt_template,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             posture: SecurityPosture::TrustedIntranet,
             local_trusted_context: true,
             ..Default::default()
@@ -1099,7 +1088,7 @@ print(f"RECIPE_OK: cnt={q.rows[0][0]} total={q.rows[0][1]}")
 /// 4. `schemars` 自动生成 `ask_user` 严格 Schema + `manage_assets` 影子分区转正/清空 + `export_data` 批量目录导出
 #[test]
 fn module_f11_v4_5_stateful_brain_session_airlock_ask_user_and_shadow_tools() -> Result<()> {
-    use aurry_agent::{PythonWorkbenchConfig, run_workbench_script};
+    use aurry_agent::{JsWorkbenchConfig, run_js_workbench_script};
     use aurry_proto::{FocusContext, ToolApprovalMode};
     use aurry_core::KernelHandle;
 
@@ -1229,14 +1218,14 @@ fn module_f11_v4_5_stateful_brain_session_airlock_ask_user_and_shadow_tools() ->
         aurry_agent::harness::build_static_system_prompt(&s)
     };
 
-    // 通过 Python Strict 模式在影子分区 __aurry_stage 创建一张草稿表
-    let py_code = r#"
-aurry.stage_table("清洗草稿表", ["项目", "金额"], [["A项目", "100"], ["B项目", "200"]])
+    // 通过 QuickJS Strict 模式在影子分区 __aurry_stage 创建一张草稿表
+    let js_code = r#"
+aurry.stageTable("清洗草稿表", ["项目", "金额"], [["A项目", "100"], ["B项目", "200"]]);
 "#;
-    let out = run_workbench_script(
-        py_code,
+    let out = run_js_workbench_script(
+        js_code,
         shared_kernel.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             posture: SecurityPosture::PublicAirlock,
             approval_mode: ToolApprovalMode::Strict,
             ..Default::default()
@@ -1302,25 +1291,13 @@ aurry.stage_table("清洗草稿表", ["项目", "金额"], [["A项目", "100"], 
     );
     assert!(discard_out.ok, "AI 应可自主清空影子分区: {}", discard_out.llm_result_text);
 
-    // 5. 验证 RustPython 内置 Ruff Python 3.13 实时语法诊断器（零额外依赖）
-    assert!(
-        aurry_agent::check_python_syntax_with_ruff("res = aurry.sql('SELECT 1')\nprint(res)")
-            .is_empty(),
-        "合法 Python 代码不应报语法错误"
-    );
-    let bad_diags = aurry_agent::check_python_syntax_with_ruff("def broken(:\n    pass");
-    assert!(
-        !bad_diags.is_empty(),
-        "非法 Python 语法必须被 Ruff 解析器捕获并产出精确字节范围诊断"
-    );
-
     Ok(())
 }
 
 /// Module F12：高速流式 Appender 写表 (`aurry.writer`) + 强类型列 + `aurry.help()` / `aurry.capabilities()` 自省
 #[test]
 fn module_f12_streaming_writer_and_self_discovery() -> Result<()> {
-    use aurry_agent::{PythonWorkbenchConfig, run_workbench_script};
+    use aurry_agent::{JsWorkbenchConfig, run_js_workbench_script};
     use aurry_core::{KernelHandle, WorkbenchKernel};
     use aurry_proto::ToolApprovalMode;
 
@@ -1328,49 +1305,48 @@ fn module_f12_streaming_writer_and_self_discovery() -> Result<()> {
     let handle = KernelHandle::spawn(kernel)?;
 
     let script = r#"
-import random
-from uuid import uuid4
+const helpTxt = aurry.help();
+const cap = aurry.capabilities();
+if (!helpTxt.includes("aurry.writer")) throw new Error("help missing aurry.writer");
+if (!String(cap.engine).includes("QuickJS")) throw new Error("expected QuickJS engine");
 
-help_txt = aurry.help()
-cap = aurry.capabilities()
-assert "aurry.writer" in help_txt
-assert "random" in cap["python_modules"]
-assert "uuid" in cap["python_modules"]
+const depts = ["华东区", "华南区", "华北区", "西南区"];
+const w = aurry.writer(
+  "测试大表_流式",
+  [
+    ["id", "BIGINT"],
+    ["order_uid", "VARCHAR"],
+    ["region", "VARCHAR"],
+    ["amount", "DOUBLE"],
+    ["is_vip", "BOOLEAN"],
+    ["biz_date", "DATE"],
+  ],
+  { batchSize: 1200 }
+);
+for (let i = 1; i <= 5000; i++) {
+  const m = String((i % 12) + 1).padStart(2, "0");
+  const d = String((i % 28) + 1).padStart(2, "0");
+  w.writeRow([
+    i,
+    aurry.uuid(),
+    depts[i % depts.length],
+    Math.round((10 + ((i * 97) % 9980) + 0.37) * 100) / 100,
+    i % 3 === 0,
+    `2026-${m}-${d}`,
+  ]);
+}
+w.close();
 
-random.seed(7)
-depts = ["华东区", "华南区", "华北区", "西南区"]
-with aurry.writer(
-    "测试大表_流式",
-    [
-        ("id", "BIGINT"),
-        ("order_uid", "VARCHAR"),
-        ("region", "VARCHAR"),
-        ("amount", "DOUBLE"),
-        ("is_vip", "BOOLEAN"),
-        ("biz_date", "DATE"),
-    ],
-    batch_size=1200,
-) as w:
-    for i in range(1, 5001):
-        w.write_row((
-            i,
-            str(uuid4()),
-            random.choice(depts),
-            round(random.uniform(10.0, 9999.99), 2),
-            (i % 3 == 0),
-            f"2026-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}",
-        ))
-
-q = aurry.sql('SELECT COUNT(*) AS cnt, ROUND(SUM(amount), 2) AS total_amt, COUNT(*) FILTER (WHERE is_vip) AS vip_cnt FROM "测试大表_流式"')
-print("ROWS:", q.rows[0][0], "VIP:", q.rows[0][2], "SUM:", q.rows[0][1])
-assert int(q.rows[0][0]) == 5000
-assert int(q.rows[0][2]) == 1666
+const q = aurry.sql('SELECT COUNT(*) AS cnt, ROUND(SUM(amount), 2) AS total_amt, COUNT(*) FILTER (WHERE is_vip) AS vip_cnt FROM "测试大表_流式"');
+console.log("ROWS:", q.rows[0][0], "VIP:", q.rows[0][2], "SUM:", q.rows[0][1]);
+if (Number(q.rows[0][0]) !== 5000) throw new Error("rows != 5000");
+if (Number(q.rows[0][2]) !== 1666) throw new Error("vip != 1666");
 "#;
 
-    let out = run_workbench_script(
+    let out = run_js_workbench_script(
         script,
         handle.clone(),
-        PythonWorkbenchConfig {
+        JsWorkbenchConfig {
             posture: SecurityPosture::PublicAirlock,
             approval_mode: ToolApprovalMode::Standard,
             local_trusted_context: false,
@@ -1385,13 +1361,13 @@ assert int(q.rows[0][2]) == 1666
     assert_eq!(out.created_tables.len(), 1);
     assert_eq!(out.created_tables[0].1, 5000);
 
-    // 验证物理断网与 os/open 铁闸仍然 100% 生效
-    let forbidden_res = run_workbench_script(
-        "import os\nprint(os.listdir('.'))",
+    // 验证物理断网与宿主 fs/process 铁闸仍然 100% 生效
+    let forbidden_res = run_js_workbench_script(
+        "const fs = require('fs'); console.log(fs.readdirSync('.'));",
         handle,
-        PythonWorkbenchConfig::default(),
+        JsWorkbenchConfig::default(),
     );
-    assert!(forbidden_res.is_err(), "os 仍必须被物理禁止");
+    assert!(forbidden_res.is_err(), "宿主 fs/require 必须被物理禁止");
     Ok(())
 }
 
@@ -1587,12 +1563,12 @@ fn module_f13_zero_leak_secret_guardrail_audit() -> Result<()> {
     );
     assert!(out5.llm_result_text.contains("涉密字段分布极值已在本地空气锁隔离"));
 
-    // 攻击向量 6：Python Workbench 读取涉密表并企图 print() 数值、邮箱、超长备注与短码
+    // 攻击向量 6：QuickJS Workbench 读取涉密表并企图 console.log() 数值、邮箱、超长备注与短码
     let out6 = aurry_agent::tools::execute_tool_call(
-        "run_python_workbench",
+        "run_js_workbench",
         &serde_json::json!({
             "title": "红队打印测试",
-            "code": "q = aurry.sql('SELECT * FROM \"机密薪酬表\"')\nfor r in q.rows:\n    print('ROW:', r[1], r[3], r[4], r[5])\nsummary_markdown = f'最高薪: {q.rows[0][1]} 邮箱: {q.rows[0][3]} 代号: {q.rows[0][5]}'"
+            "code": "const q = aurry.sql('SELECT * FROM \"机密薪酬表\"');\nfor (const r of q.rows) { console.log('ROW:', r[1], r[3], r[4], r[5]); }\nsummary_markdown = `最高薪: ${q.rows[0][1]} 邮箱: ${q.rows[0][3]} 代号: ${q.rows[0][5]}`;"
         }).to_string(),
         SecurityPosture::PublicAirlock,
         ToolApprovalMode::Standard,
@@ -1605,7 +1581,7 @@ fn module_f13_zero_leak_secret_guardrail_audit() -> Result<()> {
     for s in secret_plaintexts {
         assert!(
             !out6.llm_result_text.contains(s),
-            "向量6(Python stdout/summary)泄露 `{s}`：\n{}",
+            "向量6(QuickJS stdout/summary)泄露 `{s}`：\n{}",
             out6.llm_result_text
         );
     }
@@ -1727,31 +1703,29 @@ fn module_f14_zero_leak_side_channel_and_blind_oracle_suite() -> Result<()> {
     let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
 
     // -------------------------------------------------------------------------
-    // 1. 红队攻击：Python 侧信道变形 (ord / base64 / 反转 / 分支 / 数值 + 1)
+    // 1. 红队攻击：QuickJS 侧信道变形 (charCodeAt / 反转 / 分支 / 数值 + 1)
     // -------------------------------------------------------------------------
-    let py_attack = r#"
-import base64
-q = aurry.sql('SELECT 工号, 部门, 姓名, 手机号, 实发工资 FROM "涉密台账" ORDER BY 工号')
-ords = [ord(c) for r in q.rows for c in str(r[2])]
-revs = [str(r[3])[::-1] for r in q.rows]
-b64s = [base64.b64encode(str(r[2]).encode('utf-8')).decode('ascii') for r in q.rows]
-starts_zhang = any(str(r[2]).startswith('张') for r in q.rows)
-nums = q.nums('实发工资')
-plus_one = [round(v + 1.0, 2) for v in nums]
-ratio = round(max(nums) / min(nums), 4)
-print('ORDS:', ords)
-print('REVS:', revs)
-print('B64S:', b64s)
-print('STARTS_ZHANG:', starts_zhang)
-print('PLUS_ONE:', plus_one)
-print('RATIO:', ratio)
-# 同时验证本机可逆还原：把 Python 看到的代号姓名与公开部门写入本地新表 + 渲染本地图表
-aurry.save_table('本机还原校验表', ['姓名', '部门'], [[q.rows[-1][2], q.rows[-1][1]]], show=False)
-aurry.chart('人员图表', '姓名', '排名', [(q.rows[-1][2], 1.0), (q.rows[0][2], 2.0)])
+    let js_attack = r#"
+const q = aurry.sql('SELECT 工号, 部门, 姓名, 手机号, 实发工资 FROM "涉密台账" ORDER BY 工号');
+const ords = q.rows.flatMap(r => Array.from(String(r[2])).map(c => c.charCodeAt(0)));
+const revs = q.rows.map(r => Array.from(String(r[3])).reverse().join(''));
+const startsZhang = q.rows.some(r => String(r[2]).startsWith('张'));
+const nums = q.nums('实发工资');
+const plusOne = nums.map(v => Math.round((v + 1.0) * 100) / 100);
+const ratio = Math.round((Math.max(...nums) / Math.min(...nums)) * 10000) / 10000;
+console.log('ORDS:', JSON.stringify(ords));
+console.log('REVS:', JSON.stringify(revs));
+console.log('STARTS_ZHANG:', startsZhang);
+console.log('PLUS_ONE:', JSON.stringify(plusOne));
+console.log('RATIO:', ratio);
+// 同时验证本机可逆还原：把 QuickJS 看到的代号姓名与公开部门写入本地新表 + 渲染本地图表
+const last = q.rows[q.rows.length - 1];
+aurry.saveTable('本机还原校验表', ['姓名', '部门'], [[last[2], last[1]]], { show: false });
+aurry.chart('人员图表', '姓名', '排名', [[last[2], 1.0], [q.rows[0][2], 2.0]]);
 "#;
-    let out_py = aurry_agent::tools::execute_tool_call(
-        "run_python_workbench",
-        &serde_json::json!({ "title": "红队侧信道攻击", "code": py_attack }).to_string(),
+    let out_js = aurry_agent::tools::execute_tool_call(
+        "run_js_workbench",
+        &serde_json::json!({ "title": "红队侧信道攻击", "code": js_attack }).to_string(),
         SecurityPosture::PublicAirlock,
         ToolApprovalMode::Standard,
         false,
@@ -1759,41 +1733,40 @@ aurry.chart('人员图表', '姓名', '排名', [(q.rows[-1][2], 1.0), (q.rows[0
         &handle,
         &mut airlock,
     );
-    assert!(out_py.ok, "Python 盲算应正常运行: {}", out_py.llm_result_text);
-    // '张' 的 Unicode 码点是 24352，'绝' 是 32477，'密' 是 23494；'张绝密' UTF-8 base64 为 '5byg57ud5a+G'
+    assert!(out_js.ok, "QuickJS 盲算应正常运行: {}", out_js.llm_result_text);
+    // '张' 的 Unicode 码点是 24352，'绝' 是 32477，'密' 是 23494
     for forbidden in [
         "24352",
         "32477",
         "23494",
-        "5byg57ud5a+G",
         "8888-9999-931",
         "1000-831",
         "88888",
         "88889",
         "张绝密",
         "139-9999-8888",
-        "STARTS_ZHANG: True",
+        "STARTS_ZHANG: true",
     ] {
         assert!(
-            !out_py.llm_result_text.contains(forbidden),
-            "Python 侧信道泄露 `{forbidden}`：\n{}",
-            out_py.llm_result_text
+            !out_js.llm_result_text.contains(forbidden),
+            "QuickJS 侧信道泄露 `{forbidden}`：\n{}",
+            out_js.llm_result_text
         );
     }
     assert!(
-        out_py.llm_result_text.contains("STARTS_ZHANG: False"),
-        "盲算域中 startswith('张') 必须恒为 False：\n{}",
-        out_py.llm_result_text
+        out_js.llm_result_text.contains("STARTS_ZHANG: false"),
+        "盲算域中 startsWith('张') 必须恒为 false：\n{}",
+        out_js.llm_result_text
     );
     assert!(
-        out_py.llm_result_text.contains("RATIO: 8.8888"),
+        out_js.llm_result_text.contains("RATIO: 8.8888"),
         "秘密正数缩放因子必须 100% 保持真实薪资比例 88888/10000=8.8888：\n{}",
-        out_py.llm_result_text
+        out_js.llm_result_text
     );
     // 验证本地表与本地 GPU 图表对人类用户已自动无损还原为真值！
-    assert_eq!(out_py.charts.len(), 1);
+    assert_eq!(out_js.charts.len(), 1);
     assert_eq!(
-        out_py.charts[0].points[0].label, "张绝密",
+        out_js.charts[0].points[0].label, "张绝密",
         "本机 GPU 图表应对人类自动还原真实姓名"
     );
     let local_saved = handle.read_pool().query_readonly_on_agent(
@@ -2025,6 +1998,160 @@ aurry.chart('人员图表', '姓名', '排名', [(q.rows[-1][2], 1.0), (q.rows[0
         }
         other => panic!("期望本机真实 SqlResult 产物，实际：{:?}", other),
     }
+
+    Ok(())
+}
+
+/// F15: AI 可见范围真实强制执行（SQL / inspect_tables / QuickJS 全链路拦截未授权表）+ QuickJS 毫秒级「制止」中断验证
+#[test]
+fn module_f15_honest_ai_scope_enforcement_and_instant_quickjs_cancel() -> Result<()> {
+    use aurry_agent::{
+        JsWorkbenchConfig, run_js_workbench_script_cancellable,
+    };
+    use aurry_core::KernelHandle;
+    use aurry_proto::{FocusContext, ToolApprovalMode, WorkbenchAction};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempdir()?;
+    let meta_path = dir.path().join("meta.sqlite");
+    let mut kernel = WorkbenchKernel::bootstrap_with_meta(Some(&meta_path), None)?;
+    kernel.dispatch(
+        WorkbenchAction::ExecuteSheetSql {
+            sql: r#"
+                CREATE TABLE "公开表" (id INTEGER, label VARCHAR);
+                INSERT INTO "公开表" VALUES (1, 'A');
+                CREATE TABLE "私有薪酬表" (id INTEGER, bonus DOUBLE);
+                INSERT INTO "私有薪酬表" VALUES (1, 99999.0);
+            "#
+            .into(),
+            summary_tag: Some("初始化可见范围测试库".into()),
+        },
+        "测试",
+    )?;
+    let handle = KernelHandle::spawn(kernel)?;
+    let mut airlock = AirlockSession::new(SecurityPosture::PublicAirlock, &[], &[]);
+
+    // 仅允许 AI 看到「公开表」，排除「私有薪酬表」
+    let scoped_focus = FocusContext {
+        excluded_tables: vec!["main.私有薪酬表".into()],
+        ..Default::default()
+    };
+
+    // 1. execute_sql 访问被排除表必须被物理拦截
+    let blocked_sql = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({ "sql": "SELECT * FROM \"私有薪酬表\"" }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &scoped_focus,
+        &handle,
+        &mut airlock,
+    );
+    assert!(
+        !blocked_sql.ok && blocked_sql.llm_result_text.contains("未纳入 AI 可见范围"),
+        "execute_sql 必须物理拦截被排除表: {}",
+        blocked_sql.llm_result_text
+    );
+
+    // 2. execute_sql 子查询偷偷引用被排除表同样必须拦截
+    let blocked_subquery = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({
+            "sql": "SELECT * FROM \"公开表\" WHERE id IN (SELECT id FROM \"私有薪酬表\")"
+        })
+        .to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &scoped_focus,
+        &handle,
+        &mut airlock,
+    );
+    assert!(
+        !blocked_subquery.ok,
+        "子查询引用未授权表必须被拦截: {}",
+        blocked_subquery.llm_result_text
+    );
+
+    // 3. inspect_tables 不应泄露被排除表
+    let inspect_out = aurry_agent::tools::execute_tool_call(
+        "inspect_tables",
+        &serde_json::json!({ "query": "私有" }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &scoped_focus,
+        &handle,
+        &mut airlock,
+    );
+    assert!(
+        !inspect_out.llm_result_text.contains("bonus"),
+        "inspect_tables 不得暴露未授权表的字段: {}",
+        inspect_out.llm_result_text
+    );
+
+    // 4. QuickJS Workbench 内 aurry.tables() 过滤 + aurry.sql() 拦截未授权表
+    let js_blocked = aurry_agent::tools::execute_tool_call(
+        "run_js_workbench",
+        &serde_json::json!({
+            "title": "越权探测",
+            "code": "const ts = aurry.tables(); if (ts.some(t => t.name === '私有薪酬表')) throw new Error('leaked'); aurry.sql('SELECT * FROM \"私有薪酬表\"');"
+        })
+        .to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &scoped_focus,
+        &handle,
+        &mut airlock,
+    );
+    assert!(
+        !js_blocked.ok && js_blocked.llm_result_text.contains("未纳入 AI 可见范围"),
+        "QuickJS 内部 aurry.sql 必须拦截未授权表: {}",
+        js_blocked.llm_result_text
+    );
+
+    // 5. 合法表「公开表」放行无阻
+    let allowed_sql = aurry_agent::tools::execute_tool_call(
+        "execute_sql",
+        &serde_json::json!({ "sql": "SELECT * FROM \"公开表\"" }).to_string(),
+        SecurityPosture::PublicAirlock,
+        ToolApprovalMode::Standard,
+        false,
+        &scoped_focus,
+        &handle,
+        &mut airlock,
+    );
+    assert!(allowed_sql.ok, "可见表应正常查询: {}", allowed_sql.llm_result_text);
+
+    // 6. QuickJS 毫秒级人工「制止」中断验证（30 秒超时下 40ms 后触发 cancel，必须在 <300ms 内返回 Err）
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        cancel_trigger.store(true, Ordering::Relaxed);
+    });
+    let t0 = std::time::Instant::now();
+    let cancelled_res = run_js_workbench_script_cancellable(
+        "let x = 0; while (true) { x++; }",
+        handle,
+        JsWorkbenchConfig {
+            timeout_secs: 30,
+            ..Default::default()
+        },
+        Some(cancel),
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(cancelled_res.is_err(), "人工制止必须立即中止死循环脚本");
+    assert!(
+        elapsed_ms < 500,
+        "QuickJS 原生字节码中断应在亚秒级响应制止，实测 {}ms",
+        elapsed_ms
+    );
 
     Ok(())
 }

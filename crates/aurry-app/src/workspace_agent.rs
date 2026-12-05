@@ -1,12 +1,12 @@
-//! 工作区 · 智能助手多会话持久化、流式推理调度、Python 配方与底部指令舱提交
+//! 工作区 · 智能助手多会话持久化、流式推理调度、0 Token JS 配方与底部指令舱提交
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aurry_agent::{
-    AgentArtifactPayload, AgentEvent, AgentSessionState, PythonWorkbenchConfig,
-    ToolApprovalDecision, infer_chart_spec_from_table, run_workbench_script_cancellable,
+    AgentArtifactPayload, AgentEvent, AgentSessionState, JsWorkbenchConfig,
+    ToolApprovalDecision, infer_chart_spec_from_table, run_js_workbench_script_cancellable,
 };
 use aurry_core::KernelHandle;
 use aurry_proto::{
@@ -19,9 +19,9 @@ use parking_lot::Mutex;
 
 use crate::agent_view::{
     AgentArtifact, AgentExecutionStep, AgentRightTab, AgentSessionRecord, AgentStepTrace,
-    AgentTurnRecord, PendingToolApproval, PendingUserDecision,
+    AgentTurnRecord, PendingToolApproval, PendingUserDecision, TraceStatus,
 };
-use crate::workspace::{AurryWorkspace, CodeChamberMode, HeavyOpKind};
+use crate::workspace::{AurryWorkspace, HeavyOpKind};
 use crate::workspace_state::RunningAgentSession;
 
 impl AurryWorkspace {
@@ -257,7 +257,6 @@ impl AurryWorkspace {
         if trimmed.is_empty() {
             return;
         }
-        self.sheet.code_chamber_mode = CodeChamberMode::Sql;
         self.sheet.sql_pane_open = true;
         self.sheet.sql_editor.update(cx, |ed, cx| {
             ed.set_value(trimmed.clone(), window, cx);
@@ -272,34 +271,8 @@ impl AurryWorkspace {
         self.show_ephemeral_toast("已载入 SQL 至工作台编辑器（⌘↵ / Ctrl+Enter 即可复现运行）", cx);
     }
 
-    /// 将任意步骤或 Markdown 代码块中的 Python 剧本一键载入本地 Python 编辑器并切至数据表视图微调复跑
-    pub(crate) fn load_python_into_editor_and_open(
-        &mut self,
-        script: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let trimmed = script.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.sheet.code_chamber_mode = CodeChamberMode::Python;
-        self.sheet.sql_pane_open = true;
-        self.sheet.python_editor.update(cx, |ed, cx| {
-            ed.set_value(trimmed.clone(), window, cx);
-            ed.focus(window, cx);
-        });
-        self.apply_action(
-            WorkbenchAction::SwitchStage(SpatialStage::Sheet),
-            "用户",
-            window,
-            cx,
-        );
-        self.show_ephemeral_toast("已载入 Python 剧本至代码舱（⌘↵ / Ctrl+Enter 零 Token 本地复跑）", cx);
-    }
-
-    /// 将任意已验证的 Python 剧本一键固化为 0 Token 本地可复跑配方（`/配方名`）
-    pub(crate) fn save_python_script_as_recipe(
+    /// 将 AI 生成并已验证的 QuickJS 剧本一键固化为 0 Token 本地可复跑配方（`/配方名`）
+    pub(crate) fn save_script_as_recipe(
         &mut self,
         suggested_title: &str,
         script: String,
@@ -312,9 +285,10 @@ impl AurryWorkspace {
         }
         let clean_name: String = suggested_title
             .trim()
-            .trim_start_matches("Python 剧本 · ")
-            .trim_start_matches("Python Workbench · ")
-            .trim_start_matches("RustPython 离线清洗 → ")
+            .trim_start_matches("QuickJS 剧本 · ")
+            .trim_start_matches("QuickJS 分析剧本 · ")
+            .trim_start_matches("QuickJS 离线清洗 → ")
+            .trim_start_matches("JS 剧本 · ")
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '/')
             .take(14)
@@ -325,7 +299,7 @@ impl AurryWorkspace {
             format!("/{}", clean_name)
         };
         let desc = if suggested_title.trim().is_empty() {
-            "0 Token 本地可复跑 Python 配方".to_string()
+            "0 Token 本地可复跑 JS 配方".to_string()
         } else {
             format!("0 Token 配方 · {}", suggested_title.trim())
         };
@@ -345,8 +319,8 @@ impl AurryWorkspace {
         );
     }
 
-    /// 0 Token 本地确定性复跑已固化的 Python 配方（零网络出境、毫秒执行、产物与图表完整沉淀进星轨记录）
-    pub(crate) fn execute_python_recipe_directly(
+    /// 0 Token 本地确定性复跑已固化的 QuickJS 配方（零网络出境、毫秒执行、支持随时点击「制止」秒断）
+    pub(crate) fn execute_script_recipe_directly(
         &mut self,
         trigger: String,
         description: String,
@@ -354,6 +328,7 @@ impl AurryWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stop_active_agent_stream(cx);
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -373,7 +348,7 @@ impl AurryWorkspace {
             timestamp_label: clock_lbl,
             focused_table_label: focused_tbl_lbl,
             thinking: String::new(),
-            response: format!("正在本地 RustPython 沙箱中 0 Token 复跑配方 **{}**…", trigger),
+            response: format!("正在本地 QuickJS 沙箱中 0 Token 复跑配方 **{}**…", trigger),
             is_streaming: true,
             error: None,
             traces: vec![AgentStepTrace::running(
@@ -382,12 +357,12 @@ impl AurryWorkspace {
             )],
             execution_steps: vec![AgentExecutionStep {
                 step_no: 1,
-                tool_name: "run_python_workbench".into(),
+                tool_name: "run_js_workbench".into(),
                 label: format!("0 Token 配方 · {}", trigger),
                 risk: aurry_proto::ToolRiskLevel::L1Reversible,
                 ok: true,
                 is_running: true,
-                detail: "本地沙箱执行中…".into(),
+                detail: "本地 QuickJS 沙箱执行中…".into(),
                 elapsed_ms: None,
                 input_code: Some(script.clone()),
                 artifact: None,
@@ -411,14 +386,12 @@ impl AurryWorkspace {
         cx.notify();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.sheet.python_running = true;
-        self.sheet.python_started_at = Some(Instant::now());
-        self.sheet.python_cancel_flag = Some(cancel_flag.clone());
-        let op_id = self.begin_heavy_op(format!("正在运行配方 {}…", trigger), HeavyOpKind::Python, cx);
+        self.agent.local_recipe_cancel = Some((turn_id, cancel_flag.clone()));
+        let op_id = self.begin_heavy_op(format!("正在运行配方 {}…", trigger), HeavyOpKind::Script, cx);
 
         let kernel = self.kernel.clone();
         let script_bg = script.clone();
-        let cfg = PythonWorkbenchConfig {
+        let cfg = JsWorkbenchConfig {
             posture: aurry_proto::SecurityPosture::TrustedIntranet,
             approval_mode: self.snapshot.settings.llm_config.tool_approval_mode,
             local_trusted_context: true,
@@ -427,32 +400,38 @@ impl AurryWorkspace {
             ..Default::default()
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let k_for_py = kernel.clone();
+        let k_for_js = kernel.clone();
+        let cancel_for_thread = cancel_flag.clone();
         let _ = std::thread::Builder::new()
-            .name("aurry-py-recipe-runner".into())
+            .name("aurry-js-recipe-runner".into())
             .spawn(move || {
-                let res = run_workbench_script_cancellable(
+                let res = run_js_workbench_script_cancellable(
                     &script_bg,
-                    k_for_py,
+                    k_for_js,
                     cfg,
-                    Some(cancel_flag),
+                    Some(cancel_for_thread),
                 );
                 let _ = tx.send(res);
             });
 
-        self.tasks.python_slot.replace(cx.spawn_in(window, async move |this, cx| {
+        self.tasks.script_recipe_slot.replace(cx.spawn_in(window, async move |this, cx| {
             match rx.await {
                 Ok(res) => {
-                    let next_snap = if res.as_ref().is_ok_and(|o| o.snapshot_mutated) {
+                    let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+                    let next_snap = if !was_cancelled && res.as_ref().is_ok_and(|o| o.snapshot_mutated) {
                         kernel.snapshot().await.ok()
                     } else {
                         None
                     };
                     let _ = this.update_in(cx, |this, _window, cx| {
-                        this.sheet.python_running = false;
-                        this.sheet.python_started_at = None;
-                        this.sheet.python_cancel_flag = None;
+                        if this.agent.local_recipe_cancel.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                            this.agent.local_recipe_cancel = None;
+                        }
                         this.end_heavy_op(op_id, cx);
+                        if was_cancelled {
+                            cx.notify();
+                            return;
+                        }
                         match res {
                         Ok(out) => {
                             let action_summaries: Vec<String> = out
@@ -498,7 +477,7 @@ impl AurryWorkspace {
                                 ));
                             }
 
-                            let art = AgentArtifact::PythonWorkbenchResult {
+                            let art = AgentArtifact::JsWorkbenchResult {
                                 title: trigger.clone(),
                                 script: script.clone(),
                                 action_summaries,
@@ -514,6 +493,7 @@ impl AurryWorkspace {
                             let last_chart = out.charts.last().cloned();
                             if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
                                 t.is_streaming = false;
+                                t.current_phase = aurry_agent::HarnessPhase::Completed;
                                 t.response = reply_lines.join("\n");
                                 t.traces = vec![AgentStepTrace::done_tool(
                                     format!("0 Token 配方 · {}", trigger),
@@ -551,6 +531,7 @@ impl AurryWorkspace {
                             let msg = format!("{}", e);
                             if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
                                 t.is_streaming = false;
+                                t.current_phase = aurry_agent::HarnessPhase::Failed;
                                 t.error = Some(msg.clone());
                                 t.response = format!("配方 **{}** 本地复跑出错：{}", trigger, msg);
                                 t.traces = vec![AgentStepTrace::error(
@@ -563,7 +544,7 @@ impl AurryWorkspace {
                                     st.detail = msg;
                                 }
                             }
-                            }
+                        }
                         }
                         this.persist_active_agent_session();
                         cx.notify();
@@ -571,13 +552,15 @@ impl AurryWorkspace {
                 }
                 Err(_) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
-                        this.sheet.python_running = false;
-                        this.sheet.python_started_at = None;
-                        this.sheet.python_cancel_flag = None;
+                        if this.agent.local_recipe_cancel.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                            this.agent.local_recipe_cancel = None;
+                        }
                         this.end_heavy_op(op_id, cx);
-                        if let Some(t) = this.agent.agent_turns.get_mut(turn_idx) {
+                        if !cancel_flag.load(Ordering::Relaxed)
+                            && let Some(t) = this.agent.agent_turns.get_mut(turn_idx)
+                        {
                             t.is_streaming = false;
-                            t.error = Some("Python 沙箱通道意外中断".into());
+                            t.error = Some("QuickJS 沙箱通道意外中断".into());
                         }
                         cx.notify();
                     });
@@ -726,12 +709,14 @@ impl AurryWorkspace {
         }
     }
 
-    /// 随时毫秒级中止「当前会话」正在流式输出的 Agent 推理（不影响其他后台并发运行的会话！）
+    /// 随时 0ms 物理制止「当前会话」正在执行的 AI 推理、HTTP 流、QuickJS 剧本、DuckDB 查询或挂起问询/审批
     pub(crate) fn stop_active_agent_stream(&mut self, cx: &mut Context<Self>) {
         let active_uid = self.agent.active_agent_session_uid.clone();
+        let mut stopped_any = false;
         if let Some(running) = self.agent.running_sessions.remove(&active_uid) {
-            running.cancel.store(true, Ordering::Relaxed);
-            // 仅当无其他并发会话在跑时才物理打断共享 agent_conn，避免误伤后台并发会话
+            // 同步触发 AtomicBool + tokio CancellationToken：0ms 断开 SSE / reqwest / QuickJS / ask_user / approval
+            running.cancel.cancel();
+            stopped_any = true;
             if self.agent.running_sessions.is_empty() {
                 self.tasks.agent_stream_ticker_slot.cancel();
                 self.kernel.interrupt_agent();
@@ -740,18 +725,70 @@ impl AurryWorkspace {
                 }
             }
         }
-        let mut stopped_any = false;
+        if let Some((_, recipe_flag)) = self.agent.local_recipe_cancel.take() {
+            recipe_flag.store(true, Ordering::Relaxed);
+            self.tasks.script_recipe_slot.cancel();
+            self.kernel.interrupt_agent();
+            self.kernel.interrupt_write();
+            if self
+                .tasks
+                .active_heavy_op
+                .as_ref()
+                .is_some_and(|op| op.kind == HeavyOpKind::Script)
+            {
+                self.tasks.active_heavy_op = None;
+                self.tasks.heavy_op_slot.cancel();
+            }
+            stopped_any = true;
+        }
         if let Some(last) = self.agent.agent_turns.last_mut()
-            && last.is_streaming
+            && (last.is_streaming
+                || last
+                    .pending_decision
+                    .as_ref()
+                    .is_some_and(|d| d.answered_choice.is_none())
+                || last
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.decision_receipt.is_none()))
         {
             last.is_streaming = false;
+            last.current_phase = aurry_agent::HarnessPhase::Cancelled;
             stopped_any = true;
+            for tr in &mut last.traces {
+                if tr.status == TraceStatus::Running {
+                    tr.status = TraceStatus::Info;
+                    tr.detail = "已手动制止".into();
+                }
+            }
+            for step in &mut last.execution_steps {
+                if step.is_running {
+                    step.is_running = false;
+                    step.ok = false;
+                    step.detail = "已手动制止".into();
+                }
+            }
+            if let Some(ref mut dec) = last.pending_decision
+                && dec.answered_choice.is_none()
+            {
+                dec.answered_choice = Some("已手动制止".into());
+                let _ = dec.reply_tx.lock().take();
+            }
+            if let Some(ref mut appr) = last.pending_approval
+                && appr.decision_receipt.is_none()
+            {
+                appr.decision_receipt = Some("已手动制止".into());
+                if let Some(tx) = appr.reply_tx.lock().take() {
+                    let _ = tx.send(ToolApprovalDecision::Reject(Some("用户已手动制止".into())));
+                }
+            }
             if last.response.trim().is_empty() {
-                last.response = "已按要求中止本轮生成。".into();
+                last.response = "已按要求制止本轮生成。".into();
             }
         }
         if stopped_any {
             self.persist_active_agent_session();
+            self.show_ephemeral_toast("已制止 AI 执行", cx);
         }
         cx.notify();
     }
@@ -819,6 +856,7 @@ impl AurryWorkspace {
             self.kernel.clone(),
         );
         let cancel_for_map = cancel.clone();
+        let cancel_for_ui = cancel.clone();
         // 轻量 1s 计时器：只要有任意星轨会话在并发运行即活跃，让慢思考模型实时显示秒表
         self.tasks.agent_stream_ticker_slot.replace(cx.spawn(async move |this, cx| {
             loop {
@@ -846,6 +884,9 @@ impl AurryWorkspace {
         let task = cx.spawn_in(window, async move |this, cx| {
             // 统一并发宪章：使用 tokio::sync::mpsc 事件驱动 `.await`（0 空转轮询），并在收到首条事件后合批排空
             while let Some(first_ev) = rx.recv().await {
+                if cancel_for_ui.is_cancelled() {
+                    break;
+                }
                 let mut batch = vec![first_ev];
                 while let Ok(ev) = rx.try_recv() {
                     batch.push(ev);
@@ -855,6 +896,10 @@ impl AurryWorkspace {
                     let mut finished_turn = false;
                     let mut refresh_snap_async = false;
                     let _ = this.update_in(cx, |this, _window, cx| {
+                        if cancel_for_ui.is_cancelled() {
+                            finished_turn = true;
+                            return;
+                        }
                         let is_foreground = this.agent.active_agent_session_uid == uid_loop;
                         let mut needs_snap_refresh = false;
                         let mut stream_grew = false;
@@ -1017,7 +1062,7 @@ impl AurryWorkspace {
                                                 total_rows,
                                                 elapsed_ms,
                                             },
-                                            AgentArtifactPayload::PythonCleanResult {
+                                            AgentArtifactPayload::JsCleanResult {
                                                 table_name,
                                                 script,
                                                 headers,
@@ -1025,7 +1070,7 @@ impl AurryWorkspace {
                                                 total_rows,
                                                 stdout_log,
                                                 elapsed_ms,
-                                            } => AgentArtifact::PythonCleanResult {
+                                            } => AgentArtifact::JsCleanResult {
                                                 table_name,
                                                 script,
                                                 headers,
@@ -1034,7 +1079,7 @@ impl AurryWorkspace {
                                                 stdout_log,
                                                 elapsed_ms,
                                             },
-                                            AgentArtifactPayload::PythonWorkbenchResult {
+                                            AgentArtifactPayload::JsWorkbenchResult {
                                                 title,
                                                 script,
                                                 action_summaries,
@@ -1046,7 +1091,7 @@ impl AurryWorkspace {
                                                 stdout_log,
                                                 tainted_secret_columns,
                                                 elapsed_ms,
-                                            } => AgentArtifact::PythonWorkbenchResult {
+                                            } => AgentArtifact::JsWorkbenchResult {
                                                 title,
                                                 script,
                                                 action_summaries,
@@ -1082,25 +1127,25 @@ impl AurryWorkspace {
                                                         Some(sql.clone()),
                                                         Some(*elapsed_ms),
                                                     ),
-                                                    AgentArtifact::PythonCleanResult {
+                                                    AgentArtifact::JsCleanResult {
                                                         table_name,
                                                         script,
                                                         elapsed_ms,
                                                         ..
                                                     } => (
-                                                        "run_python_cleaning".to_string(),
-                                                        format!("Python 清洗 → {}", table_name),
+                                                        "run_js_cleaning".to_string(),
+                                                        format!("QuickJS 清洗 → {}", table_name),
                                                         Some(script.clone()),
                                                         Some(*elapsed_ms),
                                                     ),
-                                                    AgentArtifact::PythonWorkbenchResult {
+                                                    AgentArtifact::JsWorkbenchResult {
                                                         title,
                                                         script,
                                                         elapsed_ms,
                                                         ..
                                                     } => (
-                                                        "run_python_workbench".to_string(),
-                                                        format!("Python 剧本 · {}", title),
+                                                        "run_js_workbench".to_string(),
+                                                        format!("QuickJS 剧本 · {}", title),
                                                         Some(script.clone()),
                                                         Some(*elapsed_ms),
                                                     ),
@@ -1130,7 +1175,7 @@ impl AurryWorkspace {
                                 }
                                 AgentEvent::ChartReady(spec) => {
                                     if let Some(t) = this.session_turn_mut(&uid_loop, turn_id) {
-                                        // 挂载到最新执行步骤，支持单步 Python 剧本连续产出多张交互图表！
+                                        // 挂载到最新执行步骤，支持单步 QuickJS 剧本连续产出多张交互图表！
                                         if let Some(step) = t.execution_steps.last_mut() {
                                             step.charts.push(spec.clone());
                                         }
@@ -1570,7 +1615,7 @@ impl AurryWorkspace {
             return;
         }
 
-        // 0. 个人 `/口令` 结晶自动展开：若为 0 Token Python 配方则直接本地毫秒复跑，绝不消耗云端 Token！
+        // 0. 个人 `/口令` 结晶自动展开：若为 0 Token JS 配方则直接本地毫秒复跑，绝不消耗云端 Token！
         let expanded_owned: String;
         let input: &str = if trimmed_in.starts_with('/') {
             let mut parts = trimmed_in.splitn(2, char::is_whitespace);
@@ -1584,7 +1629,7 @@ impl AurryWorkspace {
                 .cloned()
             {
                 if skill.kind == aurry_proto::SkillKind::PythonRecipe {
-                    self.execute_python_recipe_directly(
+                    self.execute_script_recipe_directly(
                         skill.trigger,
                         skill.description,
                         skill.prompt_template,
@@ -1777,7 +1822,7 @@ impl AurryWorkspace {
                 reply = format!("已在右侧展开「{}」统计分布。", col);
             }
         } else {
-            // 2. 全部自然语言分析、多步清洗、Python 沙箱、跨表对账、异常诊断 => 直通 M4 流式 Agent Harness！
+            // 2. 全部自然语言分析、多步清洗、QuickJS 沙箱、跨表对账、异常诊断 => 直通 M4 流式 Agent Harness！
             self.launch_streaming_agent_turn(input.to_string(), window, cx);
             return;
         }
@@ -1798,13 +1843,13 @@ impl AurryWorkspace {
                 sample_rows,
                 ..
             } => infer_chart_spec_from_table("查询结果可视化", headers, sample_rows),
-            AgentArtifact::PythonCleanResult {
+            AgentArtifact::JsCleanResult {
                 table_name,
                 headers,
                 sample_rows,
                 ..
             } => infer_chart_spec_from_table(table_name, headers, sample_rows),
-            AgentArtifact::PythonWorkbenchResult {
+            AgentArtifact::JsWorkbenchResult {
                 title,
                 headers,
                 sample_rows,
@@ -1823,25 +1868,25 @@ impl AurryWorkspace {
                     Some(sql.clone()),
                     Some(*elapsed_ms),
                 ),
-                Some(AgentArtifact::PythonCleanResult {
+                Some(AgentArtifact::JsCleanResult {
                     table_name,
                     script,
                     elapsed_ms,
                     ..
                 }) => (
-                    "run_python_cleaning".to_string(),
-                    format!("Python 清洗 → {}", table_name),
+                    "run_js_cleaning".to_string(),
+                    format!("QuickJS 清洗 → {}", table_name),
                     Some(script.clone()),
                     Some(*elapsed_ms),
                 ),
-                Some(AgentArtifact::PythonWorkbenchResult {
+                Some(AgentArtifact::JsWorkbenchResult {
                     title,
                     script,
                     elapsed_ms,
                     ..
                 }) => (
-                    "run_python_workbench".to_string(),
-                    format!("Python 剧本 · {}", title),
+                    "run_js_workbench".to_string(),
+                    format!("QuickJS 剧本 · {}", title),
                     Some(script.clone()),
                     Some(*elapsed_ms),
                 ),

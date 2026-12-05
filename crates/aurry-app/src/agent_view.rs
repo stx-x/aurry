@@ -6,7 +6,6 @@ use aurry_proto::{
     format_token_count_short,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::tooltip::Tooltip;
@@ -121,7 +120,8 @@ pub(crate) enum AgentArtifact {
         total_rows: u64,
         elapsed_ms: u64,
     },
-    PythonCleanResult {
+    #[serde(alias = "PythonCleanResult")]
+    JsCleanResult {
         table_name: String,
         script: String,
         headers: Vec<String>,
@@ -130,7 +130,8 @@ pub(crate) enum AgentArtifact {
         stdout_log: String,
         elapsed_ms: u64,
     },
-    PythonWorkbenchResult {
+    #[serde(alias = "PythonWorkbenchResult")]
+    JsWorkbenchResult {
         title: String,
         script: String,
         action_summaries: Vec<String>,
@@ -757,9 +758,8 @@ impl AurryWorkspace {
                 .into_any_element()
         };
 
-        let right_stage = self
-            .render_holographic_right_stage(selected_turn, pal, ts, cx)
-            .into_any_element();
+        let right_w = self.agent.agent_right_pane_width.clamp(340.0, 780.0);
+        let is_resizing_right = self.agent.agent_right_pane_resizing.is_some();
 
         div()
             .size_full()
@@ -775,27 +775,61 @@ impl AurryWorkspace {
                 ))
             })
             .child(
+                // 确定性像素直出弹性双栏（取代 h_resizable 挂载首帧 on_prepaint 重排，彻底消除进入沉浸舱闪动）
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(
-                        h_resizable("agent-stellar-split")
-                            .with_state(&self.agent.agent_resizable_state)
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(460.0)..Pixels::MAX)
-                                    .child(center_stage),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .visible(right_open)
-                                    .size(px(468.0))
-                                    .size_range(px(360.0)..px(780.0))
-                                    .fixed()
-                                    .child(right_stage),
-                            ),
-                    ),
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(div().flex_1().min_w_0().h_full().child(center_stage))
+                    .when(right_open, |row| {
+                        let right_stage = self
+                            .render_holographic_right_stage(selected_turn, pal, ts, cx)
+                            .into_any_element();
+                        row.child(
+                            div()
+                                .id("agent-right-pane-resize-handle")
+                                .w(px(6.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .ml(px(-3.0))
+                                .mr(px(-3.0))
+                                .cursor_col_resize()
+                                .flex()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.agent.agent_right_pane_resizing = Some((
+                                            f32::from(ev.position.x),
+                                            this.agent.agent_right_pane_width,
+                                        ));
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h_full()
+                                        .bg(if is_resizing_right {
+                                            pal.accent
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(pal.accent_border)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(right_w))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(right_stage),
+                        )
+                    }),
             )
             // 按需呼出的悬浮毛玻璃会话线程抽屉
             .when(sess_menu_open, |el| {
@@ -1672,12 +1706,7 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let total_tbl = self.snapshot.folio_cards.len();
-        let visible_tbl = self
-            .snapshot
-            .folio_cards
-            .iter()
-            .filter(|c| !self.agent.ai_excluded_tables.contains(&c.table_ref.qualified_sql()))
-            .count();
+        let visible_tbl = total_tbl;
         let llm_cfg = &self.snapshot.settings.llm_config;
 
         let sample_prompts: Vec<(&'static str, String, &'static str)> =

@@ -9,13 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use aurry_agent::{AgentRuntime, AgentSessionState};
+use aurry_agent::{AgentCancelHandle, AgentRuntime, AgentSessionState};
 use aurry_proto::{
     AirlockDiffReport, AssetClassificationItem, ColumnProfile, ContextualChip, ExportFormat,
     LlmProbeReport, SchemaCompletionItem, SheetPage, SpatialStage, TableRef, TemporalGranularity,
 };
 use gpui_kit::component::input::{EditorState, InputState, TextareaState};
-use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::{Bounds, Entity, Pixels, ScrollHandle, Task, UniformListScrollHandle};
 use moka::sync::Cache;
@@ -25,20 +24,14 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_view::{AgentRightTab, AgentSessionRecord, AgentTurnRecord, ArtifactChartMode};
 use crate::control_view::SecuritySubTab;
 use crate::latest_task::LatestTask;
-use crate::workspace::{ActiveHeavyOp, CodeChamberMode, ControlSection, LiveGlobalFilterState, PythonEditorRunResult};
+use crate::workspace::{ActiveHeavyOp, ControlSection, LiveGlobalFilterState};
 
-/// 表格工作台领域状态：64 位双轴虚拟视口、2D 瓦片缓存、筛选/画像、Spotlight 与 SQL/Python 代码舱
+/// 表格工作台领域状态：64 位双轴虚拟视口、2D 瓦片缓存、筛选/画像、Spotlight 与纯净 SQL 代码舱
 pub(crate) struct SheetDomainState {
     pub(crate) focused_sheet_column: Option<String>,
     pub(crate) sql_pane_open: bool,
-    pub(crate) code_chamber_mode: CodeChamberMode,
     pub(crate) sql_editor: Entity<EditorState>,
-    pub(crate) python_editor: Entity<EditorState>,
     pub(crate) last_sql_error: Option<String>,
-    pub(crate) last_python_output: Option<PythonEditorRunResult>,
-    pub(crate) python_running: bool,
-    pub(crate) python_started_at: Option<Instant>,
-    pub(crate) python_cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) completion_items_shared: Arc<Mutex<Vec<SchemaCompletionItem>>>,
 
     pub(crate) open_filter_column: Option<(String, f32)>,
@@ -86,7 +79,7 @@ pub(crate) struct SheetDomainState {
 /// 单个并发运行中的后台星轨会话句柄（切换会话不中断；Drop 时自动回收 Task）
 pub(crate) struct RunningAgentSession {
     pub(crate) turn_id: usize,
-    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) cancel: AgentCancelHandle,
     pub(crate) started_at: Instant,
     pub(crate) _task: Task<()>,
 }
@@ -105,23 +98,30 @@ pub(crate) struct AgentDomainState {
     pub(crate) selected_agent_turn: Option<usize>,
     /// 按 `session_uid` 托管的并发运行会话表（支持多个星轨会话同时后台推演，切换绝不打断）
     pub(crate) running_sessions: HashMap<String, RunningAgentSession>,
+    /// 0 Token 本地 JS 配方执行中的取消令牌与轮次标记（统一纳入「制止」闭环）
+    pub(crate) local_recipe_cancel: Option<(usize, Arc<AtomicBool>)>,
     pub(crate) agent_floating_bubble_open: bool,
     pub(crate) agent_thinking_expanded: HashSet<usize>,
     pub(crate) agent_right_tab: AgentRightTab,
     pub(crate) agent_right_pane_open: bool,
+    pub(crate) agent_right_pane_width: f32,
+    pub(crate) agent_right_pane_resizing: Option<(f32, f32)>,
     pub(crate) agent_chart_mode: ArtifactChartMode,
-    pub(crate) agent_resizable_state: Entity<ResizableState>,
     pub(crate) agent_scroll_handle: ScrollHandle,
     pub(crate) agent_auto_follow: bool,
     pub(crate) agent_scroll_show_bottom_pill: bool,
-    /// 当前会话离开沉浸页或切换会话时捕获的精确滚动像素锚点，返回时布局完成后无抖动还原
+    /// 当前会话离开沉浸页或切换会话时捕获的精确滚动像素锚点，返回时布局首帧同步还原（零闪烁）
     pub(crate) saved_scroll_y: Option<f32>,
     pub(crate) pending_scroll_restore: bool,
     pub(crate) unread_while_scrolled: bool,
     pub(crate) hud_reply_scroll_handle: ScrollHandle,
     pub(crate) hud_reply_auto_follow: bool,
     pub(crate) selected_artifact_step: HashMap<usize, Option<usize>>,
-    pub(crate) ai_excluded_tables: HashSet<String>,
+    /// 智能对话框 `@` 提及 / `/` 指令浮窗键盘导航与 Esc 临时关闭锚点
+    pub(crate) omni_popup_selected_idx: usize,
+    pub(crate) omni_popup_dismissed_anchor: Option<usize>,
+    pub(crate) omni_popup_last_key: String,
+    pub(crate) omni_enter_consumed_by_popup: bool,
     pub(crate) agent_lens_search_input: Entity<InputState>,
     pub(crate) ai_suggestions_cache: HashMap<String, Vec<ContextualChip>>,
     pub(crate) ai_suggestions_loading_key: Option<String>,
@@ -206,7 +206,7 @@ pub(crate) struct WorkspaceTasks {
     pub(crate) agent_snap_refresh_slot: LatestTask,
     pub(crate) agent_stream_ticker_slot: LatestTask,
     pub(crate) ai_suggestions_slot: LatestTask,
-    pub(crate) python_slot: LatestTask,
+    pub(crate) script_recipe_slot: LatestTask,
     pub(crate) heavy_op_slot: LatestTask,
     pub(crate) live_filter_slot: LatestTask,
     pub(crate) first_row_fx_slot: LatestTask,

@@ -318,7 +318,7 @@ pub fn ensure_synthetic_shadow_tables(
         .iter()
         .filter(|c| {
             c.table_ref.schema != SYNTH_SHADOW_SCHEMA
-                && c.table_ref.schema != crate::python_bridge::SHADOW_STAGE_SCHEMA
+                && c.table_ref.schema != crate::js_bridge::SHADOW_STAGE_SCHEMA
                 && c.row_count > 0
         })
         .take(24)

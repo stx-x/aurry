@@ -62,11 +62,12 @@ pub fn json_schema_for_tool<T: JsonSchema>() -> Value {
 }
 
 use crate::airlock::AirlockSession;
-use crate::llm::ToolDefinition;
-use crate::python_bridge::{
-    PythonWorkbenchConfig, run_workbench_script_with_airlock,
+use crate::js_bridge::{
+    JsWorkbenchConfig, ensure_sql_respects_ai_scope, is_table_ref_excluded,
+    run_js_workbench_script_with_airlock,
 };
-use crate::python_sandbox::run_cleaning_script;
+use crate::js_sandbox::run_js_cleaning_script_cancellable;
+use crate::llm::ToolDefinition;
 use crate::sql_guard::{
     classify_sql_ast, harden_secret_sql_for_airlock, propagate_secret_taint_to_columns_ext,
     rewrite_sql_tables_to_schema,
@@ -86,7 +87,7 @@ pub enum AgentArtifactPayload {
         total_rows: u64,
         elapsed_ms: u64,
     },
-    PythonCleanResult {
+    JsCleanResult {
         table_name: String,
         script: String,
         headers: Vec<String>,
@@ -95,8 +96,8 @@ pub enum AgentArtifactPayload {
         stdout_log: String,
         elapsed_ms: u64,
     },
-    /// Python Workbench 复合剧本产物（完整保留执行轨迹、产出表、导出文件、日志与污点护栏信息）
-    PythonWorkbenchResult {
+    /// AI 专用 QuickJS Workbench 复合剧本产物（完整保留执行轨迹、产出表、导出文件、日志与污点护栏信息）
+    JsWorkbenchResult {
         title: String,
         script: String,
         action_summaries: Vec<String>,
@@ -132,7 +133,7 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "execute_sql".into(),
-            description: "【日常查询首选·快通道】直接执行单条 DuckDB SQL。简单汇总、TopN 排名、筛选、去重、单表核查或跨表 JOIN 查询优先一步用本工具完成，无需绕弯写 Python！只读查询(L0)直接运行；建表/视图(L1)可逆执行；UPDATE/DELETE/DROP(L2)自动进入安全预演待确认。".into(),
+            description: "【日常查询首选·快通道】直接执行单条 DuckDB SQL。简单汇总、TopN 排名、筛选、去重、单表核查或跨表 JOIN 查询优先一步用本工具完成，无需绕弯写脚本！只读查询(L0)直接运行；建表/视图(L1)可逆执行；UPDATE/DELETE/DROP(L2)自动进入安全预演待确认。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -227,23 +228,22 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "run_python_workbench".into(),
-            description: "【复合工程编排引擎】用于多表对账 Diff、复杂中文文本/金额正则清洗、仿真测试大表生成、跨多表批量校验、一次生成多张定制图表、或打包多 Sheet Excel 报告；简单单步查数请直接用 `execute_sql`。内置零逃逸 RustPython 沙箱已放开完整纯计算标准库（`random`/`uuid`/`secrets`/`datetime`/`decimal`/`math`/`statistics`/`re`/`json`/`csv`/`itertools`/`collections`/`hashlib`/`base64`/`zlib`/`gzip`/`ipaddress`/`string`/`struct` 等；禁止 `os`/`sys`/`subprocess`/`socket`/`open`），通过全局对象 `aurry` 编排执行：\n\
-                - `aurry.tables()` / `aurry.search_tables(query)` / `aurry.schema(table)` / `aurry.profile(table, col)`\n\
-                - `aurry.sql(query, limit=10000)` -> QueryResult(`.headers`, `.rows`, `.total_rows`, `.to_dicts()`, `.col(name)`, `.nums(name)`, `.scalar()`, `.summary()`)\n\
-                - `aurry.read_table(source, limit=20000)`（支持读取待导入预演区异形原表）\n\
-                - `aurry.diff_tables(left, right, keys, compare_cols=None)`（DuckDB 引擎级跨表对账）\n\
-                - `aurry.save_table(name, headers, rows)` / `aurry.save_sql_table(name, select_sql)` / `aurry.writer(name, columns, batch_size=5000)`（高速流式 Appender 写表，支持 `with aurry.writer(...) as w: w.write_rows(...)` 及 `[('id','BIGINT'),('amt','DOUBLE'),('dt','DATE')]` 强类型列定义） / `aurry.stage_table(...)`（十万~千万行测试大表优先用 `aurry.save_sql_table(name, 'SELECT ... FROM range(N) t(i)')` 亚秒级生成）\n\
-                - `aurry.help()` / `aurry.capabilities()`（随时自省完整接口与可用 Python 标准库清单）\n\
-                - `aurry.chart(title, x_label, y_label, points, kind='bar'|'line', subtitle=None)`\n\
-                - `aurry.view(...)` / `aurry.export(...)` / `aurry.export_workbook(sheets, file_name, mask_secret=False)`\n\
-                - `aurry.mark_sensitivity(...)` / `aurry.propose_mutation(sql, reason)` / `aurry.staged_imports()` / `aurry.import_files(paths)`".into(),
+            name: "run_js_workbench".into(),
+            description: "【AI 专用 QuickJS (ES2023) 复合工程编排引擎】用于多表对账 Diff、复杂中文文本/金额正则清洗、仿真测试大表生成、跨多表批量校验、一次生成多张定制图表、或打包多 Sheet Excel 报告；简单单步查数请直接用 `execute_sql`。内置零逃逸 QuickJS 沙箱（128MB 内存硬限、亚毫秒可制止中断；无 fs/os/net/fetch），通过全局对象 `aurry` 编排执行（支持 camelCase 与 snake_case）：\n\
+                - `aurry.tables()` / `aurry.searchTables(query)` / `aurry.schema(table)` / `aurry.profile(table, col)`\n\
+                - `aurry.sql(query, limit=5000)` -> QueryResult(`.headers`, `.rows`, `.total_rows`, `.toObjects()`, `.col(name)`, `.nums(name)`, `.scalar()`, `.summary()`)\n\
+                - `aurry.readTable(source, limit=20000)` / `aurry.diffTables(left, right, keys, compareCols)`\n\
+                - `aurry.saveTable(name, headers, rows)` / `aurry.saveSqlTable(name, selectSql)` / `const w = aurry.writer(name, columns); w.writeRows(...); w.finish()` / `aurry.stageTable(...)`\n\
+                - `aurry.uuid()` / `aurry.stats(nums)` / `aurry.help()` / `aurry.capabilities()`\n\
+                - `aurry.chart(title, xLabel, yLabel, points, kind='bar'|'line', subtitle=null)`\n\
+                - `aurry.view(...)` / `aurry.export(...)` / `aurry.exportWorkbook(sheets, fileName, maskSecret=false)`\n\
+                - `aurry.markSensitivity(...)` / `aurry.proposeMutation(sql, reason)` / `aurry.stagedImports()` / `aurry.importFiles(paths)`".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "简短中文任务标题（4~16字）" },
-                    "code": { "type": "string", "description": "完整 Python 剧本代码，调用全局对象 `aurry`，用 print() 输出关键结论或赋值给 summary_markdown" },
-                    "timeout_secs": { "type": "integer", "description": "可选超时秒数（默认 0 表示不限时，随时可由用户手动停止）" }
+                    "code": { "type": "string", "description": "完整 ES2023 JavaScript 剧本代码，调用全局对象 `aurry`，用 console.log() 输出关键结论或赋值给 summary_markdown" },
+                    "timeout_secs": { "type": "integer", "description": "可选超时秒数（默认 0 表示不限时，随时可由用户手动制止）" }
                 },
                 "required": ["code"]
             }),
@@ -321,18 +321,18 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "run_python_cleaning".into(),
-            description: "（轻量单表清洗快捷入口；多表分析/画图/导出请优先用 `run_python_workbench`）在纯 Rust 离线 Python 沙箱中清洗单张异形表格并物化为新表。".into(),
+            name: "run_js_cleaning".into(),
+            description: "（轻量单表清洗快捷入口；多表分析/画图/导出请优先用 `run_js_workbench`）在内置 QuickJS 零逃逸沙箱中清洗单张异形表格并物化为新表。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "source_table": { "type": "string", "description": "源表名、暂存导入表名或 SELECT SQL" },
                     "output_table": { "type": "string", "description": "清洗后生成的新表名" },
                     "target_schema": { "type": "string", "description": "目标分区，默认 main" },
-                    "python_script": { "type": "string", "description": "完整 Python 清洗脚本" },
+                    "js_script": { "type": "string", "description": "完整 ES2023 JavaScript 清洗脚本（读取 headers/rows，写入 result_headers/result_rows）" },
                     "max_input_rows": { "type": "integer", "description": "最大读取输入行数，默认 5000" }
                 },
-                "required": ["source_table", "output_table", "python_script"]
+                "required": ["source_table", "output_table", "js_script"]
             }),
         },
         ToolDefinition {
@@ -348,29 +348,29 @@ pub fn build_unified_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "manage_memory_and_skills".into(),
-            description: "持久化或管理业务口径记忆（例如部门对有效订单/异常补贴的定义）、个人 `/口令` AI 工作流模板，或将已验证的 Python 剧本固化为 0 Token 本地自动化配方（`save_python_recipe`）。".into(),
+            description: "持久化或管理业务口径记忆（例如部门对有效订单/异常补贴的定义）、个人 `/口令` AI 工作流模板，或将已验证的 QuickJS 剧本固化为 0 Token 本地自动化配方（`save_script_recipe`）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["save_memory", "list_memories", "save_skill", "save_python_recipe", "list_skills"] },
+                    "op": { "type": "string", "enum": ["save_memory", "list_memories", "save_skill", "save_script_recipe", "list_skills"] },
                     "scope": { "type": "string", "enum": ["current", "global"], "description": "记忆生效范围，默认 current" },
                     "title": { "type": "string" },
                     "content": { "type": "string" },
                     "trigger": { "type": "string", "description": "口令触发词，如 /洗月报" },
-                    "prompt_template": { "type": "string", "description": "AI 口令模板（save_skill）或完整 Python 剧本源码（save_python_recipe）" }
+                    "prompt_template": { "type": "string", "description": "AI 口令模板（save_skill）或完整 QuickJS 剧本源码（save_script_recipe）" }
                 },
                 "required": ["op"]
             }),
         },
         ToolDefinition {
             name: "execute_on_real_data".into(),
-            description: "【绝密零知识·本机真表交付通道】当工作台处于「绝密零知识（ZeroKnowledgeShadow）」档位且你已在仿真影子表上验证通过 SQL 或 Python 剧本后调用。本工具会强制弹出人工审批卡片；用户点击批准后，本机内核直接在真实表上全速运行并将真实表格/图表/文件呈现给用户，严禁向云端回传任何真实数据行或数值！".into(),
+            description: "【绝密零知识·本机真表交付通道】当工作台处于「绝密零知识（ZeroKnowledgeShadow）」档位且你已在仿真影子表上验证通过 SQL 或 QuickJS 剧本后调用。本工具会强制弹出人工审批卡片；用户点击批准后，本机内核直接在真实表上全速运行并将真实表格/图表/文件呈现给用户，严禁向云端回传任何真实数据行或数值！".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "简短中文任务标题（如「清洗全量薪酬表并按部门汇总」）" },
-                    "mode": { "type": "string", "enum": ["sql", "python"], "description": "本机真跑模式：sql 执行 DuckDB SQL，python 执行 Python Workbench 剧本" },
-                    "code": { "type": "string", "description": "已在仿真影子表上验证通过的完整 SQL 或 Python 剧本代码" },
+                    "mode": { "type": "string", "enum": ["sql", "js"], "description": "本机真跑模式：sql 执行 DuckDB SQL，js 执行 QuickJS Workbench 剧本" },
+                    "code": { "type": "string", "description": "已在仿真影子表上验证通过的完整 SQL 或 JS 剧本代码" },
                     "show_in_sheet": { "type": "boolean", "description": "mode=sql 时是否将真实结果切入主表格展示给本机用户，默认 true" }
                 },
                 "required": ["title", "mode", "code"]
@@ -478,6 +478,9 @@ pub fn execute_tool_call_cancellable(
                                 || plain == clean_req
                                 || c.table_ref.qualified_sql() == req.trim()
                         }) {
+                            if is_table_ref_excluded(&card.table_ref, &focus_excluded) {
+                                continue;
+                            }
                             let key = format!("{}.{}", card.table_ref.schema, card.table_ref.name);
                             if seen_keys.insert(key) {
                                 matched_cards.push(card.clone());
@@ -698,17 +701,17 @@ pub fn execute_tool_call_cancellable(
             }
         }
 
-        "run_python_workbench" => {
+        "run_js_workbench" | "run_python_workbench" => {
             let title = args
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Python 工作台剧本")
+                .unwrap_or("QuickJS 工作台剧本")
                 .to_string();
             let code = args
                 .get("code")
-                .or_else(|| args.get("python_script"))
+                .or_else(|| args.get("js_script"))
                 .or_else(|| args.get("script"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
@@ -718,7 +721,7 @@ pub fn execute_tool_call_cancellable(
                 .unwrap_or(0);
 
             let latest_snap = kernel.latest_snapshot();
-            let wb_cfg = PythonWorkbenchConfig {
+            let wb_cfg = JsWorkbenchConfig {
                 posture,
                 approval_mode,
                 local_trusted_context,
@@ -726,9 +729,10 @@ pub fn execute_tool_call_cancellable(
                 max_bridge_calls: 0,
                 airlock_tier: latest_snap.settings.airlock_tier,
                 k_floor: latest_snap.settings.airlock_k_floor as usize,
+                excluded_tables: focus.excluded_tables.clone(),
             };
 
-            let res = run_workbench_script_with_airlock(
+            let res = run_js_workbench_script_with_airlock(
                 code,
                 kernel.clone(),
                 wb_cfg,
@@ -803,7 +807,7 @@ pub fn execute_tool_call_cancellable(
                     detail_parts.push(format!("{}ms", out.elapsed_ms));
 
                     let mut llm_lines = vec![format!(
-                        "Python Workbench 剧本「{}」执行成功（耗时 {}ms，共执行 {} 项原生桥接动作）。",
+                        "QuickJS Workbench 剧本「{}」执行成功（耗时 {}ms，共执行 {} 项原生桥接动作）。",
                         title,
                         out.elapsed_ms,
                         out.actions.len()
@@ -858,11 +862,11 @@ pub fn execute_tool_call_cancellable(
                     ToolExecutionOutcome {
                         risk,
                         ok: true,
-                        label_cn: format!("Python 剧本 · {}", title),
+                        label_cn: format!("QuickJS 剧本 · {}", title),
                         detail_cn: detail_parts.join(" · "),
                         llm_result_text: llm_lines.join("\n"),
                         elapsed_ms: ms,
-                        artifact: Some(AgentArtifactPayload::PythonWorkbenchResult {
+                        artifact: Some(AgentArtifactPayload::JsWorkbenchResult {
                             title,
                             script: code.to_string(),
                             action_summaries,
@@ -881,7 +885,7 @@ pub fn execute_tool_call_cancellable(
                         snapshot_mutated: out.snapshot_mutated,
                     }
                 }
-                Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "Python 剧本报错", e, ms),
+                Err(e) => fail_outcome(ToolRiskLevel::L1Reversible, "QuickJS 剧本报错", e, ms),
             }
         }
 
@@ -1104,7 +1108,12 @@ pub fn execute_tool_call_cancellable(
                     if !focus.active_sorts.is_empty() {
                         lines.push(format!("当前排序：{}", focus.active_sorts.join("，")));
                     }
-                    for c in snap.folio_cards.iter().take(24) {
+                    for c in snap
+                        .folio_cards
+                        .iter()
+                        .filter(|c| !is_table_ref_excluded(&c.table_ref, &focus.excluded_tables))
+                        .take(24)
+                    {
                         let cols_str = c
                             .preview_headers
                             .iter()
@@ -1186,6 +1195,18 @@ pub fn execute_tool_call_cancellable(
                     "SQL 不能为空",
                     anyhow::anyhow!("sql 参数为空"),
                     0,
+                );
+            }
+            if let Err(e) = ensure_sql_respects_ai_scope(
+                &sql,
+                &latest_snap.folio_cards,
+                &focus.excluded_tables,
+            ) {
+                return fail_outcome(
+                    ToolRiskLevel::L0ReadOnly,
+                    "超出 AI 可见范围",
+                    e,
+                    started.elapsed().as_millis() as u64,
                 );
             }
 
@@ -1929,7 +1950,7 @@ pub fn execute_tool_call_cancellable(
                             .folio_cards
                             .into_iter()
                             .find(|c| {
-                                c.table_ref.schema == crate::python_bridge::SHADOW_STAGE_SCHEMA
+                                c.table_ref.schema == crate::js_bridge::SHADOW_STAGE_SCHEMA
                                     && (c.table_ref.name == tname
                                         || format!("{}.{}", c.table_ref.schema, c.table_ref.name)
                                             == tname)
@@ -2233,7 +2254,7 @@ pub fn execute_tool_call_cancellable(
             }
         }
 
-        "run_python_cleaning" => {
+        "run_js_cleaning" | "run_python_cleaning" => {
             let source = args
                 .get("source_table")
                 .and_then(|v| v.as_str())
@@ -2242,7 +2263,7 @@ pub fn execute_tool_call_cancellable(
             let out_name = args
                 .get("output_table")
                 .and_then(|v| v.as_str())
-                .unwrap_or("python_cleaned")
+                .unwrap_or("js_cleaned")
                 .trim();
             let schema = args
                 .get("target_schema")
@@ -2250,7 +2271,10 @@ pub fn execute_tool_call_cancellable(
                 .unwrap_or("main")
                 .trim();
             let script = args
-                .get("python_script")
+                .get("js_script")
+                .or_else(|| args.get("script"))
+                .or_else(|| args.get("code"))
+                .or_else(|| args.get("python_script"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let max_rows = args
@@ -2258,6 +2282,20 @@ pub fn execute_tool_call_cancellable(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5_000)
                 .clamp(10, 50_000) as usize;
+
+            let latest_snap_scope = kernel.latest_snapshot();
+            if let Err(e) = ensure_sql_respects_ai_scope(
+                source,
+                &latest_snap_scope.folio_cards,
+                &focus.excluded_tables,
+            ) {
+                return fail_outcome(
+                    ToolRiskLevel::L1Reversible,
+                    "超出 AI 可见范围",
+                    e,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
 
             let src_owned = source.to_string();
             let fetched = kernel
@@ -2339,13 +2377,13 @@ pub fn execute_tool_call_cancellable(
                 }
             }
 
-            let py_res = run_cleaning_script(script, in_headers, vm_rows, 12);
-            let mut py_out = match py_res {
+            let js_res = run_js_cleaning_script_cancellable(script, in_headers, vm_rows, 12, cancel);
+            let mut js_out = match js_res {
                 Ok(o) => o,
                 Err(e) => {
                     return fail_outcome(
                         ToolRiskLevel::L1Reversible,
-                        "Python 沙箱报错",
+                        "QuickJS 沙箱报错",
                         e,
                         started.elapsed().as_millis() as u64,
                     );
@@ -2353,7 +2391,7 @@ pub fn execute_tool_call_cancellable(
             };
             // 本机可逆还原：将清洗脚本输出表中的空气锁代号还原回真实值再落盘给人类用户
             if vm_blind {
-                for row in &mut py_out.rows {
+                for row in &mut js_out.rows {
                     for cell in row.iter_mut() {
                         *cell = airlock.unmask_inbound(cell);
                     }
@@ -2361,18 +2399,18 @@ pub fn execute_tool_call_cancellable(
             }
 
             let llm_stdout = if posture == SecurityPosture::PublicAirlock {
-                airlock.mask_tainted_python_text(py_out.stdout_log.trim(), &tainted_values)
+                airlock.mask_tainted_python_text(js_out.stdout_log.trim(), &tainted_values)
             } else {
-                py_out.stdout_log.trim().to_string()
+                js_out.stdout_log.trim().to_string()
             };
 
-            let total_rows = py_out.rows.len() as u64;
-            let sample_rows: Vec<Vec<String>> = py_out.rows.iter().take(10).cloned().collect();
+            let total_rows = js_out.rows.len() as u64;
+            let sample_rows: Vec<Vec<String>> = js_out.rows.iter().take(10).cloned().collect();
             let schema_owned = schema.to_string();
             let out_name_owned = out_name.to_string();
-            let headers_for_mat = py_out.headers.clone();
-            let rows_for_mat = py_out.rows;
-            let prov_owned = format!("Python 沙箱清洗自 {}", source);
+            let headers_for_mat = js_out.headers.clone();
+            let rows_for_mat = js_out.rows;
+            let prov_owned = format!("QuickJS 沙箱清洗自 {}", source);
             let mat_res = kernel
                 .call_blocking(move |g| {
                     g.materialize_python_cleaned_table(
@@ -2390,25 +2428,25 @@ pub fn execute_tool_call_cancellable(
                 Ok(tbl) => ToolExecutionOutcome {
                     risk: ToolRiskLevel::L1Reversible,
                     ok: true,
-                    label_cn: "Python 沙箱清洗".into(),
+                    label_cn: "QuickJS 沙箱清洗".into(),
                     detail_cn: format!("已生成「{}」· {}", tbl.name, format_cn_rows(total_rows)),
                     llm_result_text: format!(
-                        "Python 离线沙箱清洗成功，已物化为正式表「{}」（共 {}，{} 列，耗时 {} 毫秒）。日志：{}",
+                        "QuickJS 离线沙箱清洗成功，已物化为正式表「{}」（共 {}，{} 列，耗时 {} 毫秒）。日志：{}",
                         tbl.name,
                         format_cn_rows(total_rows),
-                        py_out.headers.len(),
-                        py_out.elapsed_ms,
+                        js_out.headers.len(),
+                        js_out.elapsed_ms,
                         llm_stdout
                     ),
                     elapsed_ms: ms,
-                    artifact: Some(AgentArtifactPayload::PythonCleanResult {
+                    artifact: Some(AgentArtifactPayload::JsCleanResult {
                         table_name: tbl.name,
                         script: script.to_string(),
-                        headers: py_out.headers,
+                        headers: js_out.headers,
                         sample_rows,
                         total_rows,
-                        stdout_log: py_out.stdout_log,
-                        elapsed_ms: py_out.elapsed_ms,
+                        stdout_log: js_out.stdout_log,
+                        elapsed_ms: js_out.elapsed_ms,
                     }),
                     charts: Vec::new(),
                     pending_l2_approval: None,
@@ -2550,7 +2588,7 @@ pub fn execute_tool_call_cancellable(
                         )?;
                         Ok(format!("已结晶为个人口令「{}」，日后直接输入即可一键重放", trigger))
                     }
-                    "save_python_recipe" => {
+                    "save_script_recipe" | "save_python_recipe" => {
                         let trigger = args_owned
                             .get("trigger")
                             .and_then(|v| v.as_str())
@@ -2559,7 +2597,7 @@ pub fn execute_tool_call_cancellable(
                         let desc = args_owned
                             .get("title")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("0 Token Python 自动化配方")
+                            .unwrap_or("0 Token QuickJS 自动化配方")
                             .to_string();
                         let script = args_owned
                             .get("prompt_template")
@@ -2576,21 +2614,21 @@ pub fn execute_tool_call_cancellable(
                             "智能助手",
                         )?;
                         Ok(format!(
-                            "已固化为 0 Token 本地 Python 配方「{}」，后续在底部指令栏输入该口令即可零联网、零 Token 确定性复跑",
+                            "已固化为 0 Token 本地 JS 配方「{}」，后续在底部指令栏输入该口令即可零联网、零 Token 确定性复跑",
                             trigger
                         ))
                     }
                     "list_skills" => {
                         let snap = guard.snapshot()?;
                         if snap.procedural_skills.is_empty() {
-                            Ok("当前尚未保存个人 /口令或 Python 配方。".into())
+                            Ok("当前尚未保存个人 /口令或本地脚本配方。".into())
                         } else {
                             Ok(snap
                                 .procedural_skills
                                 .iter()
                                 .map(|s| {
                                     let tag = match s.kind {
-                                        aurry_proto::SkillKind::PythonRecipe => "[PY配方·0 Token]",
+                                        aurry_proto::SkillKind::PythonRecipe => "[JS配方·0 Token]",
                                         aurry_proto::SkillKind::Prompt => "[AI口令]",
                                     };
                                     format!("- {} {} ({})", s.trigger, tag, s.description)
@@ -2653,8 +2691,8 @@ pub fn execute_tool_call_cancellable(
                     0,
                 );
             }
-            if mode == "python" {
-                let wb_cfg = PythonWorkbenchConfig {
+            if mode == "js" || mode == "javascript" || mode == "python" {
+                let wb_cfg = JsWorkbenchConfig {
                     posture: SecurityPosture::TrustedIntranet,
                     approval_mode,
                     local_trusted_context: true,
@@ -2662,8 +2700,9 @@ pub fn execute_tool_call_cancellable(
                     max_bridge_calls: 0,
                     airlock_tier: aurry_proto::AirlockComplianceTier::Standard,
                     k_floor: 5,
+                    excluded_tables: focus.excluded_tables.clone(),
                 };
-                let res = run_workbench_script_with_airlock(
+                let res = run_js_workbench_script_with_airlock(
                     &code,
                     kernel.clone(),
                     wb_cfg,
@@ -2679,7 +2718,7 @@ pub fn execute_tool_call_cancellable(
                             .map(|a| format!("[{}] {}", a.op, a.summary))
                             .collect();
                         let llm_receipt = format!(
-                            "【本机真实数据执行完成 · 零数据回传】Python 剧本「{}」已在用户本机真实数据上执行完毕（耗时 {}ms，产出新表 {} 张，图表 {} 张，导出文件 {} 份）。依绝密零知识规范，真实明细与统计数值已仅在用户本地呈现，未向云端回传。",
+                            "【本机真实数据执行完成 · 零数据回传】QuickJS 剧本「{}」已在用户本机真实数据上执行完毕（耗时 {}ms，产出新表 {} 张，图表 {} 张，导出文件 {} 份）。依绝密零知识规范，真实明细与统计数值已仅在用户本地呈现，未向云端回传。",
                             title,
                             out.elapsed_ms,
                             out.created_tables.len(),
@@ -2698,7 +2737,7 @@ pub fn execute_tool_call_cancellable(
                             ),
                             llm_result_text: llm_receipt,
                             elapsed_ms: ms,
-                            artifact: Some(AgentArtifactPayload::PythonWorkbenchResult {
+                            artifact: Some(AgentArtifactPayload::JsWorkbenchResult {
                                 title,
                                 script: code,
                                 action_summaries,
@@ -2719,7 +2758,7 @@ pub fn execute_tool_call_cancellable(
                     }
                     Err(e) => fail_outcome(
                         ToolRiskLevel::L1Reversible,
-                        "本机真跑 Python 失败",
+                        "本机真跑 QuickJS 失败",
                         anyhow::anyhow!("本机真实数据执行报错（已剥离数据明细）：{}", e.to_string().chars().take(180).collect::<String>()),
                         ms,
                     ),

@@ -1,7 +1,6 @@
 //! 工作区 · 星轨多会话并发调度、后台持久化与沉浸式滚动锚点还原
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aurry_agent::AgentSessionState;
@@ -16,6 +15,7 @@ impl AurryWorkspace {
         self.agent
             .running_sessions
             .contains_key(&self.agent.active_agent_session_uid)
+            || self.agent.local_recipe_cancel.is_some()
     }
 
     pub(crate) fn is_session_running(&self, uid: &str) -> bool {
@@ -118,22 +118,49 @@ impl AurryWorkspace {
         }
     }
 
-    /// 切回沉浸对话或切入目标会话后在布局完成瞬间还原精确阅读锚点（吸底 / 待确认卡直达底部；手动上滚恢复原位）
+    /// 切回沉浸对话或切入目标会话后**首帧同步**设好滚动锚点（GPUI 在首帧 layout/prepaint 直接定位，彻底消除先见第1轮再闪跳到底部的视觉闪烁）
     pub(crate) fn schedule_agent_scroll_restore(&mut self, cx: &mut Context<Self>) {
-        self.agent.pending_scroll_restore = true;
-        self.tasks.agent_scroll_restore_slot.replace(cx.spawn(async move |this, cx| {
-            for delay_ms in [16u64, 52u64] {
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay_ms))
-                    .await;
-                let done = this
-                    .update(cx, |this, cx| this.apply_agent_scroll_restore(cx))
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
+        if self.agent.agent_turns.is_empty() {
+            self.agent.pending_scroll_restore = false;
+            return;
+        }
+        let force_bottom = self.agent.agent_auto_follow
+            || Self::session_has_pending_interaction(&self.agent.agent_turns);
+        if force_bottom {
+            self.agent.agent_scroll_handle.scroll_to_bottom();
+            self.agent.agent_scroll_show_bottom_pill = false;
+            self.agent.unread_while_scrolled = false;
+            self.agent.selected_agent_turn = self.agent.agent_turns.len().checked_sub(1);
+            self.agent.pending_scroll_restore = false;
+            return;
+        }
+        if let Some(saved_y) = self.agent.saved_scroll_y {
+            let max_y = f32::from(self.agent.agent_scroll_handle.max_offset().y);
+            let target_y = if max_y > 1.0 {
+                saved_y.clamp(-max_y, 0.0)
+            } else {
+                saved_y.min(0.0)
+            };
+            self.agent
+                .agent_scroll_handle
+                .set_offset(point(px(0.0), px(target_y)));
+            if max_y > 1.0 {
+                let dist = (max_y + target_y).max(0.0);
+                self.agent.agent_scroll_show_bottom_pill = dist > 96.0;
+                self.agent.pending_scroll_restore = false;
+                return;
             }
-        }));
+            // 仅当首次挂载容器尚未测出 max_y 时，做一次轻量夹紧校准（绝不回顶闪动）
+            self.agent.pending_scroll_restore = true;
+            self.tasks.agent_scroll_restore_slot.replace(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(24))
+                    .await;
+                let _ = this.update(cx, |this, cx| this.apply_agent_scroll_restore(cx));
+            }));
+        } else {
+            self.agent.pending_scroll_restore = false;
+        }
     }
 
     fn apply_agent_scroll_restore(&mut self, cx: &mut Context<Self>) -> bool {
@@ -187,7 +214,7 @@ impl AurryWorkspace {
         if let Some(pos) = self.agent.agent_sessions.iter().position(|s| s.id == target_id) {
             let removed = self.agent.agent_sessions.remove(pos);
             if let Some(running) = self.agent.running_sessions.remove(&removed.session_uid) {
-                running.cancel.store(true, Ordering::Relaxed);
+                running.cancel.cancel();
             }
             self.kernel
                 .delete_agent_conversation_async(removed.session_uid);

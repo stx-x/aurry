@@ -52,7 +52,7 @@ impl AurryWorkspace {
         };
 
         let tabs = [
-            (AgentRightTab::ContextLens, "AI 视界", IconName::Eye, false, pal.accent),
+            (AgentRightTab::ContextLens, "当前上下文", IconName::Eye, false, pal.accent),
             (
                 AgentRightTab::Artifacts,
                 "过程与产物",
@@ -199,7 +199,7 @@ impl AurryWorkspace {
             )
     }
 
-    /// 视界舱 Tab 1：「AI 视界」— 大气开放式遥测仪表 + 精工搜索仪 + 无框表视野微拨片清单
+    /// 视界舱 Tab 1：「当前上下文」— 不人为屏蔽任何表，AI 自主按需检索全库；此处透明展示焦点、全部可用表（点击即 @ 引用）、涉密护栏与业务口径
     fn render_context_lens_tab(
         &self,
         selected_turn: Option<&AgentTurnRecord>,
@@ -209,16 +209,9 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let focus = self.build_focus_context();
         let live_lens = build_context_lens_snapshot(&self.snapshot, &focus);
-        let token_budget = live_lens.token_budget.max(1);
-        let ratio = (live_lens.estimated_prompt_tokens as f32 / token_budget as f32).clamp(0.0, 1.0);
-        let pct = (ratio * 100.0).round() as usize;
-        let bar_col = if ratio > 0.85 {
-            pal.cinnabar_danger
-        } else if ratio > 0.60 {
-            pal.amber_warn
-        } else {
-            pal.accent
-        };
+        let posture_lbl = self.snapshot.settings.security_posture.badge_label();
+        let (_, posture_col) =
+            security_posture_visual(self.snapshot.settings.security_posture, pal);
 
         let search_q = self.agent.agent_lens_search_input.read(cx).value().to_string();
         let total_cards = self.snapshot.folio_cards.len();
@@ -245,160 +238,25 @@ impl AurryWorkspace {
             .focused_table
             .as_ref()
             .map(|t| t.qualified_sql());
-        let llm_cfg = &self.snapshot.settings.llm_config;
+        let db_title = self.snapshot.workspace_kind.display_title();
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(20.0))
-            // 1. 极简太空遥测仪（零层叠灰框，直接用留白与细丝呈现核心指标）
+            .gap(px(16.0))
+            // 1. 当前工作区与自主探索说明（AI 不受表级封锁，按需自由查看所需表；涉密字段在列级受空气锁保护）
             .child(
                 div()
                     .w_full()
+                    .p(px(12.0))
+                    .rounded(px(11.0))
+                    .bg(pal.glass_panel_soft)
+                    .border_1()
+                    .border_color(pal.hairline)
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    // 上行：Token 占用主遥测
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.5))
-                                            .child(div().size(px(5.5)).rounded_full().bg(bar_col))
-                                            .child(
-                                                div()
-                                                    .text_size(ts.caption)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.ink_primary)
-                                                    .child("上下文感知负载"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font_family())
-                                            .font_features(tabular_nums())
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(bar_col)
-                                            .child(format!(
-                                                "{} / {} ({}%)",
-                                                format_token_count_short(
-                                                    live_lens.estimated_prompt_tokens
-                                                ),
-                                                format_token_count_short(token_budget),
-                                                pct
-                                            )),
-                                    ),
-                            )
-                            // 3.5px 发光细丝光束条
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(3.5))
-                                    .rounded_full()
-                                    .bg(pal.hairline)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(ratio.max(0.03)))
-                                            .rounded_full()
-                                            .bg(bar_col),
-                                    ),
-                            ),
-                    )
-                    // 中行：无框三列开放遥测数字（仅用 1px 细丝分隔）
-                    .child(
-                        div()
-                            .w_full()
-                            .py(px(10.0))
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(pal.hairline)
-                            .flex()
-                            .items_center()
-                            .child(self.render_lens_open_stat(
-                                "已授权可见表",
-                                format!("{} / {}", live_lens.visible_tables.len(), total_cards),
-                                pal.accent,
-                                true,
-                                pal,
-                            ))
-                            .child(self.render_lens_open_stat(
-                                "业务口径记忆",
-                                format!("{} 条", live_lens.injected_memories.len()),
-                                pal.pulse,
-                                true,
-                                pal,
-                            ))
-                            .child(self.render_lens_open_stat(
-                                "涉密武装防线",
-                                format!(
-                                    "{} 列 · {} 词",
-                                    live_lens.armed_secret_columns, live_lens.armed_secret_terms
-                                ),
-                                pal.jade_ok,
-                                false,
-                                pal,
-                            )),
-                    )
-                    // 下行：当前策略与焦点行
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(11.0))
-                            .text_color(pal.ink_muted)
-                            .when_some(live_lens.focused_table.clone(), |d, t| {
-                                d.child(
-                                    div()
-                                        .px(px(8.5))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(pal.accent_soft)
-                                        .border_1()
-                                        .border_color(pal.accent_border)
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.accent)
-                                        .child(match &live_lens.focused_column {
-                                            Some(c) => format!("焦点：{} · [{}]", t, c),
-                                            None => format!("焦点：{}", t),
-                                        }),
-                                )
-                            })
-                            .child(format!(
-                                "{} · {} · {}",
-                                llm_cfg.tool_approval_mode.label_cn(),
-                                llm_cfg.assistant_style.label_cn(),
-                                if llm_cfg.max_steps == 0 {
-                                    "不限步数".to_string()
-                                } else {
-                                    format!("上限 {} 步", llm_cfg.max_steps)
-                                }
-                            )),
-                    ),
-            )
-            // 2. 交互式开放数据表清单（精工毛玻璃搜索仪 + 宽敞优雅微拨片行）
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -407,63 +265,110 @@ impl AurryWorkspace {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(ts.body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.ink_primary)
-                                    .child("视野表范围"),
-                            )
-                            .child(
-                                div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(div().size(px(6.0)).rounded_full().bg(posture_col))
                                     .child(
                                         div()
-                                            .id("lens-select-all")
-                                            .cursor_pointer()
-                                            .px(px(8.5))
-                                            .py(px(3.0))
-                                            .rounded_full()
-                                            .bg(pal.glass_pill)
-                                            .border_1()
-                                            .border_color(pal.glass_border)
-                                            .hover(|s| s.border_color(pal.accent_border))
-                                            .text_size(px(10.5))
-                                            .text_color(pal.ink_secondary)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.agent.ai_excluded_tables.clear();
-                                                cx.notify();
-                                            }))
-                                            .child("全部开放"),
-                                    )
-                                    .when_some(focused_tbl_key.clone(), |bar, fkey| {
-                                        bar.child(
-                                            div()
-                                                .id("lens-only-focused")
-                                                .cursor_pointer()
-                                                .px(px(8.5))
-                                                .py(px(3.0))
-                                                .rounded_full()
-                                                .bg(pal.accent_soft)
-                                                .border_1()
-                                                .border_color(pal.accent_border)
-                                                .hover(|s| s.opacity(0.85))
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.accent)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.agent.ai_excluded_tables = this
-                                                        .snapshot
-                                                        .folio_cards
-                                                        .iter()
-                                                        .map(|c| c.table_ref.qualified_sql())
-                                                        .filter(|q| q != &fkey)
-                                                        .collect();
-                                                    cx.notify();
-                                                }))
-                                                .child("仅看当前表"),
-                                        )
-                                    }),
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .child(format!(
+                                                "{} · 已保护 {} 列涉密字段",
+                                                posture_lbl, live_lens.armed_secret_columns
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("lens-goto-sec")
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.accent)
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.open_preferences_section(
+                                            ControlSection::Security,
+                                            win,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("安全设置 →"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.5))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(pal.surface_subtle)
+                                    .border_1()
+                                    .border_color(pal.hairline)
+                                    .text_size(px(10.5))
+                                    .text_color(pal.ink_secondary)
+                                    .child(format!("数据库：{}", db_title)),
+                            )
+                            .when_some(live_lens.focused_table.clone(), |d, t| {
+                                d.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(pal.accent_soft)
+                                        .border_1()
+                                        .border_color(pal.accent_border)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.accent)
+                                        .child(match &live_lens.focused_column {
+                                            Some(c) => format!("当前打开：{} · {}", t, c),
+                                            None => format!("当前打开：{}", t),
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(relative(1.5))
+                            .text_color(pal.ink_muted)
+                            .child(format!(
+                                "AI 可按需自由检索并分析当前库全部 {} 张表，无需手动限定范围；原始明细绝不自动上传，涉密列由空气锁自动脱敏保护。",
+                                total_cards
+                            )),
+                    ),
+            )
+            // 2. 全库数据表速览（点击任意表一键 @ 引用到对话框）
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(ts.body)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child(format!("库内数据表（{}）", total_cards)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(pal.ink_faint)
+                                    .child("点击表名快速 @ 引用"),
                             ),
                     )
                     .when(total_cards >= 4, |el| {
@@ -483,7 +388,7 @@ impl AurryWorkspace {
                     })
                     .child(
                         div()
-                            .max_h(px(320.0))
+                            .max_h(px(340.0))
                             .overflow_y_scrollbar()
                             .rounded(px(12.0))
                             .bg(pal.glass_panel_soft)
@@ -496,32 +401,45 @@ impl AurryWorkspace {
                                     .items_center()
                                     .text_size(ts.caption)
                                     .text_color(pal.ink_faint)
-                                    .child("当前工作台尚无匹配的数据表")
+                                    .child("当前数据库尚无匹配的数据表")
                             })
                             .children(filtered_cards.into_iter().enumerate().map(|(i, card)| {
                                 let qual = card.table_ref.qualified_sql();
-                                let is_visible = !self.agent.ai_excluded_tables.contains(&qual);
                                 let is_focused = focused_tbl_key.as_deref() == Some(qual.as_str());
                                 let secret_n = card.preview_secret.iter().filter(|&&b| b).count();
                                 let has_secret = card.has_secret_columns;
-                                let toggle_qual = qual.clone();
+                                let tbl_name_mention = card.table_ref.name.clone();
 
                                 div()
                                     .id(("lens-tbl-row", i))
                                     .cursor_pointer()
-                                    .px(px(13.0))
-                                    .py(px(9.5))
+                                    .px(px(12.0))
+                                    .py(px(8.5))
                                     .when(i > 0, |d| d.border_t_1().border_color(pal.hairline))
-                                    .when(is_focused, |d| d.bg(pal.accent_soft.opacity(0.42)))
-                                    .hover(|s| s.bg(pal.surface_hover.opacity(0.65)))
+                                    .when(is_focused, |d| d.bg(pal.accent_soft.opacity(0.32)))
+                                    .hover(|s| s.bg(pal.surface_hover.opacity(0.70)))
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(10.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.agent.ai_excluded_tables.remove(&toggle_qual) {
-                                            this.agent.ai_excluded_tables.insert(toggle_qual.clone());
-                                        }
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        let mention = tbl_name_mention.clone();
+                                        this.omni_input.update(cx, |st, cx| {
+                                            let cur = st.value().to_string();
+                                            let caret = st.cursor().min(cur.len());
+                                            let need_ws = caret > 0
+                                                && cur[..caret]
+                                                    .chars()
+                                                    .next_back()
+                                                    .is_some_and(|c| !c.is_whitespace());
+                                            let snippet = if need_ws {
+                                                format!(" @{} ", mention)
+                                            } else {
+                                                format!("@{} ", mention)
+                                            };
+                                            st.insert(&snippet, win, cx);
+                                            st.focus(win, cx);
+                                        });
                                         cx.notify();
                                     }))
                                     .child(
@@ -530,35 +448,16 @@ impl AurryWorkspace {
                                             .min_w_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(9.0))
-                                            // 精密 22×13 微光拨片（优雅替代传统复选框）
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .w(px(22.0))
-                                                    .h(px(13.0))
-                                                    .p(px(1.5))
-                                                    .rounded_full()
-                                                    .bg(if is_visible {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.border_strong
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .when(is_visible, |sw| sw.justify_end())
-                                                    .when(!is_visible, |sw| sw.justify_start())
-                                                    .child(
-                                                        div()
-                                                            .size(px(10.0))
-                                                            .rounded_full()
-                                                            .bg(if is_visible {
-                                                                pal.accent_fg
-                                                            } else {
-                                                                pal.surface
-                                                            }),
-                                                    ),
-                                            )
+                                            .gap(px(8.0))
+                                            .child(vec_icon(
+                                                IconName::Table2,
+                                                12.5,
+                                                if is_focused {
+                                                    pal.accent
+                                                } else {
+                                                    pal.ink_muted
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -572,25 +471,35 @@ impl AurryWorkspace {
                                                     } else {
                                                         FontWeight::MEDIUM
                                                     })
-                                                    .text_color(if is_visible {
-                                                        pal.ink_primary
-                                                    } else {
-                                                        pal.ink_faint
-                                                    })
+                                                    .text_color(pal.ink_primary)
                                                     .child(card.table_ref.name.clone()),
-                                            ),
+                                            )
+                                            .when(is_focused, |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.5))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pal.accent_soft)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.accent)
+                                                        .child("当前"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(7.0))
+                                            .gap(px(6.5))
                                             .when(has_secret, |d| {
                                                 d.child(
                                                     div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.5))
+                                                        .px(px(5.5))
+                                                        .py(px(1.0))
                                                         .rounded_full()
                                                         .bg(pal.cinnabar_soft)
                                                         .text_size(px(9.5))
@@ -617,15 +526,15 @@ impl AurryWorkspace {
                             })),
                     ),
             )
-            // 3. 业务口径与涉密护栏直达锚点
+            // 3. 业务口径记忆与轻量上下文摘要
             .child(
                 div()
-                    .pt(px(14.0))
+                    .pt(px(12.0))
                     .border_t_1()
                     .border_color(pal.hairline)
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -636,23 +545,21 @@ impl AurryWorkspace {
                                     .text_size(ts.caption)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink_primary)
-                                    .child("已挂载业务口径"),
+                                    .child(format!(
+                                        "业务口径记忆（{} 条）",
+                                        live_lens.injected_memories.len()
+                                    )),
                             )
                             .child(
                                 div()
-                                    .id("lens-goto-sec")
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(pal.accent)
-                                    .hover(|s| s.opacity(0.8))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.open_preferences_section(
-                                            ControlSection::Security,
-                                            win,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("涉密护栏治理 →"),
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.5))
+                                    .text_color(pal.ink_faint)
+                                    .child(format!(
+                                        "约 {} / {} Tokens",
+                                        format_token_count_short(live_lens.estimated_prompt_tokens),
+                                        format_token_count_short(live_lens.token_budget.max(1))
+                                    )),
                             ),
                     )
                     .when(live_lens.injected_memories.is_empty(), |el| {
@@ -660,7 +567,7 @@ impl AurryWorkspace {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(pal.ink_faint)
-                                .child("尚未沉淀业务口径，可在「设置 → 智能助手」中添加团队指标定义。"),
+                                .child("尚未添加团队口径，可在「偏好设置 → 智能助手」中维护。"),
                         )
                     })
                     .when(!live_lens.injected_memories.is_empty(), |el| {
@@ -668,11 +575,11 @@ impl AurryWorkspace {
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(6.5))
+                                .gap(px(6.0))
                                 .children(live_lens.injected_memories.iter().map(|(title, content)| {
                                     div()
-                                        .px(px(9.0))
-                                        .py(px(3.5))
+                                        .px(px(8.5))
+                                        .py(px(3.0))
                                         .rounded_full()
                                         .bg(pal.pulse_soft)
                                         .border_1()
@@ -696,47 +603,13 @@ impl AurryWorkspace {
                                     .text_size(px(10.5))
                                     .text_color(pal.ink_faint)
                                     .child(format!(
-                                        "本轮实录：注入 {} 表 · 屏蔽 {} 表 · 约 {} Tokens",
+                                        "上轮上下文：全库 {} 张表自主可查 · 约 {} Tokens",
                                         captured.visible_tables.len(),
-                                        captured.excluded_count,
                                         captured.estimated_prompt_tokens
                                     )),
                             )
                         },
                     ),
-            )
-    }
-
-    fn render_lens_open_stat(
-        &self,
-        label: &'static str,
-        value: String,
-        col: Hsla,
-        right_sep: bool,
-        pal: InkPalette,
-    ) -> impl IntoElement {
-        div()
-            .flex_1()
-            .min_w_0()
-            .when(right_sep, |d| {
-                d.pr(px(10.0)).mr(px(10.0)).border_r_1().border_color(pal.hairline)
-            })
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(pal.ink_faint)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .font_features(tabular_nums())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(col)
-                    .child(value),
             )
     }
 
@@ -1013,27 +886,27 @@ impl AurryWorkspace {
         };
         let is_sql = step.tool_name == "execute_sql"
             || matches!(step.artifact, Some(AgentArtifact::SqlResult { .. }));
-        let is_py = matches!(
+        let is_js = matches!(
             step.tool_name.as_str(),
-            "run_python_cleaning" | "run_python_workbench"
+            "run_js_cleaning" | "run_js_workbench" | "run_python_cleaning" | "run_python_workbench"
         ) || matches!(
             step.artifact,
             Some(
-                AgentArtifact::PythonCleanResult { .. }
-                    | AgentArtifact::PythonWorkbenchResult { .. }
+                AgentArtifact::JsCleanResult { .. }
+                    | AgentArtifact::JsWorkbenchResult { .. }
             )
         );
 
         let step_code: Option<String> = match &step.artifact {
             Some(AgentArtifact::SqlResult { sql, .. }) => Some(sql.clone()),
-            Some(AgentArtifact::PythonCleanResult { script, .. }) => Some(script.clone()),
-            Some(AgentArtifact::PythonWorkbenchResult { script, .. }) => Some(script.clone()),
+            Some(AgentArtifact::JsCleanResult { script, .. }) => Some(script.clone()),
+            Some(AgentArtifact::JsWorkbenchResult { script, .. }) => Some(script.clone()),
             None => step.input_code.clone(),
         };
         let code_lang = if is_sql {
             "sql"
-        } else if is_py {
-            "python"
+        } else if is_js {
+            "javascript"
         } else {
             "json"
         };
@@ -1229,43 +1102,10 @@ impl AurryWorkspace {
                                                             .child("载入复现"),
                                                     )
                                                 })
-                                                .when(is_py, |r| {
-                                                    let py_load = code_cp.clone();
-                                                    let py_save = code_cp.clone();
-                                                    let py_title = step.label.clone();
+                                                .when(is_js, |r| {
+                                                    let js_save = code_cp.clone();
+                                                    let js_title = step.label.clone();
                                                     r.child(
-                                                        div()
-                                                            .id(("step-load-py", uid))
-                                                            .cursor_pointer()
-                                                            .px(px(8.0))
-                                                            .py(px(2.0))
-                                                            .rounded_full()
-                                                            .bg(pal.pulse_soft)
-                                                            .border_1()
-                                                            .border_color(pal.pulse.opacity(0.6))
-                                                            .hover(|s| s.opacity(0.88))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(3.5))
-                                                            .text_size(px(10.0))
-                                                            .text_color(pal.pulse)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, win, cx| {
-                                                                    this.load_python_into_editor_and_open(
-                                                                        py_load.clone(),
-                                                                        win,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(vec_icon(
-                                                                IconName::Play,
-                                                                9.5,
-                                                                pal.pulse,
-                                                            ))
-                                                            .child("载入 Python"),
-                                                    )
-                                                    .child(
                                                         div()
                                                             .id(("step-save-recipe", uid))
                                                             .cursor_pointer()
@@ -1283,9 +1123,9 @@ impl AurryWorkspace {
                                                             .text_color(pal.jade_ok)
                                                             .on_click(cx.listener(
                                                                 move |this, _, win, cx| {
-                                                                    this.save_python_script_as_recipe(
-                                                                        &py_title,
-                                                                        py_save.clone(),
+                                                                    this.save_script_as_recipe(
+                                                                        &js_title,
+                                                                        js_save.clone(),
                                                                         win,
                                                                         cx,
                                                                     );
@@ -1346,7 +1186,7 @@ impl AurryWorkspace {
                     .when_some(step.artifact.clone(), |el, art| {
                         let extra_meta: Option<(Vec<String>, Vec<(String, u64)>, Vec<String>, Vec<String>)> =
                             match &art {
-                                AgentArtifact::PythonWorkbenchResult {
+                                AgentArtifact::JsWorkbenchResult {
                                     action_summaries,
                                     created_tables,
                                     exported_files,
@@ -1367,13 +1207,13 @@ impl AurryWorkspace {
                                 total_rows,
                                 ..
                             }
-                            | AgentArtifact::PythonCleanResult {
+                            | AgentArtifact::JsCleanResult {
                                 headers,
                                 sample_rows,
                                 total_rows,
                                 ..
                             }
-                            | AgentArtifact::PythonWorkbenchResult {
+                            | AgentArtifact::JsWorkbenchResult {
                                 headers,
                                 sample_rows,
                                 total_rows,
@@ -1544,7 +1384,7 @@ impl AurryWorkspace {
                 ts,
                 cx,
             ),
-            AgentArtifact::PythonCleanResult {
+            AgentArtifact::JsCleanResult {
                 table_name,
                 script,
                 headers,
@@ -1554,8 +1394,8 @@ impl AurryWorkspace {
                 elapsed_ms,
             } => self.render_code_and_grid_artifact(
                 uid,
-                format!("RustPython 离线清洗 → {}", table_name),
-                "python",
+                format!("QuickJS 离线清洗 → {}", table_name),
+                "javascript",
                 script,
                 headers,
                 sample_rows,
@@ -1571,7 +1411,7 @@ impl AurryWorkspace {
                 ts,
                 cx,
             ),
-            AgentArtifact::PythonWorkbenchResult {
+            AgentArtifact::JsWorkbenchResult {
                 title,
                 script,
                 action_summaries,
@@ -1615,8 +1455,8 @@ impl AurryWorkspace {
                 };
                 self.render_code_and_grid_artifact(
                     uid,
-                    format!("Python Workbench · {}", title),
-                    "python",
+                    format!("QuickJS 分析剧本 · {}", title),
+                    "javascript",
                     script,
                     headers,
                     sample_rows,
@@ -2189,7 +2029,7 @@ impl AurryWorkspace {
                     .text_size(ts.caption)
                     .line_height(relative(1.65))
                     .text_color(pal.ink_muted)
-                    .child("当智能助手执行 DuckDB SQL 聚合或 RustPython 清洗后，这里将自动呈现可交互柱状/折线图、完整执行脚本与高密度结果网格。"),
+                    .child("当智能助手执行 DuckDB SQL 聚合或 QuickJS 沙箱脚本后，这里将自动呈现可交互柱状/折线图、完整执行脚本与高密度结果网格。"),
             )
             .child(
                 div()
@@ -2306,10 +2146,10 @@ impl AurryWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_sql = lang == "sql";
-        let is_py = lang == "python";
+        let is_js = lang == "javascript";
         let code_copy = code.clone();
         let sql_load = code.clone();
-        let py_load = code.clone();
+        let js_save = code.clone();
         let recipe_title = header_title.clone();
         let fenced_code = format!("```{}\n{}\n```", lang, code);
 
@@ -2388,37 +2228,9 @@ impl AurryWorkspace {
                                                 .child("载入 SQL 复现"),
                                         )
                                     })
-                                    .when(is_py, |r| {
-                                        let py_save = py_load.clone();
-                                        let py_title = recipe_title.clone();
+                                    .when(is_js, |r| {
+                                        let js_title = recipe_title.clone();
                                         r.child(
-                                            div()
-                                                .id(("artifact-load-py", uid))
-                                                .cursor_pointer()
-                                                .px(px(8.5))
-                                                .py(px(2.0))
-                                                .rounded_full()
-                                                .bg(pal.pulse_soft)
-                                                .border_1()
-                                                .border_color(pal.pulse.opacity(0.6))
-                                                .hover(|s| s.opacity(0.88))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(3.5))
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.pulse)
-                                                .on_click(cx.listener(move |this, _, win, cx| {
-                                                    this.load_python_into_editor_and_open(
-                                                        py_load.clone(),
-                                                        win,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(vec_icon(IconName::Play, 9.5, pal.pulse))
-                                                .child("载入 Python 复跑"),
-                                        )
-                                        .child(
                                             div()
                                                 .id(("artifact-save-recipe", uid))
                                                 .cursor_pointer()
@@ -2436,9 +2248,9 @@ impl AurryWorkspace {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.jade_ok)
                                                 .on_click(cx.listener(move |this, _, win, cx| {
-                                                    this.save_python_script_as_recipe(
-                                                        &py_title,
-                                                        py_save.clone(),
+                                                    this.save_script_as_recipe(
+                                                        &js_title,
+                                                        js_save.clone(),
                                                         win,
                                                         cx,
                                                     );

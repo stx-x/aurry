@@ -21,8 +21,8 @@ use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
 use crate::workspace::{AurryWorkspace, ControlSection};
 
 pub(crate) const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
-pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 176.0;
-pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 380.0;
+pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 160.0;
+pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 720.0;
 
 /// 左侧 TablePlus 风格库表与列导航状态（收口在 `SheetDomainState` 中，零顶层字段膨胀）
 pub(crate) struct TableSidebarState {
@@ -877,16 +877,13 @@ impl AurryWorkspace {
 
         let total_tables = self.snapshot.folio_cards.len();
         let can_restore = self.snapshot.can_restore_deleted;
-        let is_mem = self.snapshot.workspace_kind.is_in_memory();
-        let db_title = self.snapshot.workspace_kind.display_title();
-        let db_open = self.db_menu_open;
         let sidebar_w = self.sheet.sidebar.width;
 
         div()
             .flex()
             .h_full()
             .flex_shrink_0()
-            // 左侧边栏主体
+            // 左侧边栏主体（顶部直接为搜索框与数据表列表，避免与顶栏数据库切换器重复）
             .child(
                 div()
                     .id("aurry-table-sidebar")
@@ -898,91 +895,6 @@ impl AurryWorkspace {
                     .border_color(pal.border)
                     .flex()
                     .flex_col()
-                    // 顶部一体化数据库切换头（点击直接唤起数据库切换/新建/挂载面板）
-                    .child(
-                        div()
-                            .h(px(34.0))
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .border_b_1()
-                            .border_color(pal.hairline)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id("sb-db-switcher-btn")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(24.0))
-                                    .px(px(6.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .when(db_open, |d| {
-                                        d.bg(pal.accent_soft)
-                                            .border_1()
-                                            .border_color(pal.accent_border)
-                                    })
-                                    .when(!db_open, |d| d.hover(|s| s.bg(pal.surface_hover)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .tooltip(|w, cx| {
-                                        Tooltip::new("切换数据库 / 新建 / 打开本地库 / 挂载协同库")
-                                            .build(w, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.db_menu_open = !this.db_menu_open;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(6.0))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(if is_mem { pal.accent } else { pal.jade_ok }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .child(db_title),
-                                    )
-                                    .child(vec_icon(IconName::ChevronDown, 11.0, pal.ink_muted)),
-                            )
-                            .when(is_mem && total_tables > 0, |row| {
-                                row.child(
-                                    div()
-                                        .id("sb-quick-save-db")
-                                        .cursor_pointer()
-                                        .size(px(22.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.0))
-                                        .hover(|s| s.bg(pal.surface_hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .tooltip(|w, cx| {
-                                            Tooltip::new("将当前内存库落盘保存为 .duckdb")
-                                                .build(w, cx)
-                                        })
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.pick_and_save_memory_db(false, win, cx);
-                                        }))
-                                        .child(vec_icon(IconName::Save, 12.0, pal.ink_secondary)),
-                                )
-                            }),
-                    )
                     // 极简凹槽搜索框（表名/拼音/列名一体化过滤）
                     .child(
                         div()

@@ -10,6 +10,40 @@ use aurry_proto::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+/// 原子级双通道 Agent 制止句柄：同时触发 `AtomicBool`（QuickJS 字节码中断 / DuckDB 线程）与 `CancellationToken`（HTTP/SSE/挂起审批 0ms 瞬断）
+#[derive(Clone, Default)]
+pub struct AgentCancelHandle {
+    flag: Arc<AtomicBool>,
+    token: CancellationToken,
+}
+
+impl AgentCancelHandle {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            token: CancellationToken::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        self.token.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) || self.token.is_cancelled()
+    }
+
+    pub fn atomic_flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
 
 use crate::airlock::AirlockSession;
 use crate::llm::{
@@ -651,16 +685,16 @@ impl AgentRuntime {
         rx
     }
 
-    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环（返回 `tokio::sync::mpsc::UnboundedReceiver`，GPUI 直接 `.await` 0ms 瞬时唤醒）
+    /// 启动一轮完整 Observe → Plan → Act → Verify 自纠错 Agent 闭环（返回 `tokio::sync::mpsc::UnboundedReceiver` 与双通道 `AgentCancelHandle`）
     pub fn spawn_agent_turn(
         &self,
         user_prompt: String,
         focus: FocusContext,
         session: Arc<Mutex<AgentSessionState>>,
         kernel: KernelHandle,
-    ) -> (mpsc::UnboundedReceiver<AgentEvent>, Arc<AtomicBool>) {
+    ) -> (mpsc::UnboundedReceiver<AgentEvent>, AgentCancelHandle) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = AgentCancelHandle::new();
         let cancel_worker = cancel.clone();
 
         self.rt.spawn(async move {
@@ -767,6 +801,7 @@ async fn fetch_ai_suggestions(
     };
     let mut airlock = AirlockSession::new(posture, &cached_entities, &snap.settings.custom_secret_terms);
     let cancel = AtomicBool::new(false);
+    let cancel_token = CancellationToken::new();
     let out = stream_llm_with_airlock(
         &cfg,
         api_key.as_ref().map(|s| s.expose()),
@@ -776,6 +811,7 @@ async fn fetch_ai_suggestions(
         &mut airlock,
         &kernel,
         &cancel,
+        &cancel_token,
         |_, _| {},
     )
     .await
@@ -878,7 +914,7 @@ async fn run_agent_loop(
     session: Arc<Mutex<AgentSessionState>>,
     kernel: KernelHandle,
     tx: mpsc::UnboundedSender<AgentEvent>,
-    cancel: Arc<AtomicBool>,
+    cancel: AgentCancelHandle,
 ) {
     let mut fsm = HarnessStateMachine::new();
     fsm.transition_and_emit(&tx, HarnessPhase::Observing, 0, "读取无锁工作区快照与涉密字典");
@@ -1044,10 +1080,10 @@ async fn run_agent_loop(
 
     // 4. Observe → Plan → Act → Verify 多步自纠错显式状态机
     for step in 0..max_steps {
-        if cancel.load(Ordering::Relaxed) {
-            fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "用户手动停止推理");
+        if cancel.is_cancelled() {
+            fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "用户手动制止推理");
             session.lock().last_phase_trace = fsm.history().to_vec();
-            let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
+            let _ = tx.send(AgentEvent::Error("已制止当前推理".into()));
             return;
         }
         fsm.transition_and_emit(
@@ -1058,6 +1094,7 @@ async fn run_agent_loop(
         );
 
         let tx_delta = tx.clone();
+        let cancel_flag_ref = cancel.atomic_flag();
         let stream_res = stream_llm_with_airlock(
             &cfg,
             api_key_secret.as_ref().map(|s| s.expose()),
@@ -1066,7 +1103,8 @@ async fn run_agent_loop(
             &tools,
             airlock_guard.as_mut(),
             &kernel,
-            &cancel,
+            &cancel_flag_ref,
+            cancel.token(),
             |is_thinking, delta| {
                 if is_thinking {
                     let _ = tx_delta.send(AgentEvent::ThinkingDelta(delta));
@@ -1080,7 +1118,7 @@ async fn run_agent_loop(
         let out = match stream_res {
             Ok(o) => o,
             Err(e) => {
-                let err_phase = if cancel.load(Ordering::Relaxed) {
+                let err_phase = if cancel.is_cancelled() {
                     HarnessPhase::Cancelled
                 } else {
                     HarnessPhase::Failed
@@ -1143,10 +1181,10 @@ async fn run_agent_loop(
         turn_steps.push(assistant_tc_msg);
 
         for tc in &out.tool_calls {
-            if cancel.load(Ordering::Relaxed) {
-                fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "工具执行前已停止");
+            if cancel.is_cancelled() {
+                fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "工具执行前已制止");
                 session.lock().last_phase_trace = fsm.history().to_vec();
-                let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
+                let _ = tx.send(AgentEvent::Error("已制止当前推理".into()));
                 return;
             }
             fsm.transition_and_emit(
@@ -1180,21 +1218,15 @@ async fn run_agent_loop(
                 });
 
                 let decision_started = std::time::Instant::now();
-                let chosen: Option<String> = loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        break None;
-                    }
-                    tokio::select! {
-                        res = &mut reply_rx => {
-                            break res.ok();
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
-                    }
+                let chosen: Option<String> = tokio::select! {
+                    biased;
+                    _ = cancel.token().cancelled() => None,
+                    res = &mut reply_rx => res.ok(),
                 };
                 let Some(user_choice) = chosen else {
-                    fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "决策挂起期间取消");
+                    fsm.transition_and_emit(&tx, HarnessPhase::Cancelled, step + 1, "决策挂起期间已制止");
                     session.lock().last_phase_trace = fsm.history().to_vec();
-                    let _ = tx.send(AgentEvent::Error("已停止当前推理".into()));
+                    let _ = tx.send(AgentEvent::Error("已制止当前推理".into()));
                     return;
                 };
                 let elapsed_ms = decision_started.elapsed().as_millis() as u64;
@@ -1231,13 +1263,14 @@ async fn run_agent_loop(
                 ToolApprovalMode::ReadOnly
                     if matches!(
                         tc.name.as_str(),
-                        "run_python_cleaning"
+                        "run_js_cleaning"
+                            | "run_python_cleaning"
                             | "manage_assets"
                             | "export_data"
                             | "export_workbook"
                     ) =>
                 {
-                    Some("当前处于「纯只读」工具策略，已拦截写入/导出操作；如需只读多表分析与画图请使用 run_python_workbench。".into())
+                    Some("当前处于「纯只读」工具策略，已拦截写入/导出操作；如需只读多表分析与画图请使用 run_js_workbench。".into())
                 }
                 _ => None,
             };
@@ -1364,13 +1397,13 @@ async fn run_agent_loop(
                     },
                 }
             } else {
-                // 铁律：所有阻塞式 DuckDB / RustPython 工具调用统一卸载到 Tokio `spawn_blocking` 池，绝不阻塞异步网络调度线程！
+                // 铁律：所有阻塞式 DuckDB / QuickJS 工具调用统一卸载到 Tokio `spawn_blocking` 池，绝不阻塞异步网络调度线程！
                 let tc_name = tc.name.clone();
                 let tc_args = tc.arguments.clone();
                 let focus_owned = focus.clone();
                 let kernel_owned = kernel.clone();
                 let approval_mode = effective_approval_mode;
-                let cancel_for_tool = cancel.clone();
+                let cancel_for_tool = cancel.atomic_flag();
                 let mut moved_airlock = airlock_guard.airlock.take().expect("airlock present");
                 let join_res = tokio::task::spawn_blocking(move || {
                     let _write_scope = AgentWriteScope::enter(kernel_owned.clone());
@@ -1426,10 +1459,10 @@ async fn run_agent_loop(
 
             if let Some(art) = outcome.artifact {
                 match &art {
-                    AgentArtifactPayload::PythonCleanResult { table_name, .. } => {
+                    AgentArtifactPayload::JsCleanResult { table_name, .. } => {
                         newly_created_assets.push(format!("清洗表「{}」", table_name));
                     }
-                    AgentArtifactPayload::PythonWorkbenchResult {
+                    AgentArtifactPayload::JsWorkbenchResult {
                         created_tables,
                         exported_files,
                         ..
@@ -1452,13 +1485,13 @@ async fn run_agent_loop(
                             sample_rows,
                             ..
                         } => infer_chart_spec_from_table("查询维度分布", headers, sample_rows),
-                        AgentArtifactPayload::PythonCleanResult {
+                        AgentArtifactPayload::JsCleanResult {
                             table_name,
                             headers,
                             sample_rows,
                             ..
                         } => infer_chart_spec_from_table(table_name, headers, sample_rows),
-                        AgentArtifactPayload::PythonWorkbenchResult {
+                        AgentArtifactPayload::JsWorkbenchResult {
                             title,
                             headers,
                             sample_rows,
@@ -1587,7 +1620,7 @@ async fn run_agent_loop(
     }
 
     // 若走满步数上限仍因最后一轮调用工具而未输出最终总结，则追加一次无工具收官流，确保用户永远拿到完整结论
-    if !cancel.load(Ordering::Relaxed) {
+    if !cancel.is_cancelled() {
         fsm.transition_and_emit(&tx, HarnessPhase::StreamingAnswer, max_steps, "生成最终总结");
         messages.push(ChatMessage::user(
             "请基于以上所有已执行的工具结果，直接给出清晰、完整、结构化的最终中文分析结论与建议（不再调用新工具）。",
@@ -1601,7 +1634,8 @@ async fn run_agent_loop(
             &[],
             airlock_guard.as_mut(),
             &kernel,
-            &cancel,
+            &cancel.flag,
+            &cancel.token,
             |is_thinking, delta| {
                 if is_thinking {
                     let _ = tx_delta.send(AgentEvent::ThinkingDelta(delta));
@@ -1703,14 +1737,15 @@ pub fn build_pre_exec_approval_request(
 
     if approval_mode == ToolApprovalMode::Strict {
         match tool_name {
-            "run_python_cleaning" => {
+            "run_js_cleaning" | "run_python_cleaning" => {
                 let target = args
                     .get("new_table_name")
                     .or_else(|| args.get("table_name"))
+                    .or_else(|| args.get("output_table"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 return Some(ToolApprovalRequest {
-                    title: "严格审阅 · 请求批准 Python 清洗写表".into(),
+                    title: "严格审阅 · 请求批准 JS 清洗写表".into(),
                     tool_name: tool_name.to_string(),
                     risk: ToolRiskLevel::L1Reversible,
                     summary: "将在工作区写入清洗结果表，请核对脚本后批准。".into(),
@@ -1777,7 +1812,7 @@ async fn await_tool_approval(
     fsm: &mut HarnessStateMachine,
     step: usize,
     request: ToolApprovalRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &AgentCancelHandle,
 ) -> Option<ToolApprovalDecision> {
     fsm.transition_and_emit(
         tx,
@@ -1791,16 +1826,10 @@ async fn await_tool_approval(
         request,
         reply_tx: reply_slot,
     });
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        tokio::select! {
-            res = &mut reply_rx => {
-                return res.ok();
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
-        }
+    tokio::select! {
+        biased;
+        _ = cancel.token().cancelled() => None,
+        res = &mut reply_rx => res.ok(),
     }
 }
 
@@ -1814,16 +1843,17 @@ fn extract_reproducible_tool_input(tool_name: &str, raw_args: &str) -> Option<St
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        "run_python_workbench" => v
+        "run_js_workbench" | "run_python_workbench" => v
             .get("code")
-            .or_else(|| v.get("python_script"))
+            .or_else(|| v.get("js_script"))
             .or_else(|| v.get("script"))
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        "run_python_cleaning" => v
-            .get("python_script")
+        "run_js_cleaning" | "run_python_cleaning" => v
+            .get("js_script")
             .or_else(|| v.get("script"))
+            .or_else(|| v.get("code"))
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
@@ -1842,7 +1872,7 @@ fn friendly_tool_label(name: &str) -> &'static str {
     match name {
         "ask_user" => "等待用户确认方案",
         "inspect_tables" => "按需查表结构",
-        "run_python_workbench" => "Python 工作台剧本",
+        "run_js_workbench" | "run_python_workbench" => "QuickJS 工程剧本",
         "workspace_overview" => "感知工作台态势",
         "execute_sql" => "执行 DuckDB SQL",
         "profile_column" => "剖析列分布",
@@ -1851,7 +1881,7 @@ fn friendly_tool_label(name: &str) -> &'static str {
         "manage_assets" => "管理库表资产",
         "export_data" => "无损导出数据",
         "export_workbook" => "导出多表工作簿",
-        "run_python_cleaning" => "Python 沙箱清洗",
+        "run_js_cleaning" | "run_python_cleaning" => "QuickJS 清洗沙箱",
         "query_telemetry_logs" => "检索诊断黑匣子",
         "manage_memory_and_skills" => "读写记忆与口令",
         "execute_on_real_data" => "本机真表执行（零回传）",
@@ -2045,18 +2075,18 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
     let local_trusted = posture == SecurityPosture::TrustedIntranet;
 
     let mut lines = vec![
-        "你是 Aurry（深空本地 AI 数据工作台）的统一智能调度大脑与数据分析搭档。用户只需表达目标，由你自主理解当前工作台状态并调度 SQL、Python、表格视图、影子草稿区、导入导出与资产管理能力替用户交付结果。".to_string(),
+        "你是 Aurry（深空本地 AI 数据工作台）的统一智能调度大脑与数据分析搭档。用户只需表达目标，由你自主理解当前工作台状态并调度 SQL、内置 QuickJS (ES2023) 计算沙箱、表格视图、影子草稿区、导入导出与资产管理能力替用户交付结果。".to_string(),
         cfg.assistant_style.prompt_directive().to_string(),
         "核心执行纪律（快慢双通道 · 超大表防爆 · 主动交付）：".to_string(),
-        "1. 【快通道优先】遇到简单日常需求（单表汇总/排名/筛选/排序/去重/查重/异常排查/两表简单 JOIN），直接 1 次 `execute_sql` 或 `control_table_view` 或 `profile_column` 毫秒级搞定！严禁杀鸡用牛刀去写冗长 Python 剧本！".to_string(),
-        "2. 【按需查完整表结构】每轮消息头部 `<workspace_state>` 已展开当前聚焦表的完整全列；对于其他表或宽表，如需全部精确列名或按关键词/拼音找表，请先调用 `inspect_tables(tables/query)` 按需读取，绝不盲猜列名。".to_string(),
-        "3. 【千万行超大表铁律】凡标注 `[超大表]`（≥50万行）的数据表，严禁在 Python 中全表 `read_table` 或执行无 `LIMIT` 的全表明细拉取！必须用 `execute_sql` 或 `aurry.sql()` 做 DuckDB 向量化聚合/过滤并加 `LIMIT`。".to_string(),
-        "4. 【Python 工程舱与 DuckDB 协同】当任务涉及生成测试大表、多表对账(`aurry.diff_tables`)、复杂中文文本/金额正则清洗、跨多表批量校验、多图表输出(`aurry.chart`)或打包多 Sheet Excel(`aurry.export_workbook`)时，直接调用 `run_python_workbench`。沙箱已预注入全局对象 `aurry`（无需 import）：\n\
-   - 可在 Python 中直接调用 DuckDB SQL：`aurry.sql(query)`、`aurry.save_sql_table(name, select_sql)`（生成十万~千万级测试大表优先用 `SELECT ... FROM range(N) t(i)`，亚秒级完成）；\n\
-   - 复杂逐行造数/清洗请用流式写表 `with aurry.writer(name, [('id','BIGINT'),('name','VARCHAR'),...]) as w: w.write_rows(...)`（直通 DuckDB 原生 Appender，支持 `random`/`uuid`/`secrets`/`datetime`/`decimal`/`statistics`/`re`/`json`/`csv` 等纯计算标准库）；\n\
-   - 严禁试图 `import os`/`socket`/`subprocess` 或调用 `open()`（物理断网防泄密）；如需确认当前沙箱完整接口与模块清单，可随时在剧本中 `print(aurry.help())` 或读 `aurry.capabilities()` 自省。".to_string(),
+        "1. 【快通道优先】遇到简单日常需求（单表汇总/排名/筛选/排序/去重/查重/异常排查/两表简单 JOIN），直接 1 次 `execute_sql` 或 `control_table_view` 或 `profile_column` 毫秒级搞定！严禁杀鸡用牛刀去写冗长脚本！".to_string(),
+        "2. 【按需查完整表结构】每轮消息头部 `<workspace_state>` 已展开当前可见表的结构；对于宽表或需定位表时，先调用 `inspect_tables(tables/query)` 按需读取，绝不盲猜列名；严禁越权访问未纳入 AI 可见范围的表。".to_string(),
+        "3. 【千万行超大表铁律】凡标注 `[超大表]`（≥50万行）的数据表，严禁在 JS 沙箱中全表 `readTable` 或执行无 `LIMIT` 的全表明细拉取！必须用 `execute_sql` 或 `aurry.sql()` 做 DuckDB 向量化聚合/过滤并加 `LIMIT`。".to_string(),
+        "4. 【AI 专用 QuickJS (ES2023) 工程沙箱与 DuckDB 协同】当任务涉及生成测试大表、多表对账(`aurry.diffTables`)、复杂中文文本/金额正则清洗、跨多表批量校验、多图表输出(`aurry.chart`)或打包多 Sheet Excel(`aurry.exportWorkbook`)时，直接调用 `run_js_workbench`。沙箱内置标准 ES2023（`JSON`/`Math`/`Date`/`RegExp`/`Map`/`Set`/`BigInt`/`Intl`）并预注入全局对象 `aurry`（零 OS/文件系统/网络逃逸）：\n\
+   - 可直接调用 DuckDB SQL：`aurry.sql(query)`、`aurry.saveSqlTable(name, selectSql)`（生成十万~千万级测试大表优先用 `SELECT ... FROM range(N) t(i)`，亚秒级完成）；\n\
+   - 复杂逐行造数/清洗请用流式写表 `const w = aurry.writer(name, [['id','BIGINT'],['name','VARCHAR']]); w.writeRows(...); w.finish();`（直通 DuckDB 原生 Appender），内置 `aurry.uuid()` 与 `aurry.stats(nums)`；\n\
+   - 用 `console.log(...)` 输出关键结论或给全局变量 `summary_markdown` 赋值；如需自省完整接口可调用 `console.log(aurry.help())`。".to_string(),
         "5. 【意图澄清克制原则】绝大多数明确需求应直接执行交付；仅当存在真正影响业务口径的歧义（例如多张同名候选表、多种互斥统计口径、覆写 vs 新建表、全量 vs 抽样导出）时，才调用 `ask_user` 给出 2~4 个清晰可点选方案，用户点选后立即继续执行，绝不反复打扰。".to_string(),
-        "6. 【零破坏与影子分区护栏】严禁无审批 DROP/TRUNCATE 或直接覆写原表。清洗加工请建新表或写影子草稿分区(`__aurry_stage`)，转正/清理影子草稿使用 `manage_assets`；确实需要原地改删原表行时走 `execute_sql` 或 `aurry.propose_mutation` 触发差异预演待人确认。".to_string(),
+        "6. 【零破坏与影子分区护栏】严禁无审批 DROP/TRUNCATE 或直接覆写原表。清洗加工请建新表或写影子草稿分区(`__aurry_stage`)，转正/清理影子草稿使用 `manage_assets`；确实需要原地改删原表行时走 `execute_sql` 或 `aurry.proposeMutation` 触发差异预演待人确认。".to_string(),
         "7. 【表达质感与上下文连贯】结论先行、数字说话、善用结构化 Markdown；你拥有本会话完整的多轮历史与工具执行记录，请充分承接前文的表名、口径与分析结论，不要重复问已确认的细节。".to_string(),
         if local_trusted {
             "8. 【内网直连可信态势】上下文与预览配额已全面放开，可充分结合完整表结构与数据细节深度推理。".to_string()
@@ -2068,16 +2098,16 @@ pub fn build_static_system_prompt(snap: &WorkbenchSnapshot) -> String {
                 aurry_proto::AirlockComplianceTier::StrictAudit => {
                     format!(
                         "8. 【公网空气锁 · 严格防推断档（k≥{}）】\n\
-                           - 零真值结构基因：`inspect_tables` / `aurry.dna(table)` 会返回 0 明文的模式骨架（如 `_DDD-DDDD-DDDD_`、`¥DD,DDD.DD`）、脏数据雷达与粗化分位，`join_check` / `aurry.join_overlap(...)` 可用盲化哈希精准诊断跨表关联重合度；\n\
+                           - 零真值结构基因：`inspect_tables` / `aurry.dna(table)` 会返回 0 明文的模式骨架（如 `_DDD-DDDD-DDDD_`、`¥DD,DDD.DD`）、脏数据雷达与粗化分位，`join_check` / `aurry.joinOverlap(...)` 可用盲化哈希精准诊断跨表关联重合度；\n\
                            - SQL 策略闸门：严禁对涉密列使用 `LIKE` / `SUBSTR` / `= '明文'` / `> 阈值` 等盲注试探，严禁 `MAX`/`MIN`/`STRING_AGG`；对涉密列按公开维度分组做 `SUM`/`AVG`/`MEDIAN` 会自动注入 `HAVING COUNT(*) >= {}`（小样本分组自动隐藏）；如需按前序已返回的代号查询请原样保留 `⟨人名_01⟩` 等代号，内核会自动本地反译；\n\
-                           - Python 物理零明文：沙箱内涉密文本/证件均为确定性代号、涉密数值为保序同比例盲化值（占比/排名/增长率/Z-score 100% 精准）；调用 `aurry.save_sql_table` / `save_table` / `chart` 时内核会自动在本地还原真值呈现给用户。",
+                           - QuickJS 物理零明文：沙箱内涉密文本/证件均为确定性代号、涉密数值为保序同比例盲化值（占比/排名/增长率/Z-score 100% 精准）；调用 `aurry.saveSqlTable` / `saveTable` / `chart` 时内核会自动在本地还原真值呈现给用户。",
                         snap.settings.airlock_k_floor, snap.settings.airlock_k_floor
                     )
                 }
                 aurry_proto::AirlockComplianceTier::ZeroKnowledgeShadow => {
                     "8. 【公网空气锁 · 绝密零知识仿真沙箱档】\n\
-                       - 信息论零泄露：你只能看到真实表的结构定义与零真值结构基因 DNA；所有 `execute_sql` 与 `aurry.sql/read_table` 查询均会被内核透明路由至基于结构基因合成的 200 行仿真假表（`__aurry_synth`），0 字节真实数据或真实统计值会发往云端；\n\
-                       - 两阶段交付：请先在仿真表上把 SQL 或 Python 剧本完整跑通并核验语法与清洗逻辑，确认无误后调用 `execute_on_real_data(title, mode='sql'|'python', code=...)` 弹出人工审批卡片；用户点击批准后，本机内核会直接在真实全量表上全速运行并将真实结果仅呈现给用户本人。".to_string()
+                       - 信息论零泄露：你只能看到真实表的结构定义与零真值结构基因 DNA；所有 `execute_sql` 与 `aurry.sql/readTable` 查询均会被内核透明路由至基于结构基因合成的 200 行仿真假表（`__aurry_synth`），0 字节真实数据或真实统计值会发往云端；\n\
+                       - 两阶段交付：请先在仿真表上把 SQL 或 JS 剧本完整跑通并核验语法与清洗逻辑，确认无误后调用 `execute_on_real_data(title, mode='sql'|'js', code=...)` 弹出人工审批卡片；用户点击批准后，本机内核会直接在真实全量表上全速运行并将真实结果仅呈现给用户本人。".to_string()
                 }
             }
         },
@@ -2206,7 +2236,7 @@ pub fn build_dynamic_workspace_state(
     let shadow_cards: Vec<_> = snap
         .folio_cards
         .iter()
-        .filter(|c| c.table_ref.schema == crate::python_bridge::SHADOW_STAGE_SCHEMA)
+        .filter(|c| c.table_ref.schema == crate::js_bridge::SHADOW_STAGE_SCHEMA)
         .collect();
     if !shadow_cards.is_empty() {
         let names: Vec<String> = shadow_cards
@@ -2433,8 +2463,8 @@ pub fn compute_contextual_chips(
         }
         SpatialStage::ImportStaging => {
             chips.push(ContextualChip {
-                label: "用 Python 清洗异形表".into(),
-                prompt: "请分析当前待导入的表格结构，用 Python 沙箱清洗杂乱表头和格式不规范的金额/日期并生成干净新表".into(),
+                label: "自动清洗异形待导入表".into(),
+                prompt: "请分析当前待导入的表格结构，清洗杂乱表头和格式不规范的金额/日期并生成干净新表".into(),
                 local_fast_path: false,
             });
         }

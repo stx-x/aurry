@@ -1,4 +1,4 @@
-//! 表格工作台 · SQL/Python 双引擎代码舱与 L2 修改预演对照舞台
+//! 表格工作台 · 纯净 SQL 代码舱与 L2 修改预演对照舞台
 
 use std::ops::Range;
 
@@ -12,10 +12,10 @@ use gpui_kit::*;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sheet_view::{BOTTOM_OVERSCROLL_ROWS, ROW_NUM_GUTTER_WIDTH};
 use crate::ui_kit::{mono_font_family, resolve_editor_font_family, tabular_nums, vec_icon};
-use crate::workspace::{AurryWorkspace, CodeChamberMode};
+use crate::workspace::AurryWorkspace;
 
 impl AurryWorkspace {
-    /// 极简纯净 SQL / Python 双引擎编辑器（切换与动作全部收敛于顶栏药丸，编辑区零多余栏位）
+    /// 极简纯净 SQL 代码舱（动作全部收敛于顶栏药丸，编辑区零多余栏位）
     pub(crate) fn render_sql_chamber(
         &self,
         pal: InkPalette,
@@ -24,7 +24,6 @@ impl AurryWorkspace {
     ) -> impl IntoElement {
         let editor_font =
             resolve_editor_font_family(&self.snapshot.settings.editor_font_family);
-        let is_py = self.sheet.code_chamber_mode == CodeChamberMode::Python;
 
         div()
             .size_full()
@@ -36,7 +35,6 @@ impl AurryWorkspace {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            // 核心代码编辑区（SQL / Python 各自独立保留草稿与光标，切换零丢失）
             .child(
                 div()
                     .flex_1()
@@ -44,321 +42,54 @@ impl AurryWorkspace {
                     .w_full()
                     .font_family(editor_font)
                     .text_size(ts.code)
-                    .child(if is_py {
-                        Editor::new(&self.sheet.python_editor)
-                            .h(relative(1.0))
-                            .bordered(false)
-                            .into_any_element()
-                    } else {
+                    .child(
                         Editor::new(&self.sheet.sql_editor)
                             .h(relative(1.0))
-                            .bordered(false)
-                            .into_any_element()
-                    }),
+                            .bordered(false),
+                    ),
             )
-            // SQL 模式：报错横条
-            .when(!is_py, |el| {
-                el.when_some(self.sheet.last_sql_error.clone(), |el, err_msg| {
-                    el.child(
-                        div()
-                            .px(px(11.0))
-                            .py(px(5.0))
-                            .rounded(px(6.5))
-                            .bg(pal.cinnabar_soft)
-                            .border_1()
-                            .border_color(pal.cinnabar_danger)
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .font_family(mono_font_family())
-                            .text_size(ts.micro)
-                            .text_color(pal.cinnabar_danger)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(vec_icon(
-                                        IconName::TriangleAlert,
-                                        12.5,
-                                        pal.cinnabar_danger,
-                                    ))
-                                    .child(err_msg),
-                            )
-                            .child(
-                                div()
-                                    .id("dismiss-sql-err")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sheet.last_sql_error = None;
-                                        cx.notify();
-                                    }))
-                                    .child(vec_icon(IconName::X, 12.0, pal.cinnabar_danger)),
-                            ),
-                    )
-                })
-            })
-            // Python 模式：实时运行态进度条 + 本地沙箱运行回执控制台
-            .when(is_py && self.sheet.python_running, |el| {
-                let elapsed_lbl = self
-                    .sheet.python_started_at
-                    .map(|t| {
-                        let s = t.elapsed().as_secs_f32();
-                        if s < 10.0 {
-                            format!("{:.1}s", s)
-                        } else {
-                            format!("{:.0}s", s)
-                        }
-                    })
-                    .unwrap_or_else(|| "0.0s".to_string());
+            .when_some(self.sheet.last_sql_error.clone(), |el, err_msg| {
                 el.child(
                     div()
-                        .w_full()
                         .px(px(11.0))
-                        .py(px(6.5))
-                        .rounded(px(8.0))
-                        .bg(pal.accent_soft)
+                        .py(px(5.0))
+                        .rounded(px(6.5))
+                        .bg(pal.cinnabar_soft)
                         .border_1()
-                        .border_color(pal.accent_border)
+                        .border_color(pal.cinnabar_danger)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
+                        .font_family(mono_font_family())
+                        .text_size(ts.micro)
+                        .text_color(pal.cinnabar_danger)
                         .child(
                             div()
+                                .flex_1()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .gap(px(7.0))
-                                .child(div().size(px(7.0)).rounded_full().bg(pal.accent))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.accent)
-                                        .child("Python 剧本执行中（含底层 DuckDB 计算）…"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_font_family())
-                                        .font_features(tabular_nums())
-                                        .text_size(px(10.5))
-                                        .text_color(pal.ink_secondary)
-                                        .child(elapsed_lbl),
-                                ),
+                                .gap(px(6.0))
+                                .child(vec_icon(
+                                    IconName::TriangleAlert,
+                                    12.5,
+                                    pal.cinnabar_danger,
+                                ))
+                                .child(err_msg),
                         )
                         .child(
                             div()
-                                .id("cancel-py-chamber-btn")
+                                .id("dismiss-sql-err")
                                 .cursor_pointer()
-                                .h(px(20.0))
-                                .px(px(9.0))
-                                .rounded_full()
-                                .bg(pal.cinnabar_soft)
-                                .border_1()
-                                .border_color(pal.cinnabar_danger)
-                                .hover(|s| {
-                                    s.bg(pal.cinnabar_danger).text_color(pal.cinnabar_fg)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.cinnabar_danger)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_active_heavy_op(cx);
+                                    this.sheet.last_sql_error = None;
+                                    cx.notify();
                                 }))
-                                .child("停止运行"),
+                                .child(vec_icon(IconName::X, 12.0, pal.cinnabar_danger)),
                         ),
                 )
-            })
-            .when(is_py && !self.sheet.python_running, |el| {
-                el.when_some(self.sheet.last_python_output.clone(), |el, res| {
-                    let accent_col = if res.ok {
-                        pal.jade_ok
-                    } else {
-                        pal.cinnabar_danger
-                    };
-                    let copy_out = if res.stdout.is_empty() {
-                        res.summary.clone()
-                    } else {
-                        res.stdout.clone()
-                    };
-                    el.child(
-                        div()
-                            .w_full()
-                            .max_h(px(220.0))
-                            .rounded(px(8.0))
-                            .bg(if res.ok {
-                                pal.surface_subtle
-                            } else {
-                                pal.cinnabar_soft
-                            })
-                            .border_1()
-                            .border_color(if res.ok {
-                                pal.hairline
-                            } else {
-                                pal.cinnabar_danger
-                            })
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.5))
-                                    .border_b_1()
-                                    .border_color(pal.hairline)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(accent_col),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(accent_col)
-                                                    .child(if res.ok {
-                                                        format!(
-                                                            "{} · {}ms",
-                                                            res.summary, res.elapsed_ms
-                                                        )
-                                                    } else {
-                                                        res.summary.clone()
-                                                    }),
-                                            )
-                                            .when(!res.created_tables.is_empty(), |row| {
-                                                let lbl = res
-                                                    .created_tables
-                                                    .iter()
-                                                    .map(|(n, r)| format!("{}({}行)", n, r))
-                                                    .collect::<Vec<_>>()
-                                                    .join("、");
-                                                row.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(pal.jade_soft)
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.jade_ok)
-                                                        .child(format!("新表: {}", lbl)),
-                                                )
-                                            })
-                                            .when(!res.exported_files.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(pal.accent_soft)
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.accent)
-                                                        .child(format!(
-                                                            "已导出 {} 份",
-                                                            res.exported_files.len()
-                                                        )),
-                                                )
-                                            })
-                                            .when(res.charts_count > 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(pal.pulse_soft)
-                                                        .text_size(px(9.5))
-                                                        .text_color(pal.pulse)
-                                                        .child(format!(
-                                                            "图表 {} 张",
-                                                            res.charts_count
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .id("copy-py-console-out")
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.0))
-                                                    .text_color(pal.ink_muted)
-                                                    .hover(|s| s.text_color(pal.ink_primary))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    copy_out.clone(),
-                                                                ),
-                                                            );
-                                                            this.show_ephemeral_toast(
-                                                                "已复制 Python 输出",
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child("复制"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("dismiss-py-out")
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.sheet.last_python_output = None;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(vec_icon(
-                                                        IconName::X,
-                                                        11.5,
-                                                        pal.ink_muted,
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .when(!res.stdout.trim().is_empty(), |box_el| {
-                                box_el.child(
-                                    div()
-                                        .id("py-console-scroll")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .font_family(mono_font_family())
-                                        .text_size(px(11.0))
-                                        .line_height(relative(1.48))
-                                        .text_color(if res.ok {
-                                            pal.ink_secondary
-                                        } else {
-                                            pal.cinnabar_danger
-                                        })
-                                        .child(res.stdout),
-                                )
-                            }),
-                    )
-                })
             })
     }
 

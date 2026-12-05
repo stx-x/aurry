@@ -178,15 +178,15 @@ mod guard {
 
     /// 视图文件行数上限（棘轮：只允许调低，不允许调高）
     const MAX_LINES: &[(&str, usize)] = &[
-        ("workspace.rs", 2_900),
-        ("sheet_view.rs", 2_750),
+        ("workspace.rs", 2_880),
+        ("sheet_view.rs", 2_620),
         ("control_assistant.rs", 2_250),
         ("workspace_agent.rs", 2_000),
         ("agent_view.rs", 1_950),
         ("control_view.rs", 1_650),
         ("control_security.rs", 1_550),
-        ("table_sidebar.rs", 1_450),
-        ("sheet_chamber.rs", 920),
+        ("table_sidebar.rs", 1_350),
+        ("sheet_chamber.rs", 650),
         ("folio_view.rs", 800),
         ("agent_popovers.rs", 800),
         ("workspace_io.rs", 750),
@@ -195,10 +195,10 @@ mod guard {
         ("sheet_overlays.rs", 540),
         ("airlock_diff_view.rs", 520),
         ("asset_radar_view.rs", 520),
-        ("workspace_editor.rs", 500),
-        ("agent_markdown.rs", 480),
+        ("workspace_editor.rs", 260),
+        ("agent_markdown.rs", 430),
         ("workspace_agent_sessions.rs", 320),
-        ("workspace_state.rs", 260),
+        ("workspace_state.rs", 240),
     ];
 
     /// 底层核心热文件行数上限（防止已拆分的存储/模型核心重新膨胀）

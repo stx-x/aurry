@@ -11,6 +11,7 @@ use aurry_proto::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 pub use crate::llm_probe::{probe_llm_endpoint_and_models, test_llm_connectivity};
 use crate::llm_wire::{build_human_readable_audit_preview, role_tag_cn};
@@ -114,6 +115,7 @@ pub async fn stream_llm_with_airlock<F>(
     airlock: &mut AirlockSession,
     kernel: &KernelHandle,
     cancel: &AtomicBool,
+    cancel_token: &CancellationToken,
     mut on_delta: F,
 ) -> Result<LlmStreamOutput>
 where
@@ -283,8 +285,8 @@ where
     let mut last_err: Option<anyhow::Error> = None;
     let max_attempts = 3usize;
     for attempt in 0..max_attempts {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("已按用户要求停止生成");
+        if cancel.load(Ordering::Relaxed) || cancel_token.is_cancelled() {
+            bail!("已按用户要求制止生成");
         }
         // 第 1 次走默认协议协商；若遇代理/网关 HTTP/2 RST_STREAM 或分块流中断，重试自动降级为 HTTP/1.1 直连并开启 TCP 保活
         let mut builder = reqwest::Client::builder()
@@ -302,13 +304,23 @@ where
         let mut req = adapter.prepare_request(&client, &endpoint, api_key);
 
         req = req.json(&body);
-        let resp = match req.send().await {
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                bail!("已按用户要求制止生成");
+            }
+            r = req.send() => r,
+        };
+        let resp = match send_res {
             Ok(r) => r,
             Err(e) => {
                 let err = anyhow!("连接模型接口失败（{}）：{}", config.provider.label_cn(), e);
-                if attempt + 1 < max_attempts && !cancel.load(Ordering::Relaxed) {
+                if attempt + 1 < max_attempts
+                    && !cancel.load(Ordering::Relaxed)
+                    && !cancel_token.is_cancelled()
+                {
                     last_err = Some(err);
-                    tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    sleep_cancellable(500 * (attempt as u64 + 1), cancel_token).await?;
                     continue;
                 }
                 return Err(err);
@@ -317,14 +329,22 @@ where
 
         if !resp.status().is_success() {
             let code = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
+            let err_body = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => bail!("已按用户要求制止生成"),
+                t = resp.text() => t.unwrap_or_default(),
+            };
             let brief: String = err_body.chars().take(360).collect();
             let err = anyhow!("模型接口返回错误 HTTP {}：{}", code.as_u16(), brief);
             // 仅对 429 / 502 / 503 / 504 临时网关抖动自动退避重试
             let retryable_status = matches!(code.as_u16(), 429 | 502 | 503 | 504);
-            if retryable_status && attempt + 1 < max_attempts && !cancel.load(Ordering::Relaxed) {
+            if retryable_status
+                && attempt + 1 < max_attempts
+                && !cancel.load(Ordering::Relaxed)
+                && !cancel_token.is_cancelled()
+            {
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_millis(700 * (attempt as u64 + 1))).await;
+                sleep_cancellable(700 * (attempt as u64 + 1), cancel_token).await?;
                 continue;
             }
             return Err(err);
@@ -340,13 +360,13 @@ where
 
         let parse_res = match config.effective_wire_format() {
             LlmWireFormat::OpenAiCompat => {
-                parse_openai_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+                parse_openai_sse(resp, airlock, stats.clone(), cancel, cancel_token, &mut tracked_delta).await
             }
             LlmWireFormat::Anthropic => {
-                parse_anthropic_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+                parse_anthropic_sse(resp, airlock, stats.clone(), cancel, cancel_token, &mut tracked_delta).await
             }
             LlmWireFormat::Gemini => {
-                parse_gemini_sse(resp, airlock, stats.clone(), cancel, &mut tracked_delta).await
+                parse_gemini_sse(resp, airlock, stats.clone(), cancel, cancel_token, &mut tracked_delta).await
             }
         };
 
@@ -357,9 +377,13 @@ where
             }
             Err(e) => {
                 // 若尚未吐出任何首字且非用户主动取消，自动切换 HTTP/1.1 透明重连，彻底消除偶发流中断
-                if !emitted_any && !cancel.load(Ordering::Relaxed) && attempt + 1 < max_attempts {
+                if !emitted_any
+                    && !cancel.load(Ordering::Relaxed)
+                    && !cancel_token.is_cancelled()
+                    && attempt + 1 < max_attempts
+                {
                     last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    sleep_cancellable(600 * (attempt as u64 + 1), cancel_token).await?;
                     continue;
                 }
                 return Err(e);
@@ -370,6 +394,70 @@ where
     Err(last_err.unwrap_or_else(|| anyhow!("连接模型接口失败")))
 }
 
+async fn sleep_cancellable(ms: u64, cancel_token: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => bail!("已按用户要求制止生成"),
+        _ = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
+    }
+}
+
+/// 统一驱动 OpenAI / Anthropic / Gemini 三大 SSE 字节流（零重复样板，0ms 响应 CancellationToken 制止）
+async fn drive_sse_stream<F>(
+    resp: reqwest::Response,
+    cancel: &AtomicBool,
+    cancel_token: &CancellationToken,
+    mut on_line: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> (bool, bool),
+{
+    let mut reader = SseLineReader::new();
+    let mut byte_stream = resp.bytes_stream();
+    let mut saw_done = false;
+    let mut saw_finish = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || cancel_token.is_cancelled() {
+            bail!("已按用户要求制止生成");
+        }
+        let next_item = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => bail!("已按用户要求制止生成"),
+            item = byte_stream.next() => item,
+        };
+        let Some(chunk_res) = next_item else {
+            break;
+        };
+        if cancel.load(Ordering::Relaxed) || cancel_token.is_cancelled() {
+            bail!("已按用户要求制止生成");
+        }
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                if saw_done || saw_finish {
+                    break;
+                }
+                return Err(anyhow!("读取流式响应中断：{}", e));
+            }
+        };
+        reader.push_bytes(&bytes);
+        while let Some(line) = reader.next_line() {
+            let (d, f) = on_line(line);
+            saw_done |= d;
+            saw_finish |= f;
+        }
+        if saw_done {
+            break;
+        }
+    }
+    if let Some(tail_line) = reader.flush_remaining() {
+        let _ = on_line(tail_line);
+    }
+    Ok(())
+}
+
+/// 同步构建焦点脱敏 Diff 片段（仅选取实际发生映射或最近若干轮）
 pub(crate) fn build_focused_airlock_diff_segments(
     raw_msgs: &[ChatMessage],
     masked_msgs: &[ChatMessage],
@@ -529,23 +617,20 @@ async fn parse_openai_sse<F>(
     airlock: &AirlockSession,
     stats: AirlockMaskStats,
     cancel: &AtomicBool,
+    cancel_token: &CancellationToken,
     on_delta: &mut F,
 ) -> Result<LlmStreamOutput>
 where
     F: FnMut(bool, String),
 {
-    let mut byte_stream = resp.bytes_stream();
-    let mut reader = SseLineReader::new();
     let mut raw_reasoning = String::new();
     let mut raw_content = String::new();
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut saw_done = false;
-    let mut saw_finish_reason = false;
     let mut stream_err_msg: Option<String> = None;
 
-    let mut process_line = |line: String| -> (bool, bool) {
+    let process_line = |line: String| -> (bool, bool) {
         let line = line.trim();
         let Some(data) = line.strip_prefix("data:") else {
             return (false, false);
@@ -624,34 +709,7 @@ where
         (false, finished)
     };
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("已按用户要求停止生成");
-        }
-        let bytes = match chunk_res {
-            Ok(b) => b,
-            Err(e) => {
-                // 很多代理/网关在发出 `[DONE]` 或 `finish_reason` 后直接断开 TCP 而不发末尾 0-chunk；
-                // 此时数据已 100% 完整，直接平滑收尾，不再误报「读取流式响应中断」！
-                if saw_done || saw_finish_reason {
-                    break;
-                }
-                return Err(anyhow!("读取流式响应中断：{}", e));
-            }
-        };
-        reader.push_bytes(&bytes);
-        while let Some(line) = reader.next_line() {
-            let (d, f) = process_line(line);
-            saw_done |= d;
-            saw_finish_reason |= f;
-        }
-        if saw_done {
-            break;
-        }
-    }
-    if let Some(tail_line) = reader.flush_remaining() {
-        let _ = process_line(tail_line);
-    }
+    drive_sse_stream(resp, cancel, cancel_token, process_line).await?;
     if let Some(err_msg) = stream_err_msg
         && raw_content.is_empty()
         && tc_acc.is_empty()
@@ -692,22 +750,19 @@ async fn parse_anthropic_sse<F>(
     airlock: &AirlockSession,
     stats: AirlockMaskStats,
     cancel: &AtomicBool,
+    cancel_token: &CancellationToken,
     on_delta: &mut F,
 ) -> Result<LlmStreamOutput>
 where
     F: FnMut(bool, String),
 {
-    let mut byte_stream = resp.bytes_stream();
-    let mut reader = SseLineReader::new();
     let mut raw_reasoning = String::new();
     let mut raw_content = String::new();
     let mut think_dec = StreamingAirlockDecoder::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut saw_message_stop = false;
-    let mut saw_stop_reason = false;
 
-    let mut process_line = |line: String| -> (bool, bool) {
+    let process_line = |line: String| -> (bool, bool) {
         let line = line.trim();
         let Some(data) = line.strip_prefix("data:") else {
             return (false, false);
@@ -784,32 +839,7 @@ where
         (false, false)
     };
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("已按用户要求停止生成");
-        }
-        let bytes = match chunk_res {
-            Ok(b) => b,
-            Err(e) => {
-                if saw_message_stop || saw_stop_reason {
-                    break;
-                }
-                return Err(anyhow!("读取流式响应中断：{}", e));
-            }
-        };
-        reader.push_bytes(&bytes);
-        while let Some(line) = reader.next_line() {
-            let (ms, sr) = process_line(line);
-            saw_message_stop |= ms;
-            saw_stop_reason |= sr;
-        }
-        if saw_message_stop {
-            break;
-        }
-    }
-    if let Some(tail_line) = reader.flush_remaining() {
-        let _ = process_line(tail_line);
-    }
+    drive_sse_stream(resp, cancel, cancel_token, process_line).await?;
 
     let tail_r = think_dec.flush(airlock);
     if !tail_r.is_empty() {
@@ -844,18 +874,16 @@ async fn parse_gemini_sse<F>(
     airlock: &AirlockSession,
     stats: AirlockMaskStats,
     cancel: &AtomicBool,
+    cancel_token: &CancellationToken,
     on_delta: &mut F,
 ) -> Result<LlmStreamOutput>
 where
     F: FnMut(bool, String),
 {
-    let mut byte_stream = resp.bytes_stream();
-    let mut reader = SseLineReader::new();
     let mut raw_content = String::new();
     let mut content_dec = StreamingAirlockDecoder::new();
     let mut tool_calls = Vec::new();
     let mut tc_seq = 0usize;
-    let mut saw_finish_reason = false;
 
     let mut process_line = |line: String| -> bool {
         let line = line.trim();
@@ -907,27 +935,7 @@ where
         finished
     };
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("已按用户要求停止生成");
-        }
-        let bytes = match chunk_res {
-            Ok(b) => b,
-            Err(e) => {
-                if saw_finish_reason {
-                    break;
-                }
-                return Err(anyhow!("读取流式响应中断：{}", e));
-            }
-        };
-        reader.push_bytes(&bytes);
-        while let Some(line) = reader.next_line() {
-            saw_finish_reason |= process_line(line);
-        }
-    }
-    if let Some(tail_line) = reader.flush_remaining() {
-        let _ = process_line(tail_line);
-    }
+    drive_sse_stream(resp, cancel, cancel_token, |line| (false, process_line(line))).await?;
 
     let tail_c = content_dec.flush(airlock);
     if !tail_c.is_empty() {

@@ -12,7 +12,6 @@ use aurry_proto::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
-use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,8 +26,7 @@ use crate::control_view::SecuritySubTab;
 use crate::latest_task::LatestTask;
 use crate::palette::{InkPalette, TypeScale};
 use crate::sql_lsp::{
-    PythonLspProvider, SqlLspCompletionProvider, apply_duckdb_diagnostic,
-    apply_ruff_python_diagnostics, clear_duckdb_diagnostics,
+    SqlLspCompletionProvider, apply_duckdb_diagnostic, clear_duckdb_diagnostics,
 };
 use crate::table_sidebar::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TableSidebarState};
 use crate::ui_kit::{resolve_editor_font_family, vec_icon};
@@ -49,31 +47,11 @@ pub(crate) enum ControlSection {
     Assistant,
 }
 
-/// 顶部代码舱双引擎模式（SQL 原生查询 ⇄ Python Workbench 剧本）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CodeChamberMode {
-    #[default]
-    Sql,
-    Python,
-}
-
-/// 本地 Python 编辑器执行回执（零阻塞异步返回后渲染于代码舱底部控制台）
-#[derive(Debug, Clone)]
-pub(crate) struct PythonEditorRunResult {
-    pub(crate) ok: bool,
-    pub(crate) elapsed_ms: u64,
-    pub(crate) summary: String,
-    pub(crate) stdout: String,
-    pub(crate) created_tables: Vec<(String, u64)>,
-    pub(crate) exported_files: Vec<String>,
-    pub(crate) charts_count: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeavyOpKind {
     Write,
     Export,
-    Python,
+    Script,
 }
 
 #[derive(Debug, Clone)]
@@ -297,7 +275,6 @@ impl AurryWorkspace {
             );
             st
         });
-        let agent_resizable_state = cx.new(|_| ResizableState::default());
 
         let initial_sql = snapshot
             .sheet_page
@@ -319,45 +296,37 @@ impl AurryWorkspace {
             st
         });
 
-        let comp_for_py = completion_items_shared.clone();
-        let python_editor = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx)
-                .language("python")
-                .line_number(true)
-                .auto_close(true)
-                .smart_indent(true)
-                .searchable(true);
-            PythonLspProvider::attach(&mut st, comp_for_py);
-            st
-        });
-
-        // 实时 Ruff Python 3.13 语法解析红波浪线诊断（按键即检，亚毫秒零卡顿）
-        cx.subscribe_in(
-            &python_editor,
-            window,
-            |_this, state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    state.update(cx, |ed, cx| {
-                        apply_ruff_python_diagnostics(ed, cx);
-                    });
-                }
-            },
-        )
-        .detach();
-
         cx.subscribe_in(
             &omni_input,
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
+                    if this.agent.omni_enter_consumed_by_popup {
+                        this.agent.omni_enter_consumed_by_popup = false;
+                        return;
+                    }
                     let raw = state.read(cx).value().to_string();
                     let trimmed = raw.trim().to_string();
                     if !trimmed.is_empty() {
+                        this.agent.omni_popup_dismissed_anchor = None;
                         state.update(cx, |s, cx| s.set_value("", window, cx));
                         this.handle_omni_submit(&trimmed, window, cx);
                     }
                 }
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.agent.omni_enter_consumed_by_popup = false;
+                    // 若用户删掉了之前按 Esc 临时隐藏的 `@` 锚点，自动清除抑制标记
+                    if let Some(anchor) = this.agent.omni_popup_dismissed_anchor {
+                        let cur = state.read(cx).value().to_string();
+                        if cur.len() <= anchor
+                            || cur.as_bytes().get(anchor).copied() != Some(b'@')
+                                && cur.as_bytes().get(anchor).copied() != Some(b'/')
+                        {
+                            this.agent.omni_popup_dismissed_anchor = None;
+                        }
+                    }
+                    cx.notify();
+                }
                 _ => {}
             },
         )
@@ -891,14 +860,8 @@ impl AurryWorkspace {
             sheet: SheetDomainState {
                 focused_sheet_column: None,
                 sql_pane_open: false,
-                code_chamber_mode: CodeChamberMode::Sql,
                 sql_editor,
-                python_editor,
                 last_sql_error: None,
-                last_python_output: None,
-                python_running: false,
-                python_started_at: None,
-                python_cancel_flag: None,
                 completion_items_shared,
                 open_filter_column: None,
                 column_filter_input,
@@ -948,22 +911,27 @@ impl AurryWorkspace {
                 agent_session_menu_open: false,
                 selected_agent_turn: init_selected_turn,
                 running_sessions: HashMap::new(),
+                local_recipe_cancel: None,
                 agent_floating_bubble_open: false,
                 agent_thinking_expanded: HashSet::new(),
                 agent_right_tab: AgentRightTab::ContextLens,
                 agent_right_pane_open: true,
+                agent_right_pane_width: 452.0,
+                agent_right_pane_resizing: None,
                 agent_chart_mode: ArtifactChartMode::Auto,
-                agent_resizable_state,
                 agent_scroll_handle: ScrollHandle::new(),
                 agent_auto_follow: true,
                 agent_scroll_show_bottom_pill: false,
                 saved_scroll_y: None,
-                pending_scroll_restore: true,
+                pending_scroll_restore: false,
                 unread_while_scrolled: false,
                 hud_reply_scroll_handle: ScrollHandle::new(),
                 hud_reply_auto_follow: true,
                 selected_artifact_step: HashMap::new(),
-                ai_excluded_tables: HashSet::new(),
+                omni_popup_selected_idx: 0,
+                omni_popup_dismissed_anchor: None,
+                omni_popup_last_key: String::new(),
+                omni_enter_consumed_by_popup: false,
                 agent_lens_search_input,
                 ai_suggestions_cache: HashMap::new(),
                 ai_suggestions_loading_key: None,
@@ -1041,7 +1009,7 @@ impl AurryWorkspace {
                 agent_snap_refresh_slot: LatestTask::new(),
                 agent_stream_ticker_slot: LatestTask::new(),
                 ai_suggestions_slot: LatestTask::new(),
-                python_slot: LatestTask::new(),
+                script_recipe_slot: LatestTask::new(),
                 heavy_op_slot: LatestTask::new(),
                 live_filter_slot: LatestTask::new(),
                 first_row_fx_slot: LatestTask::new(),
@@ -1091,7 +1059,9 @@ impl AurryWorkspace {
                             cx.notify();
                             return false;
                         }
-                        if op.kind == HeavyOpKind::Python && !this.sheet.python_running {
+                        if op.kind == HeavyOpKind::Script
+                            && this.agent.local_recipe_cancel.is_none()
+                        {
                             this.tasks.active_heavy_op = None;
                             this.tasks.heavy_op_slot.finish(op_id);
                             cx.notify();
@@ -1129,7 +1099,7 @@ impl AurryWorkspace {
                     self.tasks.export_slot.cancel();
                 }
                 HeavyOpKind::Write => {
-                    if let Some(ref flag) = self.sheet.python_cancel_flag {
+                    if let Some((_, ref flag)) = self.agent.local_recipe_cancel {
                         flag.store(true, Ordering::Relaxed);
                     }
                     self.kernel.interrupt_write();
@@ -1138,13 +1108,9 @@ impl AurryWorkspace {
                     self.tasks.action_slot.cancel();
                     self.tasks.import_slot.cancel();
                 }
-                HeavyOpKind::Python => {
-                    if let Some(ref flag) = self.sheet.python_cancel_flag {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                    self.kernel.interrupt_write();
-                    self.kernel.interrupt_agent();
-                    self.kernel.interrupt_ui();
+                HeavyOpKind::Script => {
+                    self.stop_active_agent_stream(cx);
+                    return;
                 }
             }
             self.show_ephemeral_toast(format!("已发送中断信号，正在停止「{}」…", op.label), cx);
@@ -1533,8 +1499,8 @@ impl AurryWorkspace {
             return;
         }
 
-        // 若本地 Python 剧本正在运行中，阻止中途切换数据库（避免半截脚本写入到新库或排队卡住），明确提示先点「停止」
-        if self.sheet.python_running
+        // 若本地 0 Token JS 配方正在运行中，阻止中途切换数据库，明确提示先点「制止」
+        if self.agent.local_recipe_cancel.is_some()
             && matches!(
                 action,
                 WorkbenchAction::OpenMemoryWorkspace
@@ -1543,7 +1509,7 @@ impl AurryWorkspace {
             )
         {
             self.show_ephemeral_toast(
-                "Python 剧本正在运行中，请先点击右上角「停止」后再切换数据库",
+                "本地配方正在运行中，请先点击「制止」后再切换数据库",
                 cx,
             );
             return;
@@ -2091,13 +2057,14 @@ impl AurryWorkspace {
             self.io.folio_export_popover_open = false;
             self.sheet.open_filter_column = None;
             self.control.font_picker_open = false;
+            // 先聚焦输入框再触发单次 SwitchStage 重绘，避免连发两帧造成沉浸舱闪动
+            self.omni_input.update(cx, |s, cx| s.focus(window, cx));
             self.apply_action(
                 WorkbenchAction::SwitchStage(SpatialStage::AgentSpace),
                 "用户",
                 window,
                 cx,
             );
-            self.omni_input.update(cx, |s, cx| s.focus(window, cx));
         }
     }
 
@@ -2284,7 +2251,7 @@ impl AurryWorkspace {
         self.tasks.profile_slot.attach(gen_id, task);
     }
 
-    /// 构建实时焦点态势快照（支撑隐式视线指代：当前库/表/聚焦列/框选范围/活跃筛选排序）
+    /// 构建实时焦点态势快照（AI 自由按需访问当前数据库全部表，不人为屏蔽任何表；焦点仅作为当前视线提示）
     pub(crate) fn build_focus_context(&self) -> FocusContext {
         let stage_label = match self.snapshot.stage {
             SpatialStage::Folio => "库表总览画卷",
@@ -2338,7 +2305,7 @@ impl AurryWorkspace {
             selected_columns,
             active_filters,
             active_sorts,
-            excluded_tables: self.agent.ai_excluded_tables.iter().cloned().collect(),
+            excluded_tables: Vec::new(),
         }
     }
 
@@ -2672,14 +2639,7 @@ impl Render for AurryWorkspace {
                 if this.snapshot.stage == SpatialStage::Sheet {
                     this.sheet.sql_pane_open = !this.sheet.sql_pane_open;
                     if this.sheet.sql_pane_open {
-                        match this.sheet.code_chamber_mode {
-                            CodeChamberMode::Sql => {
-                                this.sheet.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
-                            }
-                            CodeChamberMode::Python => {
-                                this.sheet.python_editor.update(cx, |ed, cx| ed.focus(window, cx));
-                            }
-                        }
+                        this.sheet.sql_editor.update(cx, |ed, cx| ed.focus(window, cx));
                     }
                     cx.notify();
                 }
@@ -2714,6 +2674,8 @@ impl Render for AurryWorkspace {
                 if this.close_confirm_open {
                     this.close_confirm_open = false;
                     cx.notify();
+                } else if this.is_active_session_running() {
+                    this.stop_active_agent_stream(cx);
                 } else if this.sheet.sheet_search_open || this.sheet.column_spotlight_open {
                     this.close_sheet_search(cx);
                 } else if this.sheet.live_filter.as_ref().is_some_and(|lf| lf.scanning) {
@@ -2792,15 +2754,26 @@ impl Render for AurryWorkspace {
                     );
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if let Some((start_x, start_w)) = this.sheet.sidebar.resizing {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.sheet.sidebar.resizing = None;
                         return;
                     }
                     let delta = f32::from(ev.position.x) - start_x;
-                    this.sheet.sidebar.width =
-                        (start_w + delta).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                    let win_w = f32::from(window.viewport_size().width);
+                    let max_w = (win_w * 0.62).clamp(320.0, SIDEBAR_MAX_WIDTH);
+                    this.sheet.sidebar.width = (start_w + delta).clamp(SIDEBAR_MIN_WIDTH, max_w);
+                    cx.notify();
+                } else if let Some((start_x, start_w)) = this.agent.agent_right_pane_resizing {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.agent.agent_right_pane_resizing = None;
+                        return;
+                    }
+                    let delta = start_x - f32::from(ev.position.x);
+                    let win_w = f32::from(window.viewport_size().width);
+                    let max_w = (win_w * 0.58).clamp(420.0, 780.0);
+                    this.agent.agent_right_pane_width = (start_w + delta).clamp(340.0, max_w);
                     cx.notify();
                 } else if let Some((ref col_name, start_x, start_w)) = this.sheet.resizing_col {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -2809,7 +2782,7 @@ impl Render for AurryWorkspace {
                     }
                     let delta = f32::from(ev.position.x) - start_x;
                     this.sheet.col_widths
-                        .insert(col_name.clone(), (start_w + delta).clamp(84.0, 580.0));
+                        .insert(col_name.clone(), (start_w + delta).clamp(84.0, 960.0));
                     this.sheet.sheet_cached_col_widths_epoch = 0;
                     cx.notify();
                 } else if let Some(grab_offset_y) = this.sheet.sheet_vscroll_dragging {
@@ -2825,6 +2798,9 @@ impl Render for AurryWorkspace {
                 cx.listener(|this, _, _, cx| {
                     let mut changed = false;
                     if this.sheet.sidebar.resizing.take().is_some() {
+                        changed = true;
+                    }
+                    if this.agent.agent_right_pane_resizing.take().is_some() {
                         changed = true;
                     }
                     if this.sheet.resizing_col.take().is_some() {

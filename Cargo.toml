@@ -7,7 +7,6 @@ members = [
     "crates/aurry-agent",
     "crates/aurry-app",
 ]
-exclude = ["patches/rustpython-host_env"]
 
 [workspace.package]
 version = "4.6.0"
@@ -20,7 +19,7 @@ aurry-storage = { path = "crates/aurry-storage" }
 aurry-core = { path = "crates/aurry-core" }
 aurry-agent = { path = "crates/aurry-agent" }
 
-gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql", "tree-sitter-python"] }
+gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
 sqlformat = "0.3"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"] }
@@ -44,7 +43,7 @@ chardetng = "0.1"
 encoding_rs = "0.8"
 csv = "1.4"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
-# M4：AI-Native Agent Harness + 四道涉密铁闸 + 纯 Rust 冻结标准库 Python 沙箱
+# M4：AI-Native Agent Harness + 四道涉密铁闸 + AI 专用 QuickJS (ES2023) 内存计算沙箱
 reqwest = { version = "0.13", features = ["json", "stream"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures-util = "0.3"
@@ -56,13 +55,12 @@ aho-corasick = "1.1"
 sha2 = "0.10"
 similar = "2.7"
 keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
-rustpython = { version = "0.6", default-features = false, features = ["freeze-stdlib", "importlib"] }
+rquickjs = { version = "0.15" }
 # v4.5：无锁快照切换 + 高并发分页缓存 + 级联异步取消 + 强类型工具 Schema
 arc-swap = "1.7"
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 schemars = "0.8"
-ruff_python_formatter = "0.0.23"
 
 # 让 GPUI 与 DuckDB 等重型底层库在开发期也保持优化编译且关闭依赖巨型调试符号（既保 120 FPS 又将 target 从 33GB 压至 ~3GB）
 [profile.dev]
@@ -76,7 +74,3 @@ debug = false
 opt-level = 3
 lto = "thin"
 strip = "symbols"
-
-# 修复 rustpython-host_env 0.6.0 在 Windows 下禁用 host_env/ctypes 时 wmi.rs 引用被门控 crate::ctypes 的上游编译缺陷
-[patch.crates-io]
-rustpython-host_env = { path = "patches/rustpython-host_env" }

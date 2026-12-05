@@ -14,9 +14,9 @@ use gpui_kit::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::palette::{InkPalette, TypeScale};
-use crate::sql_lsp::{format_python_code, format_sql_standard};
+use crate::sql_lsp::format_sql_standard;
 use crate::ui_kit::{mono_font_family, tabular_nums, vec_icon};
-use crate::workspace::{AurryWorkspace, CodeChamberMode};
+use crate::workspace::AurryWorkspace;
 
 pub(crate) const ROW_NUM_GUTTER_WIDTH: f32 = 62.0;
 pub(crate) const COL_CHUNK_SIZE: usize = 24;
@@ -74,7 +74,7 @@ impl AurryWorkspace {
         col_idx: usize,
     ) -> f32 {
         if let Some(&custom) = self.sheet.col_widths.get(&col.name) {
-            return custom.clamp(92.0, 580.0);
+            return custom.clamp(92.0, 960.0);
         }
         let mut max_w = visual_char_width(&col.name) + 8;
         for row in sample_rows.iter().take(32) {
@@ -580,24 +580,14 @@ impl AurryWorkspace {
             .unwrap_or_default();
 
         let selection_summary = page_opt.and_then(|p| self.compute_selection_summary(p));
-        let is_python_mode = self.sheet.code_chamber_mode == CodeChamberMode::Python;
-        let has_sql_selection = if is_python_mode {
-            !self
-                .sheet.python_editor
-                .read(cx)
-                .selected_text()
-                .to_string()
-                .trim()
-                .is_empty()
-        } else {
-            !self
-                .sheet.sql_editor
-                .read(cx)
-                .selected_text()
-                .to_string()
-                .trim()
-                .is_empty()
-        };
+        let has_sql_selection = !self
+            .sheet
+            .sql_editor
+            .read(cx)
+            .selected_text()
+            .to_string()
+            .trim()
+            .is_empty();
         let sql_open = self.sheet.sql_pane_open;
 
         div()
@@ -789,25 +779,12 @@ impl AurryWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    // 一体化双引擎代码舱标志性图标药丸（无 X 关闭键：点 SQL 开/关 SQL，点 Py 开/关 Py，互点秒切；展开时同步露出运行/格式化/注释纯图标）
+                    // 纯净 SQL 代码舱开关药丸（点 SQL 开/关；展开时自然延展容纳 运行/格式化/注释 纯图标）
                     .child({
-                        let sql_active = sql_open && !is_python_mode;
-                        let py_active = sql_open && is_python_mode;
-                        let run_tip = if is_python_mode {
-                            if has_sql_selection {
-                                "运行选中 Python 片段 (⌘↵)"
-                            } else {
-                                "运行 Python 剧本 (⌘↵)"
-                            }
-                        } else if has_sql_selection {
+                        let run_tip = if has_sql_selection {
                             "运行选中 SQL 片段 (⌘↵)"
                         } else {
                             "运行 SQL (⌘↵)"
-                        };
-                        let fmt_tip = if is_python_mode {
-                            "格式化 Python 代码"
-                        } else {
-                            "格式化 SQL"
                         };
 
                         div()
@@ -821,9 +798,7 @@ impl AurryWorkspace {
                                 pal.glass_pill
                             })
                             .border_1()
-                            .border_color(if py_active {
-                                pal.pulse.opacity(0.58)
-                            } else if sql_active {
+                            .border_color(if sql_open {
                                 pal.accent_border
                             } else {
                                 pal.border_strong
@@ -831,135 +806,61 @@ impl AurryWorkspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            // SQL 与 Python 精工钛金徽标双开关（标志性图标 + 等宽字标，再点即收起，互点秒切）
                             .child(
                                 div()
+                                    .id("top-chamber-mode-sql")
+                                    .cursor_pointer()
+                                    .h(px(22.0))
+                                    .px(px(9.0))
+                                    .rounded_full()
+                                    .when(sql_open, |d| {
+                                        d.bg(pal.accent)
+                                            .shadow(pal.hud_glow_shadow(false))
+                                    })
+                                    .when(!sql_open, |d| {
+                                        d.hover(|s| s.bg(pal.surface_hover))
+                                    })
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.5))
+                                    .justify_center()
+                                    .gap(px(4.5))
+                                    .tooltip(move |window, cx| {
+                                        let tip = if sql_open {
+                                            "收起 DuckDB SQL 编辑器"
+                                        } else {
+                                            "打开 DuckDB SQL 编辑器"
+                                        };
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.sheet.sql_pane_open = !this.sheet.sql_pane_open;
+                                        if this.sheet.sql_pane_open {
+                                            this.sheet
+                                                .sql_editor
+                                                .update(cx, |ed, cx| ed.focus(win, cx));
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(vec_icon(
+                                        IconName::Database,
+                                        11.5,
+                                        if sql_open {
+                                            pal.accent_fg
+                                        } else {
+                                            pal.accent
+                                        },
+                                    ))
                                     .child(
                                         div()
-                                            .id("top-chamber-mode-sql")
-                                            .cursor_pointer()
-                                            .h(px(22.0))
-                                            .px(px(9.0))
-                                            .rounded_full()
-                                            .when(sql_active, |d| {
-                                                d.bg(pal.accent)
-                                                    .shadow(pal.hud_glow_shadow(false))
+                                            .font_family(mono_font_family())
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if sql_open {
+                                                pal.accent_fg
+                                            } else {
+                                                pal.ink_secondary
                                             })
-                                            .when(!sql_active, |d| {
-                                                d.hover(|s| s.bg(pal.surface_hover))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(4.5))
-                                            .tooltip(move |window, cx| {
-                                                let tip = if sql_active {
-                                                    "收起 DuckDB SQL 编辑器"
-                                                } else {
-                                                    "打开 DuckDB SQL 编辑器"
-                                                };
-                                                Tooltip::new(tip).build(window, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                if this.sheet.sql_pane_open
-                                                    && this.sheet.code_chamber_mode == CodeChamberMode::Sql
-                                                {
-                                                    this.sheet.sql_pane_open = false;
-                                                } else {
-                                                    this.sheet.sql_pane_open = true;
-                                                    this.sheet.code_chamber_mode = CodeChamberMode::Sql;
-                                                    this.sheet.sql_editor
-                                                        .update(cx, |ed, cx| ed.focus(win, cx));
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(vec_icon(
-                                                IconName::Database,
-                                                11.5,
-                                                if sql_active {
-                                                    pal.accent_fg
-                                                } else {
-                                                    pal.accent
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .font_family(mono_font_family())
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if sql_active {
-                                                        pal.accent_fg
-                                                    } else {
-                                                        pal.ink_secondary
-                                                    })
-                                                    .child("SQL"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("top-chamber-mode-py")
-                                            .cursor_pointer()
-                                            .h(px(22.0))
-                                            .px(px(9.0))
-                                            .rounded_full()
-                                            .when(py_active, |d| {
-                                                d.bg(pal.pulse)
-                                                    .shadow(pal.hud_glow_shadow(false))
-                                            })
-                                            .when(!py_active, |d| {
-                                                d.hover(|s| s.bg(pal.surface_hover))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(4.5))
-                                            .tooltip(move |window, cx| {
-                                                let tip = if py_active {
-                                                    "收起 Python 编辑器"
-                                                } else {
-                                                    "打开 Python 编辑器"
-                                                };
-                                                Tooltip::new(tip).build(window, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                if this.sheet.sql_pane_open
-                                                    && this.sheet.code_chamber_mode
-                                                        == CodeChamberMode::Python
-                                                {
-                                                    this.sheet.sql_pane_open = false;
-                                                } else {
-                                                    this.sheet.sql_pane_open = true;
-                                                    this.sheet.code_chamber_mode =
-                                                        CodeChamberMode::Python;
-                                                    this.sheet.python_editor
-                                                        .update(cx, |ed, cx| ed.focus(win, cx));
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(vec_icon(
-                                                IconName::CodeXml,
-                                                12.0,
-                                                if py_active {
-                                                    pal.accent_fg
-                                                } else {
-                                                    pal.pulse
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .font_family(mono_font_family())
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if py_active {
-                                                        pal.accent_fg
-                                                    } else {
-                                                        pal.ink_secondary
-                                                    })
-                                                    .child("PY"),
-                                            ),
+                                            .child("SQL"),
                                     ),
                             )
                             // 展开态自然延伸：发丝分隔线 + 圆形触感悬浮槽（运行 / 格式化 / 注释）
@@ -995,7 +896,7 @@ impl AurryWorkspace {
                                                 }))
                                                 .child(vec_icon(IconName::Play, 12.5, pal.jade_ok)),
                                         )
-                                        // 2. 格式化（SQL 与 Python 均支持原地无跳转格式化）
+                                        // 2. 原地无跳转格式化 SQL
                                         .child(
                                             div()
                                                 .id("top-fmt-sql-icon")
@@ -1006,28 +907,16 @@ impl AurryWorkspace {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(fmt_tip).build(window, cx)
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("格式化 SQL").build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, win, cx| {
-                                                    match this.sheet.code_chamber_mode {
-                                                        CodeChamberMode::Sql => {
-                                                            this.format_editor_in_place(
-                                                                &this.sheet.sql_editor.clone(),
-                                                                format_sql_standard,
-                                                                win,
-                                                                cx,
-                                                            );
-                                                        }
-                                                        CodeChamberMode::Python => {
-                                                            this.format_editor_in_place(
-                                                                &this.sheet.python_editor.clone(),
-                                                                format_python_code,
-                                                                win,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }
+                                                    this.format_editor_in_place(
+                                                        &this.sheet.sql_editor.clone(),
+                                                        format_sql_standard,
+                                                        win,
+                                                        cx,
+                                                    );
                                                     cx.notify();
                                                 }))
                                                 .child(vec_icon(
@@ -1036,7 +925,7 @@ impl AurryWorkspace {
                                                     pal.pulse,
                                                 )),
                                         )
-                                        // 3. 注释（暖琥珀金圆形触感槽，SQL 用 -- / Python 用 #）
+                                        // 3. 切换 SQL 行注释（--）
                                         .child(
                                             div()
                                                 .id("top-comment-sql-icon")
@@ -1360,15 +1249,20 @@ impl AurryWorkspace {
                         cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
                             this.sheet.focused_sheet_column = Some(col_name_dbl.clone());
                             if ev.modifiers.alt {
-                                let cur = this.omni_input.read(cx).value().to_string();
-                                let sep = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
-                                    ""
-                                } else {
-                                    " "
-                                };
-                                let next = format!("{}{}@{} ", cur, sep, col_name_dbl);
                                 this.omni_input.update(cx, |st, cx| {
-                                    st.set_value(next, win, cx);
+                                    let cur = st.value().to_string();
+                                    let caret = st.cursor().min(cur.len());
+                                    let need_space = caret > 0
+                                        && cur[..caret]
+                                            .chars()
+                                            .next_back()
+                                            .is_some_and(|c| !c.is_whitespace());
+                                    let snippet = if need_space {
+                                        format!(" @{} ", col_name_dbl)
+                                    } else {
+                                        format!("@{} ", col_name_dbl)
+                                    };
+                                    st.insert(&snippet, win, cx);
                                     st.focus(win, cx);
                                 });
                                 cx.notify();
